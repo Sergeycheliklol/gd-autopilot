@@ -1,0 +1,222 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace autopilot {
+
+struct Vec2 {
+    float x = 0.f;
+    float y = 0.f;
+};
+
+struct Rect {
+    float minX = 0.f;
+    float minY = 0.f;
+    float maxX = 0.f;
+    float maxY = 0.f;
+
+    [[nodiscard]] constexpr float width() const noexcept { return maxX - minX; }
+    [[nodiscard]] constexpr float height() const noexcept { return maxY - minY; }
+    [[nodiscard]] constexpr float centerX() const noexcept { return (minX + maxX) * 0.5f; }
+    [[nodiscard]] constexpr float centerY() const noexcept { return (minY + maxY) * 0.5f; }
+
+    [[nodiscard]] constexpr bool intersects(Rect const& o) const noexcept {
+        return minX < o.maxX && maxX > o.minX && minY < o.maxY && maxY > o.minY;
+    }
+
+    [[nodiscard]] constexpr Rect expanded(float pad) const noexcept {
+        return { minX - pad, minY - pad, maxX + pad, maxY + pad };
+    }
+};
+
+enum class BotMode : uint8_t {
+    Hybrid = 0,         // Live AI + Practice Mode checkpoint backtrack solver
+    LiveAI = 1,         // Real-time lookahead trajectory AI only
+    PracticeSolver = 2, // Exact-physics Practice Mode search + macro capture
+    Replay = 3          // Play back saved 100% macro
+};
+
+enum class PlayerMode : uint8_t {
+    Cube = 0,
+    Ship = 1,
+    Ball = 2,
+    UFO = 3,
+    Wave = 4,
+    Robot = 5,
+    Spider = 6,
+    Swing = 7
+};
+
+enum class ObjectKind : uint8_t {
+    None = 0,
+    Solid,
+    Breakable,
+    Hazard,
+    Slope,
+    HazardSlope,
+
+    // Jump pads (automatic)
+    YellowPad,
+    PinkPad,
+    RedPad,
+    GravityPad,
+    SpiderPad,
+
+    // Jump orbs (triggered by press)
+    YellowOrb,
+    PinkOrb,
+    RedOrb,
+    BlueOrb,
+    GreenOrb,
+    BlackOrb,
+    SpiderOrb,
+    DashOrb,
+    GravityDashOrb,
+
+    // Gamemode portals
+    PortalCube,
+    PortalShip,
+    PortalBall,
+    PortalUFO,
+    PortalWave,
+    PortalRobot,
+    PortalSpider,
+    PortalSwing,
+
+    // Physics / size / speed portals
+    PortalGravityNormal,
+    PortalGravityInverse,
+    PortalGravityToggle,
+    PortalMini,
+    PortalRegular,
+    PortalSpeedSlow,
+    PortalSpeedNormal,
+    PortalSpeedFast,
+    PortalSpeedFaster,
+    PortalSpeedFastest
+};
+
+struct WorldObject {
+    int uniqueId = 0;
+    ObjectKind kind = ObjectKind::None;
+    Rect hitbox{};
+    float rotationDeg = 0.f;
+    int slopeDirection = 0; // GD m_slopeDirection: 0=/ (up-right), 1=\ (down-right), 2=ceiling \, 3=ceiling /
+    bool passable = false;
+    bool alreadyActivated = false;
+};
+
+struct SimState {
+    float x = 0.f;
+    float y = 15.f;
+    float vy = 0.f;
+    float playerSpeed = 0.9f;
+    float speedMultiplier = 1.f;
+    float timeWarp = 1.f;
+    float gravityMod = 1.f;
+
+    PlayerMode mode = PlayerMode::Cube;
+    bool mini = false;
+    bool upsideDown = false;
+    bool goingLeft = false;
+    bool onGround = true;
+    bool holding = false;
+    bool jumpBuffered = false;
+
+    // Robot jump boost state
+    float robotBoostTimer = 0.f;
+
+    // Dash orb state
+    bool isDashing = false;
+    float dashAngleRad = 0.f;
+    float dashSpeed = 576.f;
+
+    // Vertical gameplay boundaries
+    float floorY = 0.f;
+    float ceilingY = 3000.f;
+    bool hasCeiling = false;
+
+    // Outcome
+    bool alive = true;
+};
+
+struct DeathZone {
+    float x = 0.f;
+    float y = 0.f;
+    bool wasHolding = false;
+    int weight = 1;
+};
+
+struct BotConfig {
+    bool enabled = false;
+    BotMode mode = BotMode::Hybrid;
+    bool safeMode = true;
+    bool autoPractice = true;
+    bool autoReplayAfterSolve = true;
+
+    float lookaheadSeconds = 1.15f;
+    int beamWidth = 20;
+    int replanIntervalTicks = 4;
+
+    float checkpointIntervalSec = 1.25f;
+    int maxAttemptsPerCheckpoint = 28;
+
+    bool showHud = true;
+    bool drawTrajectory = true;
+};
+
+struct PlanResult {
+    bool holdButton = false;
+    bool survivedHorizon = true;
+    float survivedSeconds = 0.f;
+    float minClearance = 999.f;
+    float score = 0.f;
+
+    std::vector<Vec2> bestPath;
+    std::vector<std::vector<Vec2>> rejectedPaths;
+};
+
+inline const char* botModeToString(BotMode mode) noexcept {
+    switch (mode) {
+        case BotMode::Hybrid: return "hybrid";
+        case BotMode::LiveAI: return "live-ai";
+        case BotMode::PracticeSolver: return "practice-solver";
+        case BotMode::Replay: return "replay";
+    }
+    return "hybrid";
+}
+
+inline const char* botModeToDisplayName(BotMode mode) noexcept {
+    switch (mode) {
+        case BotMode::Hybrid: return "HYBRID AI+SOLVE";
+        case BotMode::LiveAI: return "LIVE AI";
+        case BotMode::PracticeSolver: return "PRACTICE SOLVER";
+        case BotMode::Replay: return "MACRO REPLAY";
+    }
+    return "HYBRID AI+SOLVE";
+}
+
+inline BotMode botModeFromString(std::string const& s) noexcept {
+    if (s == "live-ai") return BotMode::LiveAI;
+    if (s == "practice-solver") return BotMode::PracticeSolver;
+    if (s == "replay") return BotMode::Replay;
+    return BotMode::Hybrid;
+}
+
+inline const char* playerModeToString(PlayerMode mode) noexcept {
+    switch (mode) {
+        case PlayerMode::Cube: return "CUBE";
+        case PlayerMode::Ship: return "SHIP";
+        case PlayerMode::Ball: return "BALL";
+        case PlayerMode::UFO: return "UFO";
+        case PlayerMode::Wave: return "WAVE";
+        case PlayerMode::Robot: return "ROBOT";
+        case PlayerMode::Spider: return "SPIDER";
+        case PlayerMode::Swing: return "SWING";
+    }
+    return "CUBE";
+}
+
+} // namespace autopilot

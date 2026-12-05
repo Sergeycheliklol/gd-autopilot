@@ -1,0 +1,253 @@
+#include "bridge/LevelScanner.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+using namespace geode::prelude;
+
+namespace autopilot {
+
+namespace {
+
+constexpr float kYVelToWorldUnitsPerSec = 54.0f;
+
+inline bool isBoundedPlayerMode(PlayerMode m) noexcept {
+    return m == PlayerMode::Ship
+        || m == PlayerMode::Ball
+        || m == PlayerMode::UFO
+        || m == PlayerMode::Wave
+        || m == PlayerMode::Spider
+        || m == PlayerMode::Swing;
+}
+
+} // namespace
+
+void LevelScanner::clear() {
+    m_staticObjects.clear();
+    m_dynamicObjects.clear();
+}
+
+ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
+    if (!obj) return ObjectKind::None;
+    if (obj->m_isDecoration || obj->m_isDecoration2 || obj->m_isUIObject) {
+        return ObjectKind::None;
+    }
+
+    switch (obj->m_objectType) {
+        case GameObjectType::Solid:
+            return ObjectKind::Solid;
+        case GameObjectType::Breakable:
+            return ObjectKind::Breakable;
+        case GameObjectType::Hazard:
+        case GameObjectType::AnimatedHazard:
+            return ObjectKind::Hazard;
+        case GameObjectType::Slope:
+            return obj->m_slopeIsHazard ? ObjectKind::HazardSlope : ObjectKind::Slope;
+
+        case GameObjectType::YellowJumpPad: return ObjectKind::YellowPad;
+        case GameObjectType::PinkJumpPad:   return ObjectKind::PinkPad;
+        case GameObjectType::RedJumpPad:    return ObjectKind::RedPad;
+        case GameObjectType::GravityPad:    return ObjectKind::GravityPad;
+        case GameObjectType::SpiderPad:     return ObjectKind::SpiderPad;
+
+        case GameObjectType::YellowJumpRing:  return ObjectKind::YellowOrb;
+        case GameObjectType::PinkJumpRing:    return ObjectKind::PinkOrb;
+        case GameObjectType::RedJumpRing:     return ObjectKind::RedOrb;
+        case GameObjectType::GravityRing:     return ObjectKind::BlueOrb;
+        case GameObjectType::GreenRing:       return ObjectKind::GreenOrb;
+        case GameObjectType::DropRing:        return ObjectKind::BlackOrb;
+        case GameObjectType::SpiderOrb:       return ObjectKind::SpiderOrb;
+        case GameObjectType::DashRing:        return ObjectKind::DashOrb;
+        case GameObjectType::GravityDashRing: return ObjectKind::GravityDashOrb;
+
+        case GameObjectType::CubePortal:   return ObjectKind::PortalCube;
+        case GameObjectType::ShipPortal:   return ObjectKind::PortalShip;
+        case GameObjectType::BallPortal:   return ObjectKind::PortalBall;
+        case GameObjectType::UfoPortal:    return ObjectKind::PortalUFO;
+        case GameObjectType::WavePortal:   return ObjectKind::PortalWave;
+        case GameObjectType::RobotPortal:  return ObjectKind::PortalRobot;
+        case GameObjectType::SpiderPortal: return ObjectKind::PortalSpider;
+        case GameObjectType::SwingPortal:  return ObjectKind::PortalSwing;
+
+        case GameObjectType::NormalGravityPortal:  return ObjectKind::PortalGravityNormal;
+        case GameObjectType::InverseGravityPortal: return ObjectKind::PortalGravityInverse;
+        case GameObjectType::GravityTogglePortal:  return ObjectKind::PortalGravityToggle;
+        case GameObjectType::MiniSizePortal:       return ObjectKind::PortalMini;
+        case GameObjectType::RegularSizePortal:    return ObjectKind::PortalRegular;
+
+        case GameObjectType::Modifier: {
+            switch (obj->m_objectID) {
+                case 200:  return ObjectKind::PortalSpeedSlow;
+                case 201:  return ObjectKind::PortalSpeedNormal;
+                case 202:  return ObjectKind::PortalSpeedFast;
+                case 203:  return ObjectKind::PortalSpeedFaster;
+                case 1334: return ObjectKind::PortalSpeedFastest;
+                default:   return ObjectKind::None;
+            }
+        }
+
+        default:
+            return ObjectKind::None;
+    }
+}
+
+void LevelScanner::indexLevel(PlayLayer* playLayer) {
+    clear();
+    if (!playLayer || !playLayer->m_objects) return;
+
+    auto objects = CCArrayExt<GameObject*>(playLayer->m_objects);
+    m_staticObjects.reserve(std::min<size_t>(objects.size() / 3 + 64, 16384));
+    m_dynamicObjects.reserve(256);
+
+    for (auto* obj : objects) {
+        ObjectKind kind = classifyObject(obj);
+        if (kind == ObjectKind::None) continue;
+
+        IndexedObj entry{};
+        entry.ptr = obj;
+        entry.kind = kind;
+        entry.sortX = obj->m_startPosition.x;
+
+        // Objects belonging to trigger groups may be moved or toggled dynamically during gameplay.
+        if (obj->m_groupCount > 0) {
+            m_dynamicObjects.push_back(entry);
+        } else {
+            m_staticObjects.push_back(entry);
+        }
+    }
+
+    std::sort(
+        m_staticObjects.begin(), m_staticObjects.end(),
+        [](IndexedObj const& a, IndexedObj const& b) { return a.sortX < b.sortX; }
+    );
+}
+
+SimState LevelScanner::extractPlayerState(
+    PlayLayer* playLayer,
+    PlayerObject* player,
+    bool currentlyHolding
+) {
+    SimState s{};
+    if (!playLayer || !player) {
+        s.alive = false;
+        return s;
+    }
+
+    s.x = player->m_position.x;
+    s.y = player->m_position.y;
+    s.vy = static_cast<float>(player->m_yVelocity * kYVelToWorldUnitsPerSec);
+    s.playerSpeed = player->m_playerSpeed > 0.05f ? player->m_playerSpeed : 0.9f;
+    s.speedMultiplier = player->m_speedMultiplier > 0.05 ? static_cast<float>(player->m_speedMultiplier) : 1.f;
+    s.timeWarp = playLayer->m_gameState.m_timeWarp > 0.05f ? playLayer->m_gameState.m_timeWarp : 1.f;
+    s.gravityMod = player->m_gravityMod > 0.05f ? player->m_gravityMod : 1.f;
+
+    if (player->m_isShip)        s.mode = PlayerMode::Ship;
+    else if (player->m_isBall)   s.mode = PlayerMode::Ball;
+    else if (player->m_isBird)   s.mode = PlayerMode::UFO;
+    else if (player->m_isDart)   s.mode = PlayerMode::Wave;
+    else if (player->m_isRobot)  s.mode = PlayerMode::Robot;
+    else if (player->m_isSpider) s.mode = PlayerMode::Spider;
+    else if (player->m_isSwing)  s.mode = PlayerMode::Swing;
+    else                         s.mode = PlayerMode::Cube;
+
+    s.mini = (player->m_vehicleSize > 0.01f && player->m_vehicleSize < 0.8f);
+    s.upsideDown = player->m_isUpsideDown;
+    s.goingLeft = player->m_isGoingLeft;
+    s.onGround = player->m_isOnGround;
+    s.holding = currentlyHolding;
+    s.jumpBuffered = player->m_jumpBuffered;
+
+    s.isDashing = player->m_isDashing;
+    s.dashAngleRad = static_cast<float>(player->m_dashAngle);
+    s.dashSpeed = std::max(PhysicsSim::horizontalSpeed(s) * 1.15f, 450.f);
+
+    s.alive = !player->m_isDead;
+
+    if (isBoundedPlayerMode(s.mode) && !playLayer->m_gameState.m_isFreeMode) {
+        float minY = playLayer->getMinPortalY();
+        float maxY = playLayer->getMaxPortalY();
+        if (maxY > minY + 40.f) {
+            s.hasCeiling = true;
+            s.floorY = minY;
+            s.ceilingY = maxY;
+        } else {
+            s.hasCeiling = false;
+            s.floorY = 0.f;
+            s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
+        }
+    } else {
+        s.hasCeiling = false;
+        s.floorY = 0.f;
+        s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
+    }
+
+    return s;
+}
+
+void LevelScanner::appendIfLiveInWindow(
+    IndexedObj const& entry,
+    float minX,
+    float maxX,
+    float minY,
+    float maxY,
+    std::vector<WorldObject>& outObjects
+) {
+    GameObject* obj = entry.ptr;
+    if (!obj) return;
+    if (obj->m_isDisabled || obj->m_isDisabled2 || obj->m_isGroupDisabled || obj->m_isNoTouch) {
+        return;
+    }
+
+    CCRect const& r = obj->getObjectRect();
+    if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
+
+    float objMinX = r.origin.x;
+    float objMinY = r.origin.y;
+    float objMaxX = r.origin.x + r.size.width;
+    float objMaxY = r.origin.y + r.size.height;
+
+    if (objMaxX < minX || objMinX > maxX || objMaxY < minY || objMinY > maxY) {
+        return;
+    }
+
+    WorldObject wo{};
+    wo.uniqueId = obj->m_uniqueID;
+    wo.kind = entry.kind;
+    wo.hitbox = Rect{ objMinX, objMinY, objMaxX, objMaxY };
+    wo.rotationDeg = obj->getObjectRotation();
+    wo.slopeDirection = obj->m_slopeDirection;
+    wo.passable = obj->m_isPassable;
+    wo.alreadyActivated = obj->m_isActivated;
+    outObjects.push_back(wo);
+}
+
+void LevelScanner::queryLookahead(
+    SimState const& state,
+    float lookaheadDist,
+    std::vector<WorldObject>& outObjects
+) const {
+    outObjects.clear();
+
+    float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - 75.f);
+    float maxX = state.goingLeft ? (state.x + 75.f) : (state.x + lookaheadDist);
+    float minY = state.y - 420.f;
+    float maxY = state.y + 420.f;
+
+    // 1. Binary search static objects sorted by X.
+    auto it = std::lower_bound(
+        m_staticObjects.begin(), m_staticObjects.end(),
+        minX - 90.f,
+        [](IndexedObj const& e, float val) { return e.sortX < val; }
+    );
+    for (; it != m_staticObjects.end(); ++it) {
+        if (it->sortX > maxX + 90.f) break;
+        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, outObjects);
+    }
+
+    // 2. Check grouped/dynamic objects (can move anywhere via Move triggers).
+    for (auto const& entry : m_dynamicObjects) {
+        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, outObjects);
+    }
+}
+
+} // namespace autopilot

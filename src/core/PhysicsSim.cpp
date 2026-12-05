@@ -1,0 +1,723 @@
+#include "core/PhysicsSim.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace autopilot {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.f;
+
+constexpr float kNormalSize = 30.f;
+constexpr float kMiniSize = 18.f;
+constexpr float kWaveHalfNormal = 4.5f;
+constexpr float kWaveHalfMini = 2.7f;
+
+// Calibrated Geometry Dash 2.2 physics constants (units/sec and units/sec^2).
+// GD stores m_yVelocity in 60Hz step units with 0.9x world scaling (~54.0 u/s per unit).
+constexpr float kCubeGravityNormal = 3104.5f;
+constexpr float kCubeGravityMini = 3104.5f;
+constexpr float kCubeJumpNormal = 603.7f;
+constexpr float kCubeJumpMini = 485.0f;
+constexpr float kCubeMaxFall = 810.f;
+
+constexpr float kShipThrustNormal = 1015.f;
+constexpr float kShipThrustMini = 1220.f;
+constexpr float kShipGravityNormal = 800.f;
+constexpr float kShipGravityMini = 960.f;
+constexpr float kShipMaxUpNormal = 480.f;
+constexpr float kShipMaxDownNormal = 390.f;
+constexpr float kShipMaxUpMini = 560.f;
+constexpr float kShipMaxDownMini = 460.f;
+
+constexpr float kBallGravityNormal = 1720.f;
+constexpr float kBallGravityMini = 1950.f;
+constexpr float kBallMaxFall = 760.f;
+
+constexpr float kUfoGravityNormal = 1670.f;
+constexpr float kUfoGravityMini = 1850.f;
+constexpr float kUfoJumpNormal = 370.f;
+constexpr float kUfoJumpMini = 335.f;
+constexpr float kUfoMaxFall = 680.f;
+
+constexpr float kRobotInitJumpNormal = 435.f;
+constexpr float kRobotInitJumpMini = 385.f;
+constexpr float kRobotBoostAccel = 1650.f;
+constexpr float kRobotMaxBoostTime = 0.24f;
+
+constexpr float kSwingAccelNormal = 1240.f;
+constexpr float kSwingAccelMini = 1420.f;
+constexpr float kSwingMaxVy = 460.f;
+
+inline bool isFlyingBoundedMode(PlayerMode m) noexcept {
+    return m == PlayerMode::Ship
+        || m == PlayerMode::Ball
+        || m == PlayerMode::UFO
+        || m == PlayerMode::Wave
+        || m == PlayerMode::Spider
+        || m == PlayerMode::Swing;
+}
+
+inline bool isSafeCeilingSlideMode(PlayerMode m) noexcept {
+    return m == PlayerMode::Ship
+        || m == PlayerMode::Ball
+        || m == PlayerMode::UFO
+        || m == PlayerMode::Spider
+        || m == PlayerMode::Swing;
+}
+
+} // namespace
+
+float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
+    // Standard GD speed tiers (m_playerSpeed):
+    // 0.7 -> 251.16, 0.9 -> 311.58, 1.1 -> 387.42, 1.3 -> 468.00, 1.6 -> 576.00
+    float base = 311.58f;
+    float sp = state.playerSpeed;
+    if (sp < 0.8f) {
+        base = 251.16f;
+    } else if (sp < 1.0f) {
+        base = 311.58f;
+    } else if (sp < 1.2f) {
+        base = 387.42f;
+    } else if (sp < 1.45f) {
+        base = 468.f;
+    } else {
+        base = 576.f;
+    }
+
+    float mult = state.speedMultiplier > 0.05f ? state.speedMultiplier : 1.f;
+    float tw = state.timeWarp > 0.05f ? state.timeWarp : 1.f;
+    return base * mult * tw;
+}
+
+float PhysicsSim::outerHalfSize(SimState const& state) noexcept {
+    if (state.mode == PlayerMode::Wave) {
+        return state.mini ? kWaveHalfMini : kWaveHalfNormal;
+    }
+    return (state.mini ? kMiniSize : kNormalSize) * 0.5f;
+}
+
+float PhysicsSim::innerHalfSize(SimState const& state) noexcept {
+    if (state.mode == PlayerMode::Wave) {
+        return state.mini ? kWaveHalfMini : kWaveHalfNormal;
+    }
+    return outerHalfSize(state) * 0.30f;
+}
+
+Rect PhysicsSim::outerRect(SimState const& state) noexcept {
+    float h = outerHalfSize(state);
+    return { state.x - h, state.y - h, state.x + h, state.y + h };
+}
+
+Rect PhysicsSim::innerRect(SimState const& state) noexcept {
+    float h = innerHalfSize(state);
+    return { state.x - h, state.y - h, state.x + h, state.y + h };
+}
+
+float PhysicsSim::rectDistance(Rect const& a, Rect const& b) noexcept {
+    float dx = 0.f;
+    if (a.maxX < b.minX) dx = b.minX - a.maxX;
+    else if (b.maxX < a.minX) dx = a.minX - b.maxX;
+
+    float dy = 0.f;
+    if (a.maxY < b.minY) dy = b.minY - a.maxY;
+    else if (b.maxY < a.minY) dy = a.minY - b.maxY;
+
+    if (dx == 0.f && dy == 0.f) return 0.f;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+float PhysicsSim::evalSlopeSurfaceY(WorldObject const& slope, float x) noexcept {
+    float w = std::max(slope.hitbox.width(), 1.f);
+    float t = std::clamp((x - slope.hitbox.minX) / w, 0.f, 1.f);
+    // Direction 0: ascending floor (/), 1: descending floor (\)
+    // Direction 2: descending ceiling (\), 3: ascending ceiling (/)
+    bool ascending = (slope.slopeDirection == 0 || slope.slopeDirection == 3);
+    if (ascending) {
+        return slope.hitbox.minY + t * slope.hitbox.height();
+    }
+    return slope.hitbox.maxY - t * slope.hitbox.height();
+}
+
+void PhysicsSim::performSpiderTeleport(
+    SimState& state,
+    std::span<WorldObject const> objects,
+    float hazardPadding
+) noexcept {
+    float half = outerHalfSize(state);
+    bool goingUp = !state.upsideDown; // Normal gravity teleports upward; inverted teleports downward.
+    float targetY = goingUp
+        ? (state.hasCeiling ? (state.ceilingY - half) : (state.y + 300.f))
+        : (state.floorY + half);
+
+    // Search for the nearest solid surface directly above/below player X.
+    for (auto const& obj : objects) {
+        if (obj.kind != ObjectKind::Solid && obj.kind != ObjectKind::Breakable) continue;
+        if (obj.passable) continue;
+        if (state.x + half * 0.8f < obj.hitbox.minX || state.x - half * 0.8f > obj.hitbox.maxX) {
+            continue;
+        }
+        if (goingUp) {
+            float candidate = obj.hitbox.minY - half;
+            if (candidate >= state.y && candidate < targetY) {
+                targetY = candidate;
+            }
+        } else {
+            float candidate = obj.hitbox.maxY + half;
+            if (candidate <= state.y && candidate > targetY) {
+                targetY = candidate;
+            }
+        }
+    }
+
+    // Check if the landing point overlaps a hazard.
+    Rect landingBox{ state.x - half, targetY - half, state.x + half, targetY + half };
+    for (auto const& obj : objects) {
+        if (obj.kind == ObjectKind::Hazard || obj.kind == ObjectKind::HazardSlope) {
+            if (landingBox.intersects(obj.hitbox.expanded(hazardPadding))) {
+                state.alive = false;
+                return;
+            }
+        }
+    }
+
+    state.y = targetY;
+    state.vy = 0.f;
+    state.upsideDown = !state.upsideDown;
+    state.onGround = true;
+}
+
+StepMetrics PhysicsSim::step(
+    SimState& state,
+    bool holdButton,
+    float dt,
+    std::span<WorldObject const> objects,
+    ActivatedSet& activated,
+    float hazardPadding
+) noexcept {
+    StepMetrics metrics{};
+    if (!state.alive || dt <= 0.f) {
+        return metrics;
+    }
+
+    bool const risingEdge = holdButton && !state.holding;
+    if (risingEdge) {
+        state.jumpBuffered = true;
+    } else if (!holdButton) {
+        state.jumpBuffered = false;
+    }
+
+    float const gravSign = state.upsideDown ? -1.f : 1.f;
+    float const dirX = state.goingLeft ? -1.f : 1.f;
+    float const vx = horizontalSpeed(state);
+    float const gMod = state.gravityMod > 0.1f ? state.gravityMod : 1.f;
+
+    float const prevY = state.y;
+    float const half = outerHalfSize(state);
+
+    // 1. Apply input & vertical kinematics for the active gamemode.
+    if (state.isDashing) {
+        if (!holdButton) {
+            state.isDashing = false;
+        } else {
+            state.x += std::cos(state.dashAngleRad) * state.dashSpeed * dirX * dt;
+            state.y += std::sin(state.dashAngleRad) * state.dashSpeed * dt;
+            state.vy = std::sin(state.dashAngleRad) * state.dashSpeed;
+            state.onGround = false;
+        }
+    }
+
+    if (!state.isDashing) {
+        switch (state.mode) {
+            case PlayerMode::Cube: {
+                if (state.onGround && holdButton) {
+                    state.vy = (state.mini ? kCubeJumpMini : kCubeJumpNormal) * gravSign;
+                    state.onGround = false;
+                    state.jumpBuffered = false;
+                }
+                float grav = (state.mini ? kCubeGravityMini : kCubeGravityNormal) * gMod;
+                state.vy -= grav * gravSign * dt;
+                if (state.vy * gravSign < -kCubeMaxFall) {
+                    state.vy = -kCubeMaxFall * gravSign;
+                }
+                break;
+            }
+            case PlayerMode::Ship: {
+                float acc = holdButton
+                    ? (state.mini ? kShipThrustMini : kShipThrustNormal)
+                    : -(state.mini ? kShipGravityMini : kShipGravityNormal);
+                state.vy += acc * gMod * gravSign * dt;
+                float maxUp = state.mini ? kShipMaxUpMini : kShipMaxUpNormal;
+                float maxDown = state.mini ? kShipMaxDownMini : kShipMaxDownNormal;
+                float signedVy = state.vy * gravSign;
+                signedVy = std::clamp(signedVy, -maxDown, maxUp);
+                state.vy = signedVy * gravSign;
+                state.onGround = false;
+                break;
+            }
+            case PlayerMode::Ball: {
+                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                    state.upsideDown = !state.upsideDown;
+                    float newGravSign = state.upsideDown ? -1.f : 1.f;
+                    state.vy = -125.f * newGravSign;
+                    state.onGround = false;
+                    state.jumpBuffered = false;
+                }
+                float curGrav = state.upsideDown ? -1.f : 1.f;
+                float grav = (state.mini ? kBallGravityMini : kBallGravityNormal) * gMod;
+                state.vy -= grav * curGrav * dt;
+                if (state.vy * curGrav < -kBallMaxFall) {
+                    state.vy = -kBallMaxFall * curGrav;
+                }
+                break;
+            }
+            case PlayerMode::UFO: {
+                if (risingEdge) {
+                    state.vy = (state.mini ? kUfoJumpMini : kUfoJumpNormal) * gravSign;
+                    state.onGround = false;
+                    state.jumpBuffered = false;
+                }
+                float grav = (state.mini ? kUfoGravityMini : kUfoGravityNormal) * gMod;
+                state.vy -= grav * gravSign * dt;
+                if (state.vy * gravSign < -kUfoMaxFall) {
+                    state.vy = -kUfoMaxFall * gravSign;
+                }
+                break;
+            }
+            case PlayerMode::Wave: {
+                float slope = state.mini ? 2.0f : 1.0f;
+                state.vy = (holdButton ? 1.f : -1.f) * slope * vx * gravSign;
+                state.onGround = false;
+                break;
+            }
+            case PlayerMode::Robot: {
+                if (state.onGround && holdButton) {
+                    state.vy = (state.mini ? kRobotInitJumpMini : kRobotInitJumpNormal) * gravSign;
+                    state.robotBoostTimer = kRobotMaxBoostTime;
+                    state.onGround = false;
+                    state.jumpBuffered = false;
+                } else if (holdButton && state.robotBoostTimer > 0.f) {
+                    float boostDt = std::min(dt, state.robotBoostTimer);
+                    state.vy += kRobotBoostAccel * gravSign * boostDt;
+                    state.robotBoostTimer -= boostDt;
+                } else if (!holdButton) {
+                    state.robotBoostTimer = 0.f;
+                }
+                float grav = (state.mini ? kCubeGravityMini : kCubeGravityNormal) * gMod;
+                state.vy -= grav * gravSign * dt;
+                if (state.vy * gravSign < -kCubeMaxFall) {
+                    state.vy = -kCubeMaxFall * gravSign;
+                }
+                break;
+            }
+            case PlayerMode::Spider: {
+                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                    state.jumpBuffered = false;
+                    performSpiderTeleport(state, objects, hazardPadding);
+                    if (!state.alive) {
+                        state.holding = holdButton;
+                        return metrics;
+                    }
+                } else {
+                    float grav = (state.mini ? kCubeGravityMini : kCubeGravityNormal) * gMod;
+                    state.vy -= grav * gravSign * dt;
+                    if (state.vy * gravSign < -kCubeMaxFall) {
+                        state.vy = -kCubeMaxFall * gravSign;
+                    }
+                }
+                break;
+            }
+            case PlayerMode::Swing: {
+                if (risingEdge) {
+                    state.upsideDown = !state.upsideDown;
+                    state.jumpBuffered = false;
+                }
+                float curGrav = state.upsideDown ? -1.f : 1.f;
+                float acc = (state.mini ? kSwingAccelMini : kSwingAccelNormal) * gMod;
+                state.vy -= acc * curGrav * dt;
+                state.vy = std::clamp(state.vy, -kSwingMaxVy, kSwingMaxVy);
+                state.onGround = false;
+                break;
+            }
+        }
+
+        state.x += vx * dirX * dt;
+        state.y += state.vy * dt;
+    }
+
+    state.holding = holdButton;
+
+    bool landedThisStep = false;
+    float const curGravSign = state.upsideDown ? -1.f : 1.f;
+
+    // 2. Floor and ceiling constraints.
+    float minAllowedY = state.floorY + half;
+    if (state.y <= minAllowedY) {
+        state.y = minAllowedY;
+        if (state.vy < 0.f) state.vy = 0.f;
+        if (!state.upsideDown) {
+            landedThisStep = true;
+            state.robotBoostTimer = 0.f;
+        }
+    }
+
+    if (state.hasCeiling) {
+        float maxAllowedY = state.ceilingY - half;
+        if (state.y >= maxAllowedY) {
+            state.y = maxAllowedY;
+            if (state.vy > 0.f) state.vy = 0.f;
+            if (state.upsideDown) {
+                landedThisStep = true;
+                state.robotBoostTimer = 0.f;
+            }
+        }
+    } else if (state.y > state.ceilingY + 250.f || state.y < state.floorY - 250.f) {
+        // Out of level vertical bounds.
+        state.alive = false;
+        return metrics;
+    }
+
+    // 3. Collide with nearby level objects.
+    Rect pOuter = outerRect(state);
+    Rect pInner = innerRect(state);
+    constexpr float kSnapTolerance = 11.5f;
+
+    for (auto const& obj : objects) {
+        // Fast X-axis rejection.
+        if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
+            continue;
+        }
+
+        switch (obj.kind) {
+            case ObjectKind::None:
+                break;
+
+            case ObjectKind::Hazard:
+            case ObjectKind::HazardSlope: {
+                float dist = rectDistance(pOuter, obj.hitbox);
+                if (dist < metrics.nearestHazardDist) {
+                    metrics.nearestHazardDist = dist;
+                }
+                if (pOuter.intersects(obj.hitbox.expanded(hazardPadding))) {
+                    state.alive = false;
+                    return metrics;
+                }
+                break;
+            }
+
+            case ObjectKind::Solid:
+            case ObjectKind::Breakable: {
+                if (obj.passable) break;
+
+                // Track clearance to solid front/wall surfaces for smooth corridor flying.
+                if (state.mode == PlayerMode::Wave) {
+                    float dist = rectDistance(pOuter, obj.hitbox);
+                    if (dist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = dist;
+                    }
+                    if (pOuter.intersects(obj.hitbox.expanded(hazardPadding * 0.6f))) {
+                        state.alive = false;
+                        return metrics;
+                    }
+                    break;
+                }
+
+                if (!pOuter.intersects(obj.hitbox)) {
+                    // Check near-front wall distance for corridor guidance.
+                    if (obj.hitbox.minY < pOuter.maxY && obj.hitbox.maxY > pOuter.minY) {
+                        float dist = rectDistance(pOuter, obj.hitbox);
+                        if (dist < metrics.nearestHazardDist) {
+                            metrics.nearestHazardDist = dist;
+                        }
+                    }
+                    break;
+                }
+
+                // Determine whether we are landing on top, hitting underside, or crashing into side.
+                float prevBottom = prevY - half;
+                float prevTop = prevY + half;
+
+                bool fromTop = (prevBottom >= obj.hitbox.maxY - kSnapTolerance) && (state.vy <= 15.f);
+                bool fromBottom = (prevTop <= obj.hitbox.minY + kSnapTolerance) && (state.vy >= -15.f);
+
+                if (fromTop) {
+                    if (!state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
+                        state.y = obj.hitbox.maxY + half;
+                        if (state.vy < 0.f) state.vy = 0.f;
+                        if (!state.upsideDown) {
+                            landedThisStep = true;
+                            state.robotBoostTimer = 0.f;
+                        }
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
+                    } else {
+                        // Upside-down Cube/Robot hitting head on top surface of a block.
+                        state.alive = false;
+                        return metrics;
+                    }
+                } else if (fromBottom) {
+                    if (state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
+                        state.y = obj.hitbox.minY - half;
+                        if (state.vy > 0.f) state.vy = 0.f;
+                        if (state.upsideDown) {
+                            landedThisStep = true;
+                            state.robotBoostTimer = 0.f;
+                        }
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
+                    } else if (obj.kind == ObjectKind::Breakable) {
+                        // Normal Cube/Robot breaks breakable block on headbonk instead of dying.
+                        state.vy = -80.f;
+                    } else {
+                        // Headbonk kills Cube/Robot.
+                        state.alive = false;
+                        return metrics;
+                    }
+                } else if (pInner.intersects(obj.hitbox)) {
+                    // Inner crush hitbox hit the front/interior of a solid block.
+                    state.alive = false;
+                    return metrics;
+                }
+                break;
+            }
+
+            case ObjectKind::Slope: {
+                if (obj.passable || !pOuter.intersects(obj.hitbox)) break;
+                float surfaceY = evalSlopeSurfaceY(obj, state.x);
+                bool isCeilingSlope = (obj.slopeDirection == 2 || obj.slopeDirection == 3);
+                if (!isCeilingSlope) {
+                    float minY = surfaceY + half;
+                    if (state.y < minY && prevY >= surfaceY - kSnapTolerance) {
+                        state.y = minY;
+                        if (state.vy < 0.f) state.vy = 0.f;
+                        if (!state.upsideDown) landedThisStep = true;
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
+                    }
+                } else {
+                    float maxY = surfaceY - half;
+                    if (state.y > maxY && prevY <= surfaceY + kSnapTolerance) {
+                        state.y = maxY;
+                        if (state.vy > 0.f) state.vy = 0.f;
+                        if (state.upsideDown) landedThisStep = true;
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
+                    }
+                }
+                break;
+            }
+
+            // ---- Jump Pads (automatic on touch) ----
+            case ObjectKind::YellowPad:
+            case ObjectKind::PinkPad:
+            case ObjectKind::RedPad:
+            case ObjectKind::GravityPad:
+            case ObjectKind::SpiderPad: {
+                if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
+                if (!pOuter.intersects(obj.hitbox)) break;
+                activated.insert(obj.uniqueId);
+                metrics.hitOrbOrPad = true;
+                landedThisStep = false;
+                state.onGround = false;
+
+                if (obj.kind == ObjectKind::YellowPad) {
+                    state.vy = (state.mini ? 690.f : 800.f) * curGravSign;
+                } else if (obj.kind == ObjectKind::PinkPad) {
+                    state.vy = (state.mini ? 530.f : 610.f) * curGravSign;
+                } else if (obj.kind == ObjectKind::RedPad) {
+                    state.vy = (state.mini ? 890.f : 1030.f) * curGravSign;
+                } else if (obj.kind == ObjectKind::GravityPad) {
+                    state.upsideDown = !state.upsideDown;
+                    float ng = state.upsideDown ? -1.f : 1.f;
+                    state.vy = 320.f * ng;
+                } else if (obj.kind == ObjectKind::SpiderPad) {
+                    performSpiderTeleport(state, objects, hazardPadding);
+                    if (!state.alive) return metrics;
+                }
+                break;
+            }
+
+            // ---- Jump Orbs (activated on rising edge or buffered press) ----
+            case ObjectKind::YellowOrb:
+            case ObjectKind::PinkOrb:
+            case ObjectKind::RedOrb:
+            case ObjectKind::BlueOrb:
+            case ObjectKind::GreenOrb:
+            case ObjectKind::BlackOrb:
+            case ObjectKind::SpiderOrb:
+            case ObjectKind::DashOrb:
+            case ObjectKind::GravityDashOrb: {
+                if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
+                if (!pOuter.intersects(obj.hitbox.expanded(4.f))) break;
+                if (!(risingEdge || state.jumpBuffered)) break;
+
+                activated.insert(obj.uniqueId);
+                state.jumpBuffered = false;
+                metrics.hitOrbOrPad = true;
+                landedThisStep = false;
+                state.onGround = false;
+
+                switch (obj.kind) {
+                    case ObjectKind::YellowOrb:
+                        state.vy = (state.mini ? 495.f : 575.f) * curGravSign;
+                        break;
+                    case ObjectKind::PinkOrb:
+                        state.vy = (state.mini ? 380.f : 445.f) * curGravSign;
+                        break;
+                    case ObjectKind::RedOrb:
+                        state.vy = (state.mini ? 680.f : 795.f) * curGravSign;
+                        break;
+                    case ObjectKind::BlueOrb: {
+                        state.upsideDown = !state.upsideDown;
+                        float ng = state.upsideDown ? -1.f : 1.f;
+                        state.vy = 180.f * ng;
+                        break;
+                    }
+                    case ObjectKind::GreenOrb: {
+                        state.upsideDown = !state.upsideDown;
+                        float ng = state.upsideDown ? -1.f : 1.f;
+                        state.vy = (state.mini ? 485.f : 565.f) * ng;
+                        break;
+                    }
+                    case ObjectKind::BlackOrb:
+                        state.vy = -920.f * curGravSign;
+                        break;
+                    case ObjectKind::SpiderOrb:
+                        performSpiderTeleport(state, objects, hazardPadding);
+                        if (!state.alive) return metrics;
+                        break;
+                    case ObjectKind::DashOrb:
+                        state.isDashing = true;
+                        state.dashAngleRad = -obj.rotationDeg * kDegToRad;
+                        state.dashSpeed = std::max(vx * 1.15f, 450.f);
+                        break;
+                    case ObjectKind::GravityDashOrb:
+                        state.upsideDown = !state.upsideDown;
+                        state.isDashing = true;
+                        state.dashAngleRad = -obj.rotationDeg * kDegToRad;
+                        state.dashSpeed = std::max(vx * 1.15f, 450.f);
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            }
+
+            // ---- Gamemode / Gravity / Size / Speed Portals ----
+            case ObjectKind::PortalCube:
+            case ObjectKind::PortalShip:
+            case ObjectKind::PortalBall:
+            case ObjectKind::PortalUFO:
+            case ObjectKind::PortalWave:
+            case ObjectKind::PortalRobot:
+            case ObjectKind::PortalSpider:
+            case ObjectKind::PortalSwing:
+            case ObjectKind::PortalGravityNormal:
+            case ObjectKind::PortalGravityInverse:
+            case ObjectKind::PortalGravityToggle:
+            case ObjectKind::PortalMini:
+            case ObjectKind::PortalRegular:
+            case ObjectKind::PortalSpeedSlow:
+            case ObjectKind::PortalSpeedNormal:
+            case ObjectKind::PortalSpeedFast:
+            case ObjectKind::PortalSpeedFaster:
+            case ObjectKind::PortalSpeedFastest: {
+                if (activated.contains(obj.uniqueId)) break;
+                if (!pOuter.intersects(obj.hitbox)) break;
+                activated.insert(obj.uniqueId);
+                metrics.hitPortal = true;
+
+                auto setBoundedMode = [&](PlayerMode m, float spanHeight) {
+                    state.mode = m;
+                    state.hasCeiling = true;
+                    float portalCenterY = obj.hitbox.centerY();
+                    float halfSpan = spanHeight * 0.5f;
+                    state.floorY = std::max(0.f, portalCenterY - halfSpan);
+                    state.ceilingY = state.floorY + spanHeight;
+                };
+
+                switch (obj.kind) {
+                    case ObjectKind::PortalCube:
+                        state.mode = PlayerMode::Cube;
+                        state.hasCeiling = false;
+                        state.floorY = 0.f;
+                        state.ceilingY = 3000.f;
+                        break;
+                    case ObjectKind::PortalRobot:
+                        state.mode = PlayerMode::Robot;
+                        state.hasCeiling = false;
+                        state.floorY = 0.f;
+                        state.ceilingY = 3000.f;
+                        break;
+                    case ObjectKind::PortalShip:
+                        setBoundedMode(PlayerMode::Ship, 300.f);
+                        break;
+                    case ObjectKind::PortalBall:
+                        setBoundedMode(PlayerMode::Ball, 240.f);
+                        break;
+                    case ObjectKind::PortalUFO:
+                        setBoundedMode(PlayerMode::UFO, 300.f);
+                        break;
+                    case ObjectKind::PortalWave:
+                        setBoundedMode(PlayerMode::Wave, 300.f);
+                        break;
+                    case ObjectKind::PortalSpider:
+                        setBoundedMode(PlayerMode::Spider, 270.f);
+                        break;
+                    case ObjectKind::PortalSwing:
+                        setBoundedMode(PlayerMode::Swing, 300.f);
+                        break;
+                    case ObjectKind::PortalGravityNormal:
+                        state.upsideDown = false;
+                        break;
+                    case ObjectKind::PortalGravityInverse:
+                        state.upsideDown = true;
+                        break;
+                    case ObjectKind::PortalGravityToggle:
+                        state.upsideDown = !state.upsideDown;
+                        break;
+                    case ObjectKind::PortalMini:
+                        state.mini = true;
+                        break;
+                    case ObjectKind::PortalRegular:
+                        state.mini = false;
+                        break;
+                    case ObjectKind::PortalSpeedSlow:
+                        state.playerSpeed = 0.7f;
+                        break;
+                    case ObjectKind::PortalSpeedNormal:
+                        state.playerSpeed = 0.9f;
+                        break;
+                    case ObjectKind::PortalSpeedFast:
+                        state.playerSpeed = 1.1f;
+                        break;
+                    case ObjectKind::PortalSpeedFaster:
+                        state.playerSpeed = 1.3f;
+                        break;
+                    case ObjectKind::PortalSpeedFastest:
+                        state.playerSpeed = 1.6f;
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            }
+        }
+    }
+
+    if (landedThisStep) {
+        state.onGround = true;
+        metrics.landed = true;
+    } else if (!isFlyingBoundedMode(state.mode) || state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider) {
+        // Lose grounded status if we walked off an edge or jumped.
+        if (std::abs(state.vy) > 5.f) {
+            state.onGround = false;
+        }
+    }
+
+    return metrics;
+}
+
+} // namespace autopilot

@@ -1,0 +1,179 @@
+{
+	"geode": "6.0.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "autopilot.gd-autopilot",
+	"name": "GD AutoPilot",
+	"version": "v1.0.0",
+	"developer": "AutoPilot",
+	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
+	"tags": [
+		"gameplay",
+		"utility",
+		"cheat"
+	],
+	"dependencies": {
+		"geode.node-ids": ">=v1.24.1"
+	},
+	"settings": {
+		"section-general": {
+			"type": "title",
+			"name": "AutoPilot Control"
+		},
+		"enabled": {
+			"type": "bool",
+			"name": "Enable AutoPilot",
+			"description": "Master switch for automatic level gameplay.",
+			"default": false
+		},
+		"mode": {
+			"type": "string",
+			"name": "Bot Mode",
+			"description": "hybrid = Live AI + Practice Mode backtrack solver; live-ai = real-time trajectory planner only; practice-solver = exact-physics Practice search; replay = play saved 100% macro.",
+			"default": "hybrid",
+			"one-of": [
+				"hybrid",
+				"live-ai",
+				"practice-solver",
+				"replay"
+			]
+		},
+		"safe-mode": {
+			"type": "bool",
+			"name": "Safe Mode (Recommended)",
+			"description": "Prevents saving stars, progress, and leaderboard submissions while AutoPilot is active so your account stays safe.",
+			"default": true
+		},
+		"auto-practice": {
+			"type": "bool",
+			"name": "Auto-Enter Practice Mode",
+			"description": "Automatically enables Practice Mode when Hybrid or Practice Solver starts.",
+			"default": true
+		},
+		"auto-replay-after-solve": {
+			"type": "bool",
+			"name": "Auto-Replay in Normal Mode After Solve",
+			"description": "Once the Practice Solver reaches 100% and saves a macro, automatically switch to Replay mode in Normal Mode.",
+			"default": true
+		},
+		"section-ai": {
+			"type": "title",
+			"name": "Real-Time AI & Solver Tuning"
+		},
+		"lookahead-seconds": {
+			"type": "float",
+			"name": "AI Lookahead Horizon (sec)",
+			"description": "How far ahead in seconds the real-time beam search simulates trajectories.",
+			"default": 1.15,
+			"min": 0.5,
+			"max": 2.0,
+			"control": {
+				"slider": true,
+				"slider-step": 0.05,
+				"arrows": true,
+				"arrow-step": 0.05
+			}
+		},
+		"beam-width": {
+			"type": "int",
+			"name": "AI Beam Width",
+			"description": "Number of parallel trajectory branches kept per planning step. Higher = smarter, slightly more CPU.",
+			"default": 20,
+			"min": 6,
+			"max": 48,
+			"control": {
+				"slider": true,
+				"slider-step": 2,
+				"arrows": true,
+				"arrow-step": 2
+			}
+		},
+		"replan-interval-ticks": {
+			"type": "int",
+			"name": "AI Replan Interval (240Hz ticks)",
+			"description": "How many physics ticks between full lookahead replans (4 = 60Hz replanning).",
+			"default": 4,
+			"min": 1,
+			"max": 12,
+			"control": {
+				"slider": true,
+				"slider-step": 1,
+				"arrows": true,
+				"arrow-step": 1
+			}
+		},
+		"checkpoint-interval-sec": {
+			"type": "float",
+			"name": "Solver Checkpoint Interval (sec)",
+			"description": "How often the Practice Solver places progress checkpoints while advancing.",
+			"default": 1.25,
+			"min": 0.4,
+			"max": 3.5,
+			"control": {
+				"slider": true,
+				"slider-step": 0.05,
+				"arrows": true,
+				"arrow-step": 0.1
+			}
+		},
+		"max-attempts-per-checkpoint": {
+			"type": "int",
+			"name": "Max Attempts Before Backtrack",
+			"description": "If the solver dies this many times from a checkpoint without making new progress, it deletes that checkpoint and backtracks.",
+			"default": 28,
+			"min": 6,
+			"max": 120,
+			"control": {
+				"slider": true,
+				"slider-step": 2,
+				"arrows": true,
+				"arrow-step": 2
+			}
+		},
+		"section-visuals": {
+			"type": "title",
+			"name": "HUD & Visuals"
+		},
+		"show-hud": {
+			"type": "bool",
+			"name": "Show Status HUD",
+			"description": "Displays current AutoPilot mode, input state, and solver progress in the corner of the screen.",
+			"default": true
+		},
+		"draw-trajectory": {
+			"type": "bool",
+			"name": "Draw AI Predicted Path",
+			"description": "Renders the real-time AI's chosen trajectory in green and rejected lethal branches in red inside the level.",
+			"default": true
+		},
+		"section-keybinds": {
+			"type": "title",
+			"name": "Keybinds"
+		},
+		"toggle-bot-key": {
+			"type": "keybind",
+			"name": "Toggle AutoPilot",
+			"description": "Enable or disable AutoPilot while in a level.",
+			"default": "F6",
+			"category": "gameplay"
+		},
+		"cycle-mode-key": {
+			"type": "keybind",
+			"name": "Cycle Bot Mode",
+			"description": "Switch between Hybrid, Live AI, Practice Solver, and Replay.",
+			"default": "F7",
+			"category": "gameplay"
+		},
+		"toggle-trajectory-key": {
+			"type": "keybind",
+			"name": "Toggle AI Path Overlay",
+			"description": "Show or hide the AI predicted trajectory lines.",
+			"default": "F8",
+			"category": "gameplay"
+		}
+	}
+}

@@ -1,0 +1,14 @@
+build/
+build-*/
+out/
+*.geode
+*.pdb
+*.obj
+*.o
+*.dll
+*.so
+*.dylib
+.vs/
+.vscode/
+.cache/
+CMakeUserPresets.json
