@@ -1,4 +1,5 @@
 #include "bridge/LevelScanner.hpp"
+#include "core/PhysicsSim.hpp"
 
 #include <algorithm>
 #include <cmath>
