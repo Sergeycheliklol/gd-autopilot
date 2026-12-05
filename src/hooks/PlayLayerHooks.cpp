@@ -11,12 +11,14 @@ using namespace autopilot;
 
 class $modify(AutoPilotBaseGameLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        // Let GD advance m_gameState.m_currentProgress first so Record and Replay
+        // inject inputs on the exact same physics step right before PlayerObject::update.
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         if (!m_isEditor) {
             if (auto* pl = typeinfo_cast<PlayLayer*>(this)) {
                 AutoPilotEngine::get().onPhysicsTick(pl, dt, isHalfTick);
             }
         }
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {

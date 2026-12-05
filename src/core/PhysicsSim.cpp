@@ -23,33 +23,33 @@ constexpr float kCubeJumpNormal = 603.7f;
 constexpr float kCubeJumpMini = 485.0f;
 constexpr float kCubeMaxFall = 810.f;
 
-constexpr float kShipThrustNormal = 1015.f;
-constexpr float kShipThrustMini = 1220.f;
-constexpr float kShipGravityNormal = 800.f;
-constexpr float kShipGravityMini = 960.f;
-constexpr float kShipMaxUpNormal = 480.f;
-constexpr float kShipMaxDownNormal = 390.f;
-constexpr float kShipMaxUpMini = 560.f;
-constexpr float kShipMaxDownMini = 460.f;
+constexpr float kShipThrustNormal = 1180.f;
+constexpr float kShipThrustMini = 1420.f;
+constexpr float kShipGravityNormal = 940.f;
+constexpr float kShipGravityMini = 1140.f;
+constexpr float kShipMaxUpNormal = 432.f;
+constexpr float kShipMaxDownNormal = 346.f;
+constexpr float kShipMaxUpMini = 508.f;
+constexpr float kShipMaxDownMini = 407.f;
 
-constexpr float kBallGravityNormal = 1720.f;
+constexpr float kBallGravityNormal = 1863.f;
 constexpr float kBallGravityMini = 1950.f;
-constexpr float kBallMaxFall = 760.f;
+constexpr float kBallMaxFall = 810.f;
 
-constexpr float kUfoGravityNormal = 1670.f;
-constexpr float kUfoGravityMini = 1850.f;
-constexpr float kUfoJumpNormal = 370.f;
-constexpr float kUfoJumpMini = 335.f;
+constexpr float kUfoGravityNormal = 1750.f;
+constexpr float kUfoGravityMini = 1900.f;
+constexpr float kUfoJumpNormal = 378.f;
+constexpr float kUfoJumpMini = 367.f;
 constexpr float kUfoMaxFall = 680.f;
 
-constexpr float kRobotInitJumpNormal = 435.f;
-constexpr float kRobotInitJumpMini = 385.f;
-constexpr float kRobotBoostAccel = 1650.f;
+constexpr float kRobotInitJumpNormal = 445.f;
+constexpr float kRobotInitJumpMini = 390.f;
+constexpr float kRobotBoostAccel = 1750.f;
 constexpr float kRobotMaxBoostTime = 0.24f;
 
-constexpr float kSwingAccelNormal = 1240.f;
-constexpr float kSwingAccelMini = 1420.f;
-constexpr float kSwingMaxVy = 460.f;
+constexpr float kSwingAccelNormal = 1242.f;
+constexpr float kSwingAccelMini = 1863.f;
+constexpr float kSwingMaxVy = 432.f;
 
 inline bool isFlyingBoundedMode(PlayerMode m) noexcept {
     return m == PlayerMode::Ship
@@ -71,8 +71,8 @@ inline bool isSafeCeilingSlideMode(PlayerMode m) noexcept {
 } // namespace
 
 float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
-    // Standard GD speed tiers (m_playerSpeed):
-    // 0.7 -> 251.16, 0.9 -> 311.58, 1.1 -> 387.42, 1.3 -> 468.00, 1.6 -> 576.00
+    // Exact GD 2.2 horizontal velocities in world units/sec for each m_playerSpeed tier.
+    // Note: PlayerObject::m_speedMultiplier is ~5.77 (built into GD's base speed), NOT 1.0!
     float base = 311.58f;
     float sp = state.playerSpeed;
     if (sp < 0.8f) {
@@ -82,14 +82,17 @@ float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
     } else if (sp < 1.2f) {
         base = 387.42f;
     } else if (sp < 1.45f) {
-        base = 468.f;
+        base = 468.00f;
     } else {
-        base = 576.f;
+        base = 576.00f;
     }
 
-    float mult = state.speedMultiplier > 0.05f ? state.speedMultiplier : 1.f;
+    // Scale relative to standard GD speedMultiplier (5.77000189) if custom modifiers are active.
+    float multScale = (state.speedMultiplier > 0.5f)
+        ? (state.speedMultiplier / kDefaultSpeedMultiplier)
+        : 1.f;
     float tw = state.timeWarp > 0.05f ? state.timeWarp : 1.f;
-    return base * mult * tw;
+    return base * multScale * tw;
 }
 
 float PhysicsSim::outerHalfSize(SimState const& state) noexcept {
@@ -332,6 +335,7 @@ StepMetrics PhysicsSim::step(
             case PlayerMode::Swing: {
                 if (risingEdge) {
                     state.upsideDown = !state.upsideDown;
+                    state.vy *= 0.8f;
                     state.jumpBuffered = false;
                 }
                 float curGrav = state.upsideDown ? -1.f : 1.f;
@@ -634,7 +638,7 @@ StepMetrics PhysicsSim::step(
                     state.hasCeiling = true;
                     float portalCenterY = obj.hitbox.centerY();
                     float halfSpan = spanHeight * 0.5f;
-                    state.floorY = std::max(0.f, portalCenterY - halfSpan);
+                    state.floorY = std::max(kGroundFloorY, portalCenterY - halfSpan);
                     state.ceilingY = state.floorY + spanHeight;
                 };
 
@@ -642,13 +646,13 @@ StepMetrics PhysicsSim::step(
                     case ObjectKind::PortalCube:
                         state.mode = PlayerMode::Cube;
                         state.hasCeiling = false;
-                        state.floorY = 0.f;
+                        state.floorY = kGroundFloorY;
                         state.ceilingY = 3000.f;
                         break;
                     case ObjectKind::PortalRobot:
                         state.mode = PlayerMode::Robot;
                         state.hasCeiling = false;
-                        state.floorY = 0.f;
+                        state.floorY = kGroundFloorY;
                         state.ceilingY = 3000.f;
                         break;
                     case ObjectKind::PortalShip:

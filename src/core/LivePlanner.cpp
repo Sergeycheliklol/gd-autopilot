@@ -11,17 +11,17 @@ namespace {
 constexpr float kSimDt = 1.0f / 60.0f;
 
 inline int segmentStepsForMode(PlayerMode mode, int depth) noexcept {
-    // Use finer temporal resolution right in front of the player (depth 0-2)
-    // so jump timings, orb clicks, and tight wave turns are crisp.
-    if (depth == 0) return 2;
+    // Razor-sharp 1-step (16.7ms) branching immediately ahead of the player
+    // so Cube/Orb jump timing and Wave/Ship corrections are crisp.
+    if (depth == 0) return 1;
     if (depth == 1) return 2;
-    if (depth == 2) return 3;
+    if (depth == 2) return 2;
+    if (depth == 3) return 3;
 
     switch (mode) {
         case PlayerMode::Wave:
         case PlayerMode::Ship:
         case PlayerMode::Swing:
-            return 3;
         case PlayerMode::UFO:
             return 3;
         case PlayerMode::Cube:
@@ -40,6 +40,18 @@ inline bool isTapSensitiveMode(PlayerMode mode) noexcept {
         || mode == PlayerMode::Swing;
 }
 
+inline bool isOrbKind(ObjectKind k) noexcept {
+    return k == ObjectKind::YellowOrb
+        || k == ObjectKind::PinkOrb
+        || k == ObjectKind::RedOrb
+        || k == ObjectKind::BlueOrb
+        || k == ObjectKind::GreenOrb
+        || k == ObjectKind::BlackOrb
+        || k == ObjectKind::SpiderOrb
+        || k == ObjectKind::DashOrb
+        || k == ObjectKind::GravityDashOrb;
+}
+
 } // namespace
 
 void LivePlanner::reset() noexcept {
@@ -47,14 +59,29 @@ void LivePlanner::reset() noexcept {
     m_hasCommittedAction = false;
 }
 
+bool LivePlanner::hasNearbyOrb(
+    SimState const& state,
+    std::span<WorldObject const> objects
+) noexcept {
+    float minX = state.goingLeft ? (state.x - 105.f) : (state.x - 25.f);
+    float maxX = state.goingLeft ? (state.x + 25.f) : (state.x + 105.f);
+    for (auto const& obj : objects) {
+        if (!isOrbKind(obj.kind)) continue;
+        if (obj.hitbox.maxX >= minX && obj.hitbox.minX <= maxX) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int LivePlanner::stateBucketKey(SimState const& state) noexcept {
-    // Discretize state to preserve diverse trajectories in the beam.
-    int yBucket = static_cast<int>(std::floor(state.y / 14.f));
-    int vyBucket = static_cast<int>(std::floor(state.vy / 110.f));
+    int yBucket = static_cast<int>(std::floor(state.y / 12.f));
+    int vyBucket = static_cast<int>(std::floor(state.vy / 95.f));
     int flags = (static_cast<int>(state.mode) & 7)
         | (state.upsideDown ? 8 : 0)
         | (state.holding ? 16 : 0)
-        | (state.onGround ? 32 : 0);
+        | (state.onGround ? 32 : 0)
+        | (state.isDashing ? 64 : 0);
     return (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
 }
 
@@ -69,52 +96,54 @@ float LivePlanner::evaluateNode(
 
     // 1. Survival is overwhelmingly the primary objective.
     if (node.state.alive) {
-        score += 10000.f + node.survivedSec * 2200.f;
+        score += 12000.f + node.survivedSec * 2400.f;
     } else {
-        // Still reward surviving longer so we maximize reaction time even in tight traps.
-        score += node.survivedSec * 1800.f - (horizonSec - node.survivedSec) * 2600.f;
+        score += node.survivedSec * 1900.f - (horizonSec - node.survivedSec) * 3200.f;
     }
 
-    // 2. Clearance from hazards & lethal walls (capped so open sky doesn't outweigh safety).
-    float clampedClearance = std::min(node.minClearance, 75.f);
-    score += clampedClearance * 6.5f;
+    // 2. Smooth proximity clearance reward + danger-zone repulsion.
+    //    This makes Cubes jump at the optimal sweet-spot over spikes instead of grazing tips,
+    //    and keeps Ship/Wave smoothly centered inside corridors.
+    float clampedClearance = std::min(node.minClearance, 65.f);
+    score += clampedClearance * 9.0f;
+    score -= node.dangerExposure * 58.f;
 
-    // 3. Corridor centering for bounded flight modes (Ship, Wave, UFO, Swing).
+    // 3. Corridor centering & vertical smoothness for bounded flight modes.
     if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
         float halfSpan = std::max(0.5f * (node.state.ceilingY - node.state.floorY), 30.f);
         float normDist = std::abs(node.state.y - midY) / halfSpan;
-        score -= normDist * 38.f;
+        score -= normDist * 42.f;
 
-        // Also prefer controlled vertical speed in Ship/Swing so the bot flies smoothly.
         if (node.state.mode == PlayerMode::Ship || node.state.mode == PlayerMode::Swing) {
-            score -= std::abs(node.state.vy) * 0.045f;
+            score -= std::abs(node.state.vy) * 0.055f;
         }
     }
 
-    // 4. Prefer staying grounded / stable in Cube/Robot when there is no danger.
-    if ((node.state.mode == PlayerMode::Cube || node.state.mode == PlayerMode::Robot) && node.state.onGround) {
-        score += 18.f;
+    // 4. Tiny tie-breaker for clean grounded travel when completely clear of danger
+    //    (small enough that it NEVER delays a needed jump!).
+    if ((node.state.mode == PlayerMode::Cube || node.state.mode == PlayerMode::Robot)
+        && node.state.onGround && node.dangerExposure < 0.05f) {
+        score += 4.f;
     }
 
-    // 5. Mildly discourage erratic rapid button fluttering when safe.
-    score -= static_cast<float>(node.switches) * 3.2f;
+    // 5. Mild switch penalty prevents useless rapid jitter when safe.
+    score -= static_cast<float>(node.switches) * 1.8f;
 
-    // 6. Plan continuity / hysteresis prevents frame-to-frame oscillation.
+    // 6. Small plan continuity hysteresis to avoid frame-to-frame flip-flopping.
     if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
-        score += 14.f;
+        score += 5.f;
     }
 
-    // 7. Penalize trajectories passing through previously recorded real-engine death zones
-    //    with the same input that caused the death.
+    // 7. Strong avoidance of real-engine DeathZones recorded from prior deaths.
     if (!deathZones.empty() && !node.path.empty()) {
         for (auto const& dz : deathZones) {
             for (auto const& pt : node.path) {
                 float dx = pt.x - dz.x;
                 float dy = pt.y - dz.y;
-                if (dx * dx + dy * dy < 32.f * 32.f) {
-                    float penalty = (node.firstAction == dz.wasHolding) ? 900.f : 180.f;
-                    score -= penalty * static_cast<float>(std::min(dz.weight, 5));
+                if (dx * dx + dy * dy < 36.f * 36.f) {
+                    float penalty = (node.firstAction == dz.wasHolding) ? 1100.f : 220.f;
+                    score -= penalty * static_cast<float>(std::min(dz.weight, 6));
                     break;
                 }
             }
@@ -137,11 +166,9 @@ PlanResult LivePlanner::plan(
         return result;
     }
 
-    float const horizonSec = std::clamp(config.lookaheadSeconds, 0.4f, 2.2f);
-    int const beamWidth = std::clamp(config.beamWidth, 4, 64);
+    float const horizonSec = std::clamp(config.lookaheadSeconds, 0.5f, 2.2f);
+    int const beamWidth = std::clamp(config.beamWidth, 6, 64);
 
-    // Quick optimization: if no interactive objects are anywhere in lookahead range
-    // and we're not in a flight mode needing hover control, release safely.
     bool needsHover = currentState.mode == PlayerMode::Ship
         || currentState.mode == PlayerMode::Wave
         || currentState.mode == PlayerMode::UFO
@@ -152,20 +179,25 @@ PlanResult LivePlanner::plan(
         result.holdButton = false;
         result.survivedHorizon = true;
         result.survivedSeconds = horizonSec;
+        result.actionSchedule.assign(8, false);
         result.bestPath.push_back({ currentState.x, currentState.y });
-        result.bestPath.push_back({ currentState.x + PhysicsSim::horizontalSpeed(currentState) * horizonSec * (currentState.goingLeft ? -1.f : 1.f), currentState.y });
+        result.bestPath.push_back({
+            currentState.x + PhysicsSim::horizontalSpeed(currentState) * horizonSec * (currentState.goingLeft ? -1.f : 1.f),
+            currentState.y
+        });
         m_lastDecision = false;
         m_hasCommittedAction = true;
         return result;
     }
 
     std::vector<BeamNode> frontier;
-    frontier.reserve(static_cast<size_t>(beamWidth) * 2);
+    frontier.reserve(static_cast<size_t>(beamWidth) * 3);
 
     BeamNode root{};
     root.state = currentState;
     root.lastAction = currentState.holding;
-    root.path.reserve(24);
+    root.path.reserve(28);
+    root.actions.reserve(90);
     root.path.push_back({ currentState.x, currentState.y });
     frontier.push_back(std::move(root));
 
@@ -183,36 +215,46 @@ PlanResult LivePlanner::plan(
         }
 
         std::vector<BeamNode> nextFrontier;
-        nextFrontier.reserve(frontier.size() * 2);
+        nextFrontier.reserve(frontier.size() * 3);
 
         for (auto const& parent : frontier) {
-            // Branch on candidate actions for this segment.
-            // Normally 2 actions: RELEASE (false) and HOLD (true).
-            // For tap-sensitive modes (UFO, Ball, Spider, Swing), also consider a brief TAP
-            // (hold for 1 step then release) if currently not holding, so the bot can double-tap!
-            int const numActions = (isTapSensitiveMode(parent.state.mode) && steps >= 2 && !parent.lastAction) ? 3 : 2;
+            bool orbNear = hasNearbyOrb(parent.state, nearbyObjects);
+            bool allowTap = (steps >= 2) && (isTapSensitiveMode(parent.state.mode) || orbNear);
+
+            // Candidate patterns:
+            // 0: RELEASE all steps
+            // 1: HOLD all steps
+            // 2 (optional): TAP (if not holding -> hold 1 step then release;
+            //                    if holding & orb nearby -> release 1 step then press!)
+            int const numActions = allowTap ? 3 : 2;
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
-                bool holdFirst = (actionIdx != 0);
-                bool holdRest = (actionIdx == 1); // actionIdx==2 is tap (1 step hold, then release)
-
                 BeamNode child = parent;
-                if (depth == 0) {
-                    child.firstAction = holdFirst;
-                }
-                if (holdFirst != child.lastAction) {
-                    child.switches++;
-                }
 
-                // Slightly larger hazard padding early on for cautious safety margin.
-                float pad = (depth < 4) ? 2.0f : 1.0f;
+                float pad = (depth < 5) ? 2.2f : 1.2f;
 
                 for (int s = 0; s < steps; ++s) {
-                    bool input = (s == 0) ? holdFirst : holdRest;
-                    if (s > 0 && input != child.lastAction) {
+                    bool input = false;
+                    if (actionIdx == 0) {
+                        input = false;
+                    } else if (actionIdx == 1) {
+                        input = true;
+                    } else {
+                        if (!parent.lastAction) {
+                            input = (s == 0); // Crisp tap
+                        } else {
+                            input = (s > 0);  // Release then re-press (for mid-air orbs!)
+                        }
+                    }
+
+                    if (depth == 0 && s == 0) {
+                        child.firstAction = input;
+                    }
+                    if (input != child.lastAction) {
                         child.switches++;
                     }
                     child.lastAction = input;
+                    child.actions.push_back(input);
 
                     StepMetrics m = PhysicsSim::step(
                         child.state,
@@ -226,6 +268,10 @@ PlanResult LivePlanner::plan(
                     if (m.nearestHazardDist < child.minClearance) {
                         child.minClearance = m.nearestHazardDist;
                     }
+                    if (m.nearestHazardDist < 34.f) {
+                        float ratio = 1.f - (m.nearestHazardDist / 34.f);
+                        child.dangerExposure += ratio * ratio;
+                    }
 
                     if (!child.state.alive) {
                         child.path.push_back({ child.state.x, child.state.y });
@@ -234,16 +280,14 @@ PlanResult LivePlanner::plan(
                     child.survivedSec += kSimDt;
                 }
 
+                child.score = evaluateNode(
+                    child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones
+                );
+
                 if (child.state.alive) {
                     child.path.push_back({ child.state.x, child.state.y });
-                    child.score = evaluateNode(
-                        child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones
-                    );
                     nextFrontier.push_back(std::move(child));
                 } else {
-                    child.score = evaluateNode(
-                        child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones
-                    );
                     if (deadBest.size() < 24) {
                         deadBest.push_back(std::move(child));
                     } else {
@@ -259,7 +303,6 @@ PlanResult LivePlanner::plan(
             }
         }
 
-        // Prune & deduplicate surviving states to keep top `beamWidth` diverse trajectories.
         std::sort(
             nextFrontier.begin(), nextFrontier.end(),
             [](BeamNode const& a, BeamNode const& b) { return a.score > b.score; }
@@ -279,7 +322,6 @@ PlanResult LivePlanner::plan(
             }
         }
 
-        // Fill remaining beam slots if dedup was strict.
         if (static_cast<int>(pruned.size()) < beamWidth) {
             for (auto& candidate : nextFrontier) {
                 if (static_cast<int>(pruned.size()) >= beamWidth) break;
@@ -294,7 +336,6 @@ PlanResult LivePlanner::plan(
         ++depth;
     }
 
-    // Collect up to 6 rejected lethal paths for optional debug visualization.
     size_t maxRejected = std::min<size_t>(deadBest.size(), 6);
     for (size_t i = 0; i < maxRejected; ++i) {
         result.rejectedPaths.push_back(deadBest[i].path);
@@ -310,9 +351,9 @@ PlanResult LivePlanner::plan(
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
+        result.actionSchedule = std::move(bestIt->actions);
         result.bestPath = std::move(bestIt->path);
     } else if (!deadBest.empty()) {
-        // Every branch died within the horizon — pick the branch that survives the longest!
         auto bestIt = std::max_element(
             deadBest.begin(), deadBest.end(),
             [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
@@ -322,6 +363,7 @@ PlanResult LivePlanner::plan(
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
+        result.actionSchedule = std::move(bestIt->actions);
         result.bestPath = std::move(bestIt->path);
     } else {
         result.holdButton = false;

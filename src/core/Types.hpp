@@ -108,12 +108,15 @@ struct WorldObject {
     bool alreadyActivated = false;
 };
 
+inline constexpr float kGroundFloorY = 90.0f;
+inline constexpr float kDefaultSpeedMultiplier = 5.77000189f;
+
 struct SimState {
     float x = 0.f;
-    float y = 15.f;
+    float y = kGroundFloorY + 15.f;
     float vy = 0.f;
     float playerSpeed = 0.9f;
-    float speedMultiplier = 1.f;
+    float speedMultiplier = kDefaultSpeedMultiplier;
     float timeWarp = 1.f;
     float gravityMod = 1.f;
 
@@ -133,8 +136,8 @@ struct SimState {
     float dashAngleRad = 0.f;
     float dashSpeed = 576.f;
 
-    // Vertical gameplay boundaries
-    float floorY = 0.f;
+    // Vertical gameplay boundaries (GD floor is at Y = 90.0)
+    float floorY = kGroundFloorY;
     float ceilingY = 3000.f;
     bool hasCeiling = false;
 
@@ -156,12 +159,12 @@ struct BotConfig {
     bool autoPractice = true;
     bool autoReplayAfterSolve = true;
 
-    float lookaheadSeconds = 1.15f;
-    int beamWidth = 20;
-    int replanIntervalTicks = 4;
+    float lookaheadSeconds = 1.35f;
+    int beamWidth = 28;
+    int replanIntervalTicks = 2;
 
-    float checkpointIntervalSec = 1.25f;
-    int maxAttemptsPerCheckpoint = 28;
+    float checkpointIntervalSec = 0.75f;
+    int maxAttemptsPerCheckpoint = 16;
 
     bool showHud = true;
     bool drawTrajectory = true;
@@ -174,6 +177,8 @@ struct PlanResult {
     float minClearance = 999.f;
     float score = 0.f;
 
+    // Planned 60Hz action sequence so the engine executes crisp timings between replans.
+    std::vector<bool> actionSchedule;
     std::vector<Vec2> bestPath;
     std::vector<std::vector<Vec2>> rejectedPaths;
 };

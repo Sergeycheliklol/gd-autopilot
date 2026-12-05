@@ -14,6 +14,80 @@ AutoPilotEngine& AutoPilotEngine::get() {
     return instance;
 }
 
+PlayerFixState AutoPilotEngine::capturePlayerFix(PlayerObject* p) {
+    PlayerFixState s{};
+    if (!p) return s;
+    s.valid = true;
+    s.position = p->m_position;
+    s.yVelocity = p->m_yVelocity;
+    s.fallSpeed = p->m_fallSpeed;
+    s.gravity = p->m_gravity;
+    s.yStart = p->m_yStart;
+    s.speedMultiplier = p->m_speedMultiplier;
+    s.playerSpeed = p->m_playerSpeed;
+    s.gravityMod = p->m_gravityMod;
+    s.isOnGround = p->m_isOnGround;
+    s.touchingGround = p->m_touchingGround;
+    s.isRising = p->m_isRising;
+    s.hasStartedFalling = p->m_hasStartedFalling;
+    s.isDashing = p->m_isDashing;
+    s.dashX = p->m_dashX;
+    s.dashY = p->m_dashY;
+    s.dashAngle = p->m_dashAngle;
+    s.dashStartTime = p->m_dashStartTime;
+    s.rotationSpeed = p->m_rotationSpeed;
+    s.rotateSpeed = p->m_rotateSpeed;
+    s.isRotating = p->m_isRotating;
+    s.ballSpinning = p->m_ballSpinning;
+    s.lastFlipTime = p->m_lastFlipTime;
+    s.lastLandTime = p->m_lastLandTime;
+    s.lastJumpTime = p->m_lastJumpTime;
+    s.isOnSlope = p->m_isOnSlope;
+    s.wasOnSlope = p->m_wasOnSlope;
+    s.slopeVelocity = p->m_slopeVelocity;
+    s.slopeAngle = p->m_slopeAngle;
+    s.currentSlopeYVelocity = p->m_currentSlopeYVelocity;
+    s.groundYVelocity = p->m_groundYVelocity;
+    s.yVelocityRelated = p->m_yVelocityRelated;
+    return s;
+}
+
+void AutoPilotEngine::applyPlayerFix(PlayerObject* p, PlayerFixState const& s) {
+    if (!p || !s.valid) return;
+    p->setPosition(s.position);
+    p->m_position = s.position;
+    p->m_yVelocity = s.yVelocity;
+    p->m_fallSpeed = s.fallSpeed;
+    p->m_gravity = s.gravity;
+    p->m_yStart = s.yStart;
+    p->m_speedMultiplier = s.speedMultiplier;
+    p->m_playerSpeed = s.playerSpeed;
+    p->m_gravityMod = s.gravityMod;
+    p->m_isOnGround = s.isOnGround;
+    p->m_touchingGround = s.touchingGround;
+    p->m_isRising = s.isRising;
+    p->m_hasStartedFalling = s.hasStartedFalling;
+    p->m_isDashing = s.isDashing;
+    p->m_dashX = s.dashX;
+    p->m_dashY = s.dashY;
+    p->m_dashAngle = s.dashAngle;
+    p->m_dashStartTime = s.dashStartTime;
+    p->m_rotationSpeed = s.rotationSpeed;
+    p->m_rotateSpeed = s.rotateSpeed;
+    p->m_isRotating = s.isRotating;
+    p->m_ballSpinning = s.ballSpinning;
+    p->m_lastFlipTime = s.lastFlipTime;
+    p->m_lastLandTime = s.lastLandTime;
+    p->m_lastJumpTime = s.lastJumpTime;
+    p->m_isOnSlope = s.isOnSlope;
+    p->m_wasOnSlope = s.wasOnSlope;
+    p->m_slopeVelocity = s.slopeVelocity;
+    p->m_slopeAngle = s.slopeAngle;
+    p->m_currentSlopeYVelocity = s.currentSlopeYVelocity;
+    p->m_groundYVelocity = s.groundYVelocity;
+    p->m_yVelocityRelated = s.yVelocityRelated;
+}
+
 void AutoPilotEngine::syncConfigFromSettings() {
     auto* mod = Mod::get();
     m_config.enabled = mod->getSettingValue<bool>("enabled");
@@ -64,7 +138,7 @@ void AutoPilotEngine::setMode(BotMode mode, bool showNotif) {
         if (!m_savedMacro.hasCompletedMacro()) {
             loadMacroForCurrentLevel();
         }
-        m_savedMacro.resetReplayCursor(m_engineTick);
+        m_savedMacro.resetReplayCursor(m_currentProgress);
     }
 
     if (auto* pl = PlayLayer::get(); pl && m_config.enabled) {
@@ -135,6 +209,15 @@ bool AutoPilotEngine::loadMacroForCurrentLevel() {
         return false;
     }
 
+    // Migrate legacy v1.0.0 240-tick macros to GD's native 480-unit m_currentProgress clock.
+    if (loaded.tps == 240) {
+        for (auto& ev : loaded.events) {
+            ev.tick *= 2;
+        }
+        loaded.totalTicks *= 2;
+        loaded.tps = 480;
+    }
+
     m_savedMacro.loadMacro(std::move(loaded));
     if (m_savedMacro.hasCompletedMacro()) {
         m_statusNote = "Loaded saved 100% macro";
@@ -175,11 +258,15 @@ void AutoPilotEngine::onLevelEntered(PlayLayer* playLayer) {
     m_deathHandledThisAttempt = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
-    m_engineTick = 0;
+    m_currentProgress = 0;
     m_ticksSinceReplan = 0;
+    m_planStartProgress = 0;
+    m_prevOnGround = true;
+    m_prevPlayerMode = PlayerMode::Cube;
     m_currentPercent = 0.f;
     m_statusNote.clear();
-    m_checkpointTicks.clear();
+    m_lastLoadedCheckpoint = nullptr;
+    m_checkpointFixes.clear();
     m_lastPlan = PlanResult{};
 
     m_planner.reset();
@@ -217,6 +304,7 @@ void AutoPilotEngine::onLevelReady(PlayLayer* playLayer) {
 
 void AutoPilotEngine::onBeforeLevelReset(PlayLayer* playLayer) {
     if (!playLayer) return;
+    m_lastLoadedCheckpoint = nullptr;
 
     if (m_pendingSwitchToReplay) {
         m_pendingSwitchToReplay = false;
@@ -240,12 +328,49 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_plannerP2.reset();
     m_lastPlan = PlanResult{};
 
+    int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    m_currentProgress = frame;
+    m_planStartProgress = frame;
+
     bool hasActiveCheckpoints = playLayer->m_isPracticeMode
         && playLayer->m_checkpointArray
         && playLayer->m_checkpointArray->count() > 0;
 
-    if (!hasActiveCheckpoints) {
-        m_engineTick = 0;
+    if (hasActiveCheckpoints) {
+        // Re-apply Practice Fix snapshot after resetLevel finishes so m_yVelocity and
+        // exact player physics state stay bit-exact with Normal Mode!
+        if (m_lastLoadedCheckpoint) {
+            if (auto it = m_checkpointFixes.find(m_lastLoadedCheckpoint); it != m_checkpointFixes.end()) {
+                applyPlayerFix(playLayer->m_player1, it->second.p1);
+                if (playLayer->m_player2) {
+                    applyPlayerFix(playLayer->m_player2, it->second.p2);
+                }
+                playLayer->m_randomSeed = it->second.randomSeed;
+            }
+        }
+
+        if (m_config.mode == BotMode::Replay) {
+            m_savedMacro.resetReplayCursor(frame);
+        } else {
+            // Synchronize recorded macro with Practice checkpoint reload:
+            // GD releases buttons on checkpoint reload, so ensure Normal Mode Replay
+            // executes the exact same release on this frame!
+            m_recordingMacro.truncateAtOrAfterTick(frame);
+            m_recordingMacro.syncCheckpointRelease(frame, static_cast<int>(PlayerButton::Jump), false);
+            if (playLayer->m_player1) {
+                playLayer->m_player1->m_isDashing = false;
+            }
+            if (playLayer->m_gameState.m_isDualMode && playLayer->m_level && playLayer->m_level->m_twoPlayerMode) {
+                m_recordingMacro.syncCheckpointRelease(frame, static_cast<int>(PlayerButton::Jump), true);
+                if (playLayer->m_player2) {
+                    playLayer->m_player2->m_isDashing = false;
+                }
+            }
+            m_solver.onRespawnAtCheckpoint(frame);
+        }
+    } else {
+        m_currentProgress = 0;
+        m_planStartProgress = 0;
         m_botUsedThisAttempt = m_config.enabled;
 
         if (m_config.mode == BotMode::Replay) {
@@ -265,7 +390,8 @@ void AutoPilotEngine::onLevelQuit() {
     m_botHoldingP2 = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
-    m_checkpointTicks.clear();
+    m_lastLoadedCheckpoint = nullptr;
+    m_checkpointFixes.clear();
     m_scanner.clear();
     m_planner.reset();
     m_plannerP2.reset();
@@ -273,36 +399,26 @@ void AutoPilotEngine::onLevelQuit() {
     m_lastPlan = PlanResult{};
 }
 
-void AutoPilotEngine::onCheckpointStored(PlayLayer* /*playLayer*/, CheckpointObject* cp) {
-    if (!cp) return;
-    m_checkpointTicks[cp] = m_engineTick;
+void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp) {
+    if (!playLayer || !cp) return;
+    CheckpointFixData fix{};
+    fix.progressFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    fix.randomSeed = playLayer->m_randomSeed;
+    fix.p1 = capturePlayerFix(playLayer->m_player1);
+    fix.p2 = capturePlayerFix(playLayer->m_player2);
+    m_checkpointFixes[cp] = fix;
 }
 
 void AutoPilotEngine::onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp) {
-    if (!playLayer) return;
+    if (!playLayer || !cp) return;
+    m_lastLoadedCheckpoint = cp;
 
-    int restoredTick = 0;
-    if (cp) {
-        if (auto it = m_checkpointTicks.find(cp); it != m_checkpointTicks.end()) {
-            restoredTick = it->second;
-        } else if (cp->m_tickIndex > 0) {
-            restoredTick = cp->m_tickIndex;
+    if (auto it = m_checkpointFixes.find(cp); it != m_checkpointFixes.end()) {
+        applyPlayerFix(playLayer->m_player1, it->second.p1);
+        if (playLayer->m_player2) {
+            applyPlayerFix(playLayer->m_player2, it->second.p2);
         }
-    }
-
-    m_engineTick = restoredTick;
-    m_deathHandledThisAttempt = false;
-    m_ticksSinceReplan = 0;
-    m_botHoldingP1 = false;
-    m_botHoldingP2 = false;
-    m_planner.reset();
-    m_plannerP2.reset();
-
-    if (m_config.mode == BotMode::Replay) {
-        m_savedMacro.resetReplayCursor(restoredTick);
-    } else {
-        m_recordingMacro.truncateAfterTick(restoredTick);
-        m_solver.onRespawnAtCheckpoint(restoredTick);
+        playLayer->m_randomSeed = it->second.randomSeed;
     }
 }
 
@@ -314,7 +430,7 @@ void AutoPilotEngine::ensurePracticeModeIfNeeded(PlayLayer* playLayer) {
     }
 }
 
-void AutoPilotEngine::applyButtonP1(PlayLayer* playLayer, bool hold) {
+void AutoPilotEngine::applyButtonP1(PlayLayer* playLayer, bool hold, int frame) {
     if (!playLayer || hold == m_botHoldingP1) return;
     m_botHoldingP1 = hold;
     m_injectingInput = true;
@@ -322,11 +438,11 @@ void AutoPilotEngine::applyButtonP1(PlayLayer* playLayer, bool hold) {
     m_injectingInput = false;
 
     if (m_config.mode != BotMode::Replay) {
-        m_recordingMacro.recordInput(m_engineTick, hold, static_cast<int>(PlayerButton::Jump), false);
+        m_recordingMacro.recordInput(frame, hold, static_cast<int>(PlayerButton::Jump), false);
     }
 }
 
-void AutoPilotEngine::applyButtonP2(PlayLayer* playLayer, bool hold) {
+void AutoPilotEngine::applyButtonP2(PlayLayer* playLayer, bool hold, int frame) {
     if (!playLayer || hold == m_botHoldingP2) return;
     m_botHoldingP2 = hold;
     m_injectingInput = true;
@@ -334,7 +450,7 @@ void AutoPilotEngine::applyButtonP2(PlayLayer* playLayer, bool hold) {
     m_injectingInput = false;
 
     if (m_config.mode != BotMode::Replay) {
-        m_recordingMacro.recordInput(m_engineTick, hold, static_cast<int>(PlayerButton::Jump), true);
+        m_recordingMacro.recordInput(frame, hold, static_cast<int>(PlayerButton::Jump), true);
     }
 }
 
@@ -363,6 +479,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     if (playLayer->m_isPaused || playLayer->m_playerDied || playLayer->m_player1->m_isDead) return;
     if (playLayer->m_levelEndAnimationStarted || playLayer->m_hasCompletedLevel) return;
 
+    int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    m_currentProgress = frame;
     m_currentPercent = playLayer->getCurrentPercent();
 
     if (!m_config.enabled || m_isPlatformer) {
@@ -379,17 +497,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
     }
 
-    if (!isHalfTick) {
-        ++m_engineTick;
-    }
-
-    // ---- Mode 4: Deterministic Macro Replay ----
+    // ---- Mode 4: Frame-Exact Deterministic Macro Replay ----
     if (m_config.mode == BotMode::Replay) {
         if (!m_savedMacro.hasAnyEvents()) {
             m_statusNote = "No saved macro - solve in Hybrid first";
             return;
         }
-        m_savedMacro.consumeEventsUpTo(m_engineTick, m_replayEventsScratch);
+        m_savedMacro.consumeEventsUpTo(frame, m_replayEventsScratch);
         for (auto const& ev : m_replayEventsScratch) {
             if (ev.player2) {
                 if (ev.down != m_botHoldingP2) {
@@ -407,7 +521,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 }
             }
         }
-        m_statusNote = fmt::format("Replay tick {}/{}", m_engineTick, m_savedMacro.data().totalTicks);
+        m_statusNote = fmt::format("Replay {}/{}", frame, m_savedMacro.data().totalTicks);
         return;
     }
 
@@ -421,7 +535,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     std::optional<bool> solverOverride;
     if (usePracticeSolver) {
-        solverOverride = m_solver.decideInput(m_engineTick);
+        solverOverride = m_solver.decideInput(frame);
     }
 
     bool desiredHoldP1 = m_botHoldingP1;
@@ -431,13 +545,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = "Solver exploring timing variation";
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
+        bool stateTransition = (p1State.onGround != m_prevOnGround) || (p1State.mode != m_prevPlayerMode);
         bool forceReplan = (m_ticksSinceReplan == 0)
-            || (p1State.mode == PlayerMode::Wave && m_ticksSinceReplan >= 2);
+            || stateTransition
+            || (p1State.mode == PlayerMode::Wave && m_ticksSinceReplan >= 1);
 
         if (forceReplan || m_ticksSinceReplan >= interval) {
             float lookaheadDist = std::max(
-                280.f,
-                PhysicsSim::horizontalSpeed(p1State) * (m_config.lookaheadSeconds + 0.15f)
+                320.f,
+                PhysicsSim::horizontalSpeed(p1State) * (m_config.lookaheadSeconds + 0.18f)
             );
             m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch);
             m_lastPlan = m_planner.plan(
@@ -446,10 +562,19 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 m_solver.deathZones(),
                 m_config
             );
+            m_planStartProgress = frame;
             m_ticksSinceReplan = 0;
         }
+
+        // Follow planned 60Hz action schedule cleanly between replans (8 progress units = 1/60s).
+        size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / 8));
+        if (schedIdx < m_lastPlan.actionSchedule.size()) {
+            desiredHoldP1 = m_lastPlan.actionSchedule[schedIdx];
+        } else {
+            desiredHoldP1 = m_lastPlan.holdButton;
+        }
+
         ++m_ticksSinceReplan;
-        desiredHoldP1 = m_lastPlan.holdButton;
         m_statusNote = m_lastPlan.survivedHorizon
             ? fmt::format("AI clear ({:.0f}u)", std::min(m_lastPlan.minClearance, 99.f))
             : "AI evading tight obstacle";
@@ -458,7 +583,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = "Practice Solver probing";
     }
 
-    applyButtonP1(playLayer, desiredHoldP1);
+    m_prevOnGround = p1State.onGround;
+    m_prevPlayerMode = p1State.mode;
+
+    applyButtonP1(playLayer, desiredHoldP1, frame);
 
     // Handle 2-player Dual Mode if active.
     if (playLayer->m_gameState.m_isDualMode
@@ -469,28 +597,31 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         && m_ticksSinceReplan <= 1) {
         SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
         float lookaheadDist = std::max(
-            260.f,
-            PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.1f)
+            280.f,
+            PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.12f)
         );
         m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch);
         auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config);
-        applyButtonP2(playLayer, p2Plan.holdButton);
+        applyButtonP2(playLayer, p2Plan.holdButton, frame);
     }
 
     if (usePracticeSolver && !isHalfTick) {
-        m_solver.observeAppliedInput(m_engineTick, m_botHoldingP1);
+        m_solver.observeAppliedInput(frame, m_botHoldingP1);
 
-        bool isStable = (!useLiveAI || m_lastPlan.survivedHorizon)
-            && (p1State.onGround
-                || p1State.mode == PlayerMode::Ship
-                || p1State.mode == PlayerMode::Wave
-                || p1State.mode == PlayerMode::UFO
-                || p1State.mode == PlayerMode::Swing);
+        // Place progress checkpoints when safely advancing and NOT mid-dash.
+        bool isSafeAir = p1State.mode == PlayerMode::Ship
+            || p1State.mode == PlayerMode::Wave
+            || p1State.mode == PlayerMode::UFO
+            || p1State.mode == PlayerMode::Swing;
 
-        if (m_solver.shouldPlaceCheckpoint(m_engineTick, p1State.x, isStable, m_config)) {
+        bool isStable = !p1State.isDashing
+            && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 6.f))
+            && (p1State.onGround || isSafeAir);
+
+        if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, isStable, m_botHoldingP1, m_config)) {
             if (auto* cp = playLayer->markCheckpoint()) {
-                m_checkpointTicks[cp] = m_engineTick;
-                m_solver.onCheckpointPlaced(m_engineTick, p1State.x, p1State.y, m_botHoldingP1);
+                onCheckpointStored(playLayer, cp);
+                m_solver.onCheckpointPlaced(frame, p1State.x, p1State.y, m_botHoldingP1);
                 m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
             }
         }
@@ -501,6 +632,7 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     if (!m_config.enabled || !playLayer || !player || m_deathHandledThisAttempt) return;
     m_deathHandledThisAttempt = true;
 
+    int deathFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     releaseBotButtons(playLayer);
 
     if (m_config.mode == BotMode::Replay) {
@@ -509,9 +641,10 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     }
 
     SolverAction action = m_solver.onPlayerDeath(
-        m_engineTick,
+        deathFrame,
         player->m_position.x,
         player->m_position.y,
+        m_lastPlayerMode,
         m_config
     );
 
@@ -525,12 +658,13 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
 void AutoPilotEngine::onLevelComplete(PlayLayer* playLayer) {
     if (!playLayer) return;
+    int finalFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     releaseBotButtons(playLayer);
 
     if (!m_config.enabled) return;
 
     if (m_config.mode != BotMode::Replay) {
-        m_recordingMacro.markCompleted(m_engineTick);
+        m_recordingMacro.markCompleted(finalFrame);
         m_savedMacro.loadMacro(m_recordingMacro.data());
         bool saved = saveMacroForCurrentLevel();
 
@@ -581,7 +715,7 @@ void AutoPilotEngine::startNormalReplayNow() {
         if (pl->m_isPracticeMode) {
             pl->togglePracticeMode(false);
         }
-        m_engineTick = 0;
+        m_currentProgress = 0;
         m_savedMacro.resetReplayCursor(0);
         pl->resetLevelFromStart();
         Notification::create("AutoPilot: Replaying 100% Macro!", NotificationIcon::Success, 2.0f)->show();
@@ -599,7 +733,7 @@ HudSnapshot AutoPilotEngine::hudSnapshot() const {
     snap.survivedHorizon = m_lastPlan.survivedHorizon;
     snap.mode = m_config.mode;
     snap.playerMode = m_lastPlayerMode;
-    snap.currentTick = m_engineTick;
+    snap.currentTick = m_currentProgress;
     snap.currentPercent = m_currentPercent;
     snap.solverStats = m_solver.stats();
     snap.statusNote = m_statusNote;

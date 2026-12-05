@@ -107,7 +107,8 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         IndexedObj entry{};
         entry.ptr = obj;
         entry.kind = kind;
-        entry.sortX = obj->m_startPosition.x;
+        CCPoint startPos = obj->m_startPosition;
+        entry.sortX = (startPos.x != 0.f || startPos.y != 0.f) ? startPos.x : obj->getRealPosition().x;
 
         // Objects belonging to trigger groups may be moved or toggled dynamically during gameplay.
         if (obj->m_groupCount > 0) {
@@ -138,7 +139,9 @@ SimState LevelScanner::extractPlayerState(
     s.y = player->m_position.y;
     s.vy = static_cast<float>(player->m_yVelocity * kYVelToWorldUnitsPerSec);
     s.playerSpeed = player->m_playerSpeed > 0.05f ? player->m_playerSpeed : 0.9f;
-    s.speedMultiplier = player->m_speedMultiplier > 0.05 ? static_cast<float>(player->m_speedMultiplier) : 1.f;
+    s.speedMultiplier = player->m_speedMultiplier > 0.5
+        ? static_cast<float>(player->m_speedMultiplier)
+        : kDefaultSpeedMultiplier;
     s.timeWarp = playLayer->m_gameState.m_timeWarp > 0.05f ? playLayer->m_gameState.m_timeWarp : 1.f;
     s.gravityMod = player->m_gravityMod > 0.05f ? player->m_gravityMod : 1.f;
 
@@ -165,7 +168,7 @@ SimState LevelScanner::extractPlayerState(
     s.alive = !player->m_isDead;
 
     if (isBoundedPlayerMode(s.mode) && !playLayer->m_gameState.m_isFreeMode) {
-        float minY = playLayer->getMinPortalY();
+        float minY = std::max(kGroundFloorY, playLayer->getMinPortalY());
         float maxY = playLayer->getMaxPortalY();
         if (maxY > minY + 40.f) {
             s.hasCeiling = true;
@@ -173,12 +176,12 @@ SimState LevelScanner::extractPlayerState(
             s.ceilingY = maxY;
         } else {
             s.hasCeiling = false;
-            s.floorY = 0.f;
+            s.floorY = kGroundFloorY;
             s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
         }
     } else {
         s.hasCeiling = false;
-        s.floorY = 0.f;
+        s.floorY = kGroundFloorY;
         s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
     }
 
@@ -195,17 +198,31 @@ void LevelScanner::appendIfLiveInWindow(
 ) {
     GameObject* obj = entry.ptr;
     if (!obj) return;
-    if (obj->m_isDisabled || obj->m_isDisabled2 || obj->m_isGroupDisabled || obj->m_isNoTouch) {
+    // Match GJBaseGameLayer::collisionCheckObjects: ignore m_isDisabled2!
+    if (obj->m_isDisabled || obj->m_isGroupDisabled || obj->m_isNoTouch) {
         return;
     }
 
-    CCRect const& r = obj->getObjectRect();
-    if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
+    float objMinX = 0.f, objMinY = 0.f, objMaxX = 0.f, objMaxY = 0.f;
 
-    float objMinX = r.origin.x;
-    float objMinY = r.origin.y;
-    float objMaxX = r.origin.x + r.size.width;
-    float objMaxY = r.origin.y + r.size.height;
+    if (obj->m_objectRadius > 0.1f) {
+        // Sawblades and circular hazards use circular radius collision in GD.
+        CCPoint center = obj->getRealPosition();
+        float scale = std::max(std::abs(obj->m_scaleX), std::abs(obj->m_scaleY));
+        if (scale < 0.05f) scale = 1.f;
+        float r = obj->m_objectRadius * scale;
+        objMinX = center.x - r;
+        objMinY = center.y - r;
+        objMaxX = center.x + r;
+        objMaxY = center.y + r;
+    } else {
+        CCRect const& r = obj->getObjectRect();
+        if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
+        objMinX = r.origin.x;
+        objMinY = r.origin.y;
+        objMaxX = r.origin.x + r.size.width;
+        objMaxY = r.origin.y + r.size.height;
+    }
 
     if (objMaxX < minX || objMinX > maxX || objMaxY < minY || objMinY > maxY) {
         return;

@@ -9,8 +9,8 @@
 namespace autopilot {
 
 // Brain 1: Real-time receding-horizon beam-search trajectory planner.
-// Simulates candidate hold/release action sequences forward through PhysicsSim
-// against live nearby objects and selects the safest surviving action.
+// Uses calibrated GD 2.2 physics, smooth hazard proximity repulsion,
+// orb-aware tap/release-tap branching, and state-bucketed beam search.
 class LivePlanner {
 public:
     LivePlanner() = default;
@@ -34,8 +34,10 @@ private:
         bool lastAction = false;
         float survivedSec = 0.f;
         float minClearance = 999.f;
+        float dangerExposure = 0.f;
         float score = 0.f;
         int switches = 0;
+        std::vector<bool> actions;
         std::vector<Vec2> path;
     };
 
@@ -45,6 +47,11 @@ private:
         bool prevCommittedAction,
         bool hasCommittedAction,
         std::span<DeathZone const> deathZones
+    ) noexcept;
+
+    static bool hasNearbyOrb(
+        SimState const& state,
+        std::span<WorldObject const> objects
     ) noexcept;
 
     static int stateBucketKey(SimState const& state) noexcept;

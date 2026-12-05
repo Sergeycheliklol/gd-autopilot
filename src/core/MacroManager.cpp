@@ -109,7 +109,7 @@ void MacroManager::startRecording(int levelId, std::string levelName) {
     m_data = MacroData{};
     m_data.levelId = levelId;
     m_data.levelName = std::move(levelName);
-    m_data.tps = 240;
+    m_data.tps = 480;
     m_data.completed = false;
     m_replayCursor = 0;
     m_lastRecordedP1 = false;
@@ -140,6 +140,17 @@ void MacroManager::recordInput(int tick, bool down, int button, bool player2) {
     }
 }
 
+void MacroManager::truncateAtOrAfterTick(int tick) {
+    auto it = std::remove_if(
+        m_data.events.begin(), m_data.events.end(),
+        [tick](MacroEvent const& e) { return e.tick >= tick; }
+    );
+    m_data.events.erase(it, m_data.events.end());
+    m_data.totalTicks = tick;
+    m_lastRecordedP1 = isHoldingAtTick(tick - 1, 1, false);
+    m_lastRecordedP2 = isHoldingAtTick(tick - 1, 1, true);
+}
+
 void MacroManager::truncateAfterTick(int tick) {
     auto it = std::remove_if(
         m_data.events.begin(), m_data.events.end(),
@@ -149,6 +160,16 @@ void MacroManager::truncateAfterTick(int tick) {
     m_data.totalTicks = tick;
     m_lastRecordedP1 = isHoldingAtTick(tick, 1, false);
     m_lastRecordedP2 = isHoldingAtTick(tick, 1, true);
+}
+
+void MacroManager::syncCheckpointRelease(int tick, int button, bool player2) {
+    bool wasHeld = isHoldingAtTick(tick - 1, button, player2);
+    if (wasHeld) {
+        recordInput(tick, false, button, player2);
+    } else if (button == 1) {
+        if (player2) m_lastRecordedP2 = false;
+        else m_lastRecordedP1 = false;
+    }
 }
 
 void MacroManager::markCompleted(int finalTick) {

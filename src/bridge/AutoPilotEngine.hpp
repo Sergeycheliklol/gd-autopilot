@@ -29,8 +29,52 @@ struct HudSnapshot {
     std::string statusNote;
 };
 
+// Exact unrounded PlayerObject physics state saved per Practice checkpoint
+// to eliminate GD's Practice Mode velocity/state desync during Normal Mode Replay.
+struct PlayerFixState {
+    bool valid = false;
+    cocos2d::CCPoint position{};
+    double yVelocity = 0.0;
+    double fallSpeed = 0.0;
+    double gravity = 0.958199024;
+    double yStart = 11.1800318;
+    double speedMultiplier = 5.77000189;
+    float playerSpeed = 0.9f;
+    float gravityMod = 1.f;
+    bool isOnGround = false;
+    bool touchingGround = false;
+    bool isRising = false;
+    bool hasStartedFalling = false;
+    bool isDashing = false;
+    double dashX = 0.0;
+    double dashY = 0.0;
+    double dashAngle = 0.0;
+    double dashStartTime = 0.0;
+    float rotationSpeed = 0.f;
+    float rotateSpeed = 0.f;
+    bool isRotating = false;
+    bool ballSpinning = false;
+    double lastFlipTime = 0.0;
+    double lastLandTime = 0.0;
+    double lastJumpTime = 0.0;
+    bool isOnSlope = false;
+    bool wasOnSlope = false;
+    float slopeVelocity = 0.f;
+    float slopeAngle = 0.f;
+    double currentSlopeYVelocity = 0.0;
+    double groundYVelocity = 0.0;
+    double yVelocityRelated = 0.0;
+};
+
+struct CheckpointFixData {
+    int progressFrame = 0;
+    uint64_t randomSeed = 0;
+    PlayerFixState p1{};
+    PlayerFixState p2{};
+};
+
 // Central singleton orchestrating LevelScanner, LivePlanner (Brain 1),
-// PracticeSolver (Brain 2), MacroManager, Safe Mode, and PlayLayer lifecycle.
+// PracticeSolver (Brain 2), MacroManager, Practice Fix, and Safe Mode.
 class AutoPilotEngine {
 public:
     static AutoPilotEngine& get();
@@ -56,7 +100,8 @@ public:
     void onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp);
     void onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp);
 
-    // Core 240Hz tick hook (called inside GJBaseGameLayer::processCommands)
+    // Core tick hook called right AFTER GJBaseGameLayer::processCommands
+    // so m_gameState.m_currentProgress is already updated to the exact physics frame.
     void onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfTick);
 
     void onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* player);
@@ -92,8 +137,11 @@ public:
 private:
     AutoPilotEngine() = default;
 
-    void applyButtonP1(PlayLayer* playLayer, bool hold);
-    void applyButtonP2(PlayLayer* playLayer, bool hold);
+    static PlayerFixState capturePlayerFix(PlayerObject* p);
+    static void applyPlayerFix(PlayerObject* p, PlayerFixState const& fix);
+
+    void applyButtonP1(PlayLayer* playLayer, bool hold, int frame);
+    void applyButtonP2(PlayLayer* playLayer, bool hold, int frame);
     void releaseBotButtons(PlayLayer* playLayer);
     void ensurePracticeModeIfNeeded(PlayLayer* playLayer);
     [[nodiscard]] asp::fs::Path macroPathForLevel(int levelId, std::string const& levelName) const;
@@ -104,8 +152,6 @@ private:
     LivePlanner m_plannerP2{};
     PracticeSolver m_solver{};
 
-    // Keep live recording separate from saved 100% replay so re-solving never
-    // overwrites a completed replay unless the new run reaches 100%.
     MacroManager m_recordingMacro{};
     MacroManager m_savedMacro{};
 
@@ -121,13 +167,17 @@ private:
 
     int m_levelId = 0;
     std::string m_levelName;
-    int m_engineTick = 0;
+    int m_currentProgress = 0;
     int m_ticksSinceReplan = 0;
+    int m_planStartProgress = 0;
+    bool m_prevOnGround = true;
+    PlayerMode m_prevPlayerMode = PlayerMode::Cube;
     float m_currentPercent = 0.f;
     PlayerMode m_lastPlayerMode = PlayerMode::Cube;
     std::string m_statusNote;
 
-    std::unordered_map<CheckpointObject*, int> m_checkpointTicks;
+    CheckpointObject* m_lastLoadedCheckpoint = nullptr;
+    std::unordered_map<CheckpointObject*, CheckpointFixData> m_checkpointFixes;
     std::vector<WorldObject> m_nearbyScratch;
     std::vector<MacroEvent> m_replayEventsScratch;
     PlanResult m_lastPlan{};

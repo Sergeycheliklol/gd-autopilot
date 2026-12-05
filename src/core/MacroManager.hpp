@@ -7,7 +7,7 @@
 namespace autopilot {
 
 struct MacroEvent {
-    int tick = 0;
+    int tick = 0; // GD 2.2 m_gameState.m_currentProgress (480 units/sec)
     bool down = false;
     int button = 1; // PlayerButton::Jump = 1
     bool player2 = false;
@@ -16,7 +16,7 @@ struct MacroEvent {
 struct MacroData {
     int levelId = 0;
     std::string levelName;
-    int tps = 240;
+    int tps = 480; // m_currentProgress units per second (2 per 240Hz tick)
     int totalTicks = 0;
     bool completed = false;
     std::vector<MacroEvent> events;
@@ -28,7 +28,15 @@ public:
 
     void startRecording(int levelId, std::string levelName);
     void recordInput(int tick, bool down, int button = 1, bool player2 = false);
+
+    // Removes all events with e.tick >= tick (used when reloading a checkpoint at `tick`).
+    void truncateAtOrAfterTick(int tick);
+    // Removes all events with e.tick > tick.
     void truncateAfterTick(int tick);
+    // Ensures the button state at `tick` is explicitly released if it was held before `tick`
+    // (matches GD's Practice Mode checkpoint button release so Normal Replay never desyncs).
+    void syncCheckpointRelease(int tick, int button = 1, bool player2 = false);
+
     void markCompleted(int finalTick);
 
     void loadMacro(MacroData data);
@@ -36,7 +44,6 @@ public:
 
     // Replay helpers
     void resetReplayCursor(int startTick = 0);
-    // Returns all macro events scheduled at or before `tick` that have not yet been consumed.
     void consumeEventsUpTo(int tick, std::vector<MacroEvent>& outEvents);
     [[nodiscard]] bool isHoldingAtTick(int tick, int button = 1, bool player2 = false) const noexcept;
 
@@ -48,7 +55,6 @@ public:
     }
     [[nodiscard]] MacroData const& data() const noexcept { return m_data; }
 
-    // Self-contained JSON serialization (no external JSON dependency in core/).
     [[nodiscard]] std::string serializeJson() const;
     [[nodiscard]] static bool deserializeJson(std::string const& jsonStr, MacroData& outData);
 

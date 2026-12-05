@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -68,7 +68,7 @@
 			"type": "float",
 			"name": "AI Lookahead Horizon (sec)",
 			"description": "How far ahead in seconds the real-time beam search simulates trajectories.",
-			"default": 1.15,
+			"default": 1.35,
 			"min": 0.5,
 			"max": 2.0,
 			"control": {
@@ -82,7 +82,7 @@
 			"type": "int",
 			"name": "AI Beam Width",
 			"description": "Number of parallel trajectory branches kept per planning step. Higher = smarter, slightly more CPU.",
-			"default": 20,
+			"default": 28,
 			"min": 6,
 			"max": 48,
 			"control": {
@@ -95,8 +95,8 @@
 		"replan-interval-ticks": {
 			"type": "int",
 			"name": "AI Replan Interval (240Hz ticks)",
-			"description": "How many physics ticks between full lookahead replans (4 = 60Hz replanning).",
-			"default": 4,
+			"description": "How many physics ticks between full lookahead replans (2 = 120Hz replanning).",
+			"default": 2,
 			"min": 1,
 			"max": 12,
 			"control": {
@@ -110,8 +110,8 @@
 			"type": "float",
 			"name": "Solver Checkpoint Interval (sec)",
 			"description": "How often the Practice Solver places progress checkpoints while advancing.",
-			"default": 1.25,
-			"min": 0.4,
+			"default": 0.75,
+			"min": 0.3,
 			"max": 3.5,
 			"control": {
 				"slider": true,
@@ -124,7 +124,7 @@
 			"type": "int",
 			"name": "Max Attempts Before Backtrack",
 			"description": "If the solver dies this many times from a checkpoint without making new progress, it deletes that checkpoint and backtracks.",
-			"default": 28,
+			"default": 16,
 			"min": 6,
 			"max": 120,
 			"control": {
