@@ -1118,7 +1118,9 @@ void testDeadlockedMiniWaveCubePortalAndSmartSolverV21() {
         ActivatedSet act{};
         for (int step = 0; step < 170; ++step) {
             auto plan = planner.plan(state, objs, {}, cfg);
-            float dt = (plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f);
+            float dt = (plan.stepProgressUnits == 2)
+                ? (1.f / 240.f)
+                : ((plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f));
             PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
             assert(state.alive && "Mini Wave -> Cube Portal transition must stay alive!");
             if (state.x > 620.f) break;
@@ -1158,30 +1160,33 @@ void testDeadlockedMiniWaveCubePortalAndSmartSolverV21() {
         solver.observeAppliedInput(444, false);
         assert(solver.onPlayerDeath(520, 520.f, kGroundFloorY + 15.f, PlayerMode::UFO, cfg) == SolverAction::None);
         assert(solver.decideInput(400).has_value() && "Solver must engage after Live AI fails twice at same spot!");
-        assert(std::string(solver.activeStrategyName()) == "UFO tap sweep");
+        assert(std::string(solver.activeStrategyName()) == "UFO 240Hz");
 
-        // Verify directional gradient follow on Cube timing improvement!
+        // Verify directional 240Hz gradient follow on Cube timing improvement!
         PracticeSolver gradSolver;
         BotConfig pureCfg{};
         pureCfg.mode = BotMode::PracticeSolver;
         pureCfg.maxAttemptsPerCheckpoint = 18;
         gradSolver.onCheckpointPlaced(300, 300.f, kGroundFloorY + 15.f, false);
 
-        // Initial death with jump at [420..444] -> case 0 shifts -6 to [414..438]!
+        // Initial death with jump at [420..444] -> case 0 shifts -2 (1 exact 240Hz tick!) to [418..442]!
         gradSolver.onRespawnAtCheckpoint(300);
         gradSolver.observeAppliedInput(420, true);
         gradSolver.observeAppliedInput(444, false);
         gradSolver.onPlayerDeath(500, 500.f, kGroundFloorY + 15.f, PlayerMode::Cube, pureCfg);
-        assert(gradSolver.decideInput(415).value_or(false) && "Case 0 should shift jump earlier to 414!");
+        assert(gradSolver.decideInput(418).value_or(false) && !gradSolver.decideInput(416).value_or(true)
+            && "Case 0 should shift jump earlier by exact 1 240Hz tick (-2) to 418!");
 
-        // That earlier shift improved survival by +8 ticks (500 -> 508, sub-threshold < +12) ->
-        // Solver must detect winning negative gradient and step further earlier ("Gradient tune")!
+        // That earlier shift improved survival by +8 ticks (500 -> 508) ->
+        // Solver must detect winning negative gradient and step further earlier ("FP 240Hz grad")!
         gradSolver.onRespawnAtCheckpoint(300);
-        gradSolver.observeAppliedInput(414, true);
-        gradSolver.observeAppliedInput(438, false);
+        gradSolver.observeAppliedInput(418, true);
+        gradSolver.observeAppliedInput(442, false);
         gradSolver.onPlayerDeath(508, 508.f, kGroundFloorY + 15.f, PlayerMode::Cube, pureCfg);
-        assert(std::string(gradSolver.activeStrategyName()) == "Gradient tune"
-            && "Solver must follow winning timing gradient instead of blindly flipping sign!");
+        assert(std::string(gradSolver.activeStrategyName()) == "FP 240Hz grad"
+            && "Solver must follow winning 240Hz timing gradient instead of blindly flipping sign!");
+        assert(gradSolver.decideInput(416).value_or(false)
+            && "240Hz gradient follow should step by exact -2 to 416!");
     }
 
     std::cout << "[PASS] testDeadlockedMiniWaveCubePortalAndSmartSolverV21\n";
@@ -1222,7 +1227,9 @@ void testAntiPortalSkipAndRobotGauntletV22() {
         ActivatedSet act{};
         for (int step = 0; step < 175; ++step) {
             auto plan = planner.plan(state, objs, {}, cfg);
-            float dt = (plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f);
+            float dt = (plan.stepProgressUnits == 2)
+                ? (1.f / 240.f)
+                : ((plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f));
             PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
             assert(state.alive && "Open-sky Mini Wave -> Cube Portal + spikes must stay alive!");
             if (state.x > 660.f) break;
