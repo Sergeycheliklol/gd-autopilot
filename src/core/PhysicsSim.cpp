@@ -86,11 +86,28 @@ inline bool isFlyingBoundedMode(PlayerMode m) noexcept {
 }
 
 inline bool isSafeCeilingSlideMode(PlayerMode m) noexcept {
+    // Exact GD 2.2091 PlayerObject::collidedWithObjectInternal (0x4efd50):
+    // flyBall = Ship || UFO || Wave (w/ D-block) || Swing || Ball.
+    // Cube, Robot, and Spider do NOT slide on ceilings (they check inner 0.3x hitbox instead).
     return m == PlayerMode::Ship
         || m == PlayerMode::Ball
         || m == PlayerMode::UFO
-        || m == PlayerMode::Spider
         || m == PlayerMode::Swing;
+}
+
+inline float defaultSpeedMultiplierFor(float playerSpeed) noexcept {
+    // Exact GD 2.2091 PlayerObject::updateTimeMod (0x4ff370) m_speedMultiplier per speed tier.
+    if (playerSpeed < 0.8f) return 5.980002f;   // 0.5x (0.7) -> 251.16 u/s
+    if (playerSpeed < 1.0f) return 5.77000189f; // 1x   (0.9) -> 311.58 u/s
+    if (playerSpeed < 1.2f) return 5.870002f;   // 2x   (1.1) -> 387.42 u/s
+    return 6.000002f;                           // 3x/4x (1.3/1.6) -> 468.00 / 576.00 u/s
+}
+
+inline bool isStandardSpeedMultiplier(float m) noexcept {
+    return std::abs(m - 5.77000189f) < 0.04f
+        || std::abs(m - 5.870002f) < 0.04f
+        || std::abs(m - 5.980002f) < 0.04f
+        || std::abs(m - 6.000002f) < 0.04f;
 }
 
 // Exact GD GameObject::slopeFloorTop() & slopeWallLeft() verified against updateDebugDraw:
@@ -129,10 +146,13 @@ float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
         base = 576.00f;
     }
 
-    // Scale relative to standard GD speedMultiplier (5.77000189) if custom modifiers are active.
-    float multScale = (state.speedMultiplier > 0.5f)
-        ? (state.speedMultiplier / kDefaultSpeedMultiplier)
-        : 1.f;
+    // Exact GD 2.2091 per-tier speeds already bake in GD's tier-specific m_speedMultiplier
+    // (5.98 at 0.5x, 5.77 at 1x, 5.87 at 2x, 6.00 at 3x/4x). Previously dividing by 5.77 for
+    // every tier caused a +3.6%..+4.0% (+23 u/s at 4x!) horizontal desync on all non-1x speeds!
+    float multScale = 1.f;
+    if (state.speedMultiplier > 0.5f && !isStandardSpeedMultiplier(state.speedMultiplier)) {
+        multScale = state.speedMultiplier / defaultSpeedMultiplierFor(sp);
+    }
     float tw = state.timeWarp > 0.05f ? state.timeWarp : 1.f;
     return base * multScale * tw;
 }
@@ -347,17 +367,24 @@ StepMetrics PhysicsSim::step(
         if (!holdButton) {
             state.isDashing = false;
         } else {
-            state.x += std::cos(state.dashAngleRad) * state.dashSpeed * dirX * dt;
-            state.y += std::sin(state.dashAngleRad) * state.dashSpeed * dt;
-            state.vy = std::sin(state.dashAngleRad) * state.dashSpeed;
+            // Exact GD 2.2091 Classic Dash Orb (PlayerObject::update 0x4e6fc0):
+            // horizontal speed stays full vx, vertical speed is vx * tan(clampedAngle) (clamped +-70 deg).
+            float const clampedRad = std::clamp(state.dashAngleRad, -1.22173048f, 1.22173048f);
+            float const dashVx = (state.dashSpeed > 1.f ? state.dashSpeed : vx);
+            float const dashVy = dashVx * std::tan(clampedRad);
+            state.x += dashVx * dirX * dt;
+            state.y += dashVy * dt;
+            state.vy = dashVy;
             state.onGround = false;
         }
     }
 
     if (!state.isDashing) {
-        // Track velocity before continuous acceleration so trapezoidal integration
-        // y += 0.5 * (startVy + endVy) * dt stays within ~1u of 240Hz GD even at 60Hz!
+        // Track velocity before continuous acceleration so coarse Pass 1 (60Hz/120Hz) uses
+        // trapezoidal integration (zero Euler height drift), while exact 240Hz Pass 2 (dt <= 1/180s)
+        // uses GD 2.2091's exact symplectic Euler (`y += vy * dt`) + tap-vs-auto-jump physics!
         float startVy = state.vy;
+        bool const exact240Step = (dt <= 0.0055f);
 
         switch (state.mode) {
             case PlayerMode::Cube: {
@@ -365,6 +392,7 @@ StepMetrics PhysicsSim::step(
                 bool const canCubeJump = state.noAutoJump
                     ? (risingEdge || state.jumpBuffered)
                     : holdButton;
+                bool autoJumpHoldTakeoff = false;
                 if (state.onGround && canCubeJump) {
                     float baseJump = cubeJumpVelocity(state) * gravSign;
                     state.vy = baseJump;
@@ -381,11 +409,17 @@ StepMetrics PhysicsSim::step(
                     state.slopeLaunchVy = 0.f;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
+                    // Exact GD 2.2091 PlayerObject::updateJump:
+                    // - Held auto-jump (!risingEdge): updateJump(dt) sets vy and returns WITHOUT subtracting gravity!
+                    // - Rising-edge tap (risingEdge): pushButton() calls updateJump(0) then playerUpdate subtracts g*dt!
+                    autoJumpHoldTakeoff = (!risingEdge && exact240Step);
                 }
-                float grav = cubeGravity(state) * gMod;
-                state.vy -= grav * gravSign * dt;
-                if (state.vy * gravSign < -kCubeMaxFall) {
-                    state.vy = -kCubeMaxFall * gravSign;
+                if (!autoJumpHoldTakeoff) {
+                    float grav = cubeGravity(state) * gMod;
+                    state.vy -= grav * gravSign * dt;
+                    if (state.vy * gravSign < -kCubeMaxFall) {
+                        state.vy = -kCubeMaxFall * gravSign;
+                    }
                 }
                 break;
             }
@@ -568,13 +602,14 @@ StepMetrics PhysicsSim::step(
         }
 
         state.x += vx * dirX * dt;
-        state.y += 0.5f * (startVy + state.vy) * dt;
+        state.y += (exact240Step ? state.vy : (0.5f * (startVy + state.vy))) * dt;
     }
 
     state.holding = holdButton;
 
     bool landedThisStep = false;
     bool touchedSlopeThisStep = false;
+    bool usedRegularOrbThisStep = false;
     float newSlopeLaunchVy = 0.f;
 
     // 2. Floor and ceiling constraints.
@@ -723,47 +758,73 @@ StepMetrics PhysicsSim::step(
                     break;
                 }
 
+                // Exact GD 2.2091 PlayerObject::collidedWithObjectInternal (0x4efd50):
+                // - Ship/UFO/Wave/Swing (flyM): snapTol = 6.0f; Ship/UFO/Ball/Swing (flyBall): safe ceiling slide.
+                // - Cube/Robot/Spider WITHOUT H-block or F-block: NEVER snap or die on pOuter grazing a ceiling!
+                //   They skip the head section and ONLY die when pInner (0.3x = +-4.5u normal, +-2.7u mini)
+                //   intersects a non-passable Solid block (explaining why 3-block ceilings like Silent Clubstep's
+                //   opening 4-spike jump at wy=180 are 100% jumpable even though pOuter apex reaches 185.2!).
+                bool const flyMode = (state.mode == PlayerMode::Ship
+                    || state.mode == PlayerMode::UFO
+                    || state.mode == PlayerMode::Wave
+                    || state.mode == PlayerMode::Swing);
+                bool const canSlideCeiling = isSafeCeilingSlideMode(state.mode)
+                    || state.hitHeadSafe
+                    || (state.mode == PlayerMode::Wave && state.dartSlide);
+
                 if (!pOuter.intersects(obj.hitbox)) {
-                    // In flying modes (Ship/UFO/Swing), track clearance to non-passable solid walls
-                    // so the planner naturally centers inside gaps instead of skimming block corners.
-                    bool flyingMode = (state.mode == PlayerMode::Ship
-                        || state.mode == PlayerMode::UFO
-                        || state.mode == PlayerMode::Swing);
-                    if (flyingMode && !obj.passable) {
+                    if (flyMode && !obj.passable) {
                         float dist = rectDistance(pOuter, obj.hitbox);
                         if (dist < metrics.nearestHazardDist) {
                             metrics.nearestHazardDist = dist;
+                        }
+                    } else if (!canSlideCeiling && !obj.passable) {
+                        // Track true inner-hitbox clearance to overhead solid ceilings for Cube/Robot/Spider.
+                        bool overhead = (!state.upsideDown && obj.hitbox.minY >= state.y)
+                            || (state.upsideDown && obj.hitbox.maxY <= state.y);
+                        if (overhead) {
+                            float dist = rectDistance(pInner, obj.hitbox);
+                            if (dist < metrics.nearestHazardDist) {
+                                metrics.nearestHazardDist = dist;
+                            }
                         }
                     }
                     break;
                 }
 
-                // Determine whether we are landing on top, hitting underside, or crashing into side.
-                // CRITICAL: `obj.passable == true` in GD means ONE-WAY PLATFORM (landable from above in
-                // normal gravity or below in inverted gravity, harmlessly passable from underneath/sides!).
-                float prevBottom = prevY - half;
-                float prevTop = prevY + half;
+                float const snapTol = flyMode ? 6.0f : 10.0f;
+                float const dynTopTol = snapTol + std::max(0.f, obj.vy) * dt * 2.5f;
+                float const dynBotTol = snapTol + std::max(0.f, -obj.vy) * dt * 2.5f;
 
-                // Account for moving platform vertical velocity so riding/landing on fast rising
-                // or falling platforms (Deadlocked Robot!) never falsely triggers side-crush death!
-                float const dynTopTol = kSnapTolerance + std::max(0.f, obj.vy) * dt * 2.5f + 4.f;
-                float const dynBotTol = kSnapTolerance + std::max(0.f, -obj.vy) * dt * 2.5f + 4.f;
-                bool fromTop = (prevBottom >= obj.hitbox.maxY - dynTopTol)
-                    && (state.vy <= std::max(65.f, obj.vy + 65.f));
-                bool fromBottom = (prevTop <= obj.hitbox.minY + dynBotTol)
-                    && (state.vy >= std::min(-65.f, obj.vy - 65.f));
-                bool trailingSafe = (dirX > 0.f)
+                float const prevBottom = prevY - half;
+                float const curBottom = state.y - half;
+                float const prevTop = prevY + half;
+                float const curTop = state.y + half;
+
+                bool const footNearTop = (curBottom + dynTopTol >= obj.hitbox.maxY)
+                    || (prevBottom + dynTopTol >= obj.hitbox.maxY);
+                bool const headNearBot = (curTop - dynBotTol <= obj.hitbox.minY)
+                    || (prevTop - dynBotTol <= obj.hitbox.minY);
+                bool const trailingSafe = (dirX > 0.f)
                     ? (pOuter.minX <= obj.hitbox.maxX - 2.5f)
                     : (pOuter.maxX >= obj.hitbox.minX + 2.5f);
-                bool canSlideCeiling = isSafeCeilingSlideMode(state.mode)
-                    || state.hitHeadSafe
-                    || (state.mode == PlayerMode::Wave && state.dartSlide);
 
-                if (fromTop) {
+                bool const allowTopSection = (!state.upsideDown)
+                    || ((canSlideCeiling || state.flipGravityOnHead) && !obj.passable);
+                bool const allowBotSection = (state.upsideDown)
+                    || ((canSlideCeiling || state.flipGravityOnHead) && !obj.passable);
+
+                bool resolved = false;
+                bool skipInnerCrush = false;
+
+                // 1. Top surface of block (maxY): landing floor when normal gravity, ceiling when upside-down.
+                if (allowTopSection && footNearTop) {
                     if (obj.passable && state.upsideDown) {
-                        break; // Pass straight through one-way platform from top when inverted.
-                    }
-                    if (!state.upsideDown || canSlideCeiling) {
+                        resolved = true;
+                    } else if (state.vy > std::max(5.f, obj.vy + 5.f) && !wasOnSlope) {
+                        // Exact GD line 1239: rising upward past a block's top edge -> no snap and no crush!
+                        skipInnerCrush = true;
+                    } else if (!state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.maxY + half;
                         if (state.vy < 0.f) state.vy = 0.f;
                         if (!state.upsideDown) {
@@ -777,6 +838,7 @@ StepMetrics PhysicsSim::step(
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                        resolved = true;
                     } else if (state.flipGravityOnHead) {
                         // F-Block (ID 2866): survive headbonk and flip gravity!
                         state.y = obj.hitbox.maxY + half;
@@ -785,16 +847,17 @@ StepMetrics PhysicsSim::step(
                         landedThisStep = true;
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
-                    } else {
-                        // Upside-down Cube/Robot hitting head on top surface of a block.
-                        state.alive = false;
-                        return metrics;
+                        resolved = true;
                     }
-                } else if (fromBottom) {
+                }
+
+                // 2. Underside of block (minY): ceiling when normal gravity, landing floor when upside-down.
+                if (!resolved && !skipInnerCrush && allowBotSection && headNearBot) {
                     if (obj.passable && !state.upsideDown) {
-                        break; // Jump straight up through one-way platform from underneath!
-                    }
-                    if (state.upsideDown || canSlideCeiling) {
+                        resolved = true;
+                    } else if (state.vy < std::min(-5.f, obj.vy - 5.f) && !wasOnSlope) {
+                        skipInnerCrush = true;
+                    } else if (state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.minY - half;
                         if (state.vy > 0.f) state.vy = 0.f;
                         if (state.upsideDown) {
@@ -808,6 +871,7 @@ StepMetrics PhysicsSim::step(
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                        resolved = true;
                     } else if (state.flipGravityOnHead) {
                         // F-Block (ID 2866): survive ceiling headbonk and flip to upside-down!
                         state.y = obj.hitbox.minY - half;
@@ -816,18 +880,25 @@ StepMetrics PhysicsSim::step(
                         landedThisStep = true;
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
-                    } else if (obj.kind == ObjectKind::Breakable) {
-                        // Normal Cube/Robot breaks breakable block on headbonk instead of dying.
-                        state.vy = -80.f;
-                    } else {
-                        // Headbonk kills Cube/Robot.
+                        resolved = true;
+                    }
+                }
+
+                // 3. Exact GD inner 0.3x crush check (0x4efd50 L1182-1228):
+                //    Handles front-wall crashes AND Cube/Robot/Spider solid-ceiling headbonks!
+                if (!resolved && !skipInnerCrush && !obj.passable) {
+                    float innerDist = rectDistance(pInner, obj.hitbox);
+                    if (innerDist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = innerDist;
+                    }
+                    if (pInner.intersects(obj.hitbox)) {
+                        if (obj.kind == ObjectKind::Breakable) {
+                            // Breakable block shatters on inner contact instead of killing player!
+                            break;
+                        }
                         state.alive = false;
                         return metrics;
                     }
-                } else if (!obj.passable && pInner.intersects(obj.hitbox)) {
-                    // Inner crush hitbox hit the front/interior of a solid block.
-                    state.alive = false;
-                    return metrics;
                 }
                 break;
             }
@@ -874,8 +945,7 @@ StepMetrics PhysicsSim::step(
                 float const angleRatio = h / w;
                 float const slopeAngleRad = std::atan2(h, w);
                 float const slopeSpeedFactor = std::min(1.1f, 0.8f / std::max(slopeAngleRad, 0.2f));
-                float const gdSpeedPx = state.playerSpeed * state.speedMultiplier * 54.0f
-                    * (state.timeWarp > 0.05f ? state.timeWarp : 1.f);
+                float const gdSpeedPx = vx * 0.9f;
                 float slopeBoost = obj.noBoostY
                     ? 0.f
                     : (slopeSpeedFactor * (gdSpeedPx * angleRatio) * 1.4f);
@@ -978,8 +1048,9 @@ StepMetrics PhysicsSim::step(
                     else if (state.mode == PlayerMode::UFO) mod = state.mini ? 0.98f : 0.60f;
                     state.vy = mod * kPadBaseVel * vehicleScale * padModeScale * gSign;
                 } else if (obj.kind == ObjectKind::GravityPad) {
-                    // Propel in OLD gravity direction FIRST (launches toward opposite surface!), THEN flip!
-                    state.vy = 0.8f * kPadBaseVel * vehicleScale * padModeScale * gSign;
+                    // Exact GD 2.2091 gravityPad: propellPlayer(0.8f) followed by flipGravity()
+                    // which halves m_yVelocity *= 0.5 -> exact net launch = 0.4 * kPadBaseVel (345.6 u/s)!
+                    state.vy = 0.4f * kPadBaseVel * vehicleScale * padModeScale * gSign;
                     state.upsideDown = !state.upsideDown;
                     metrics.flippedGravity = true;
                 } else if (obj.kind == ObjectKind::SpiderPad) {
@@ -1018,10 +1089,17 @@ StepMetrics PhysicsSim::step(
                     ? std::min(hazardPadding * 2.0f, 1.5f)
                     : 0.f;
                 if (!pOuter.intersects(obj.hitbox.expanded(-orbInset))) break;
+                // Exact GD 2.2091 PlayerObject::ringJump: a single button press only fires ONE regular
+                // orb (m_stateRingJump is cleared immediately; overlapping stacked orbs in Silent Clubstep,
+                // LIMBO, or Bloodbath NEVER double-activate on one click!). TriggerOrbs may still co-fire.
+                if (usedRegularOrbThisStep && obj.kind != ObjectKind::TriggerOrb) break;
                 if (!(risingEdge || state.jumpBuffered)) break;
 
                 if (!obj.isMultiActivate) {
                     activated.insert(obj.uniqueId);
+                }
+                if (obj.kind != ObjectKind::TriggerOrb) {
+                    usedRegularOrbThisStep = true;
                 }
                 state.jumpBuffered = false;
                 metrics.hitOrbOrPad = true;
@@ -1334,18 +1412,23 @@ StepMetrics PhysicsSim::step(
                         break;
                     case ObjectKind::PortalSpeedSlow:
                         state.playerSpeed = 0.7f;
+                        state.speedMultiplier = defaultSpeedMultiplierFor(0.7f);
                         break;
                     case ObjectKind::PortalSpeedNormal:
                         state.playerSpeed = 0.9f;
+                        state.speedMultiplier = defaultSpeedMultiplierFor(0.9f);
                         break;
                     case ObjectKind::PortalSpeedFast:
                         state.playerSpeed = 1.1f;
+                        state.speedMultiplier = defaultSpeedMultiplierFor(1.1f);
                         break;
                     case ObjectKind::PortalSpeedFaster:
                         state.playerSpeed = 1.3f;
+                        state.speedMultiplier = defaultSpeedMultiplierFor(1.3f);
                         break;
                     case ObjectKind::PortalSpeedFastest:
                         state.playerSpeed = 1.6f;
+                        state.speedMultiplier = defaultSpeedMultiplierFor(1.6f);
                         break;
                     default:
                         break;

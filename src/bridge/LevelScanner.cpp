@@ -567,14 +567,15 @@ void LevelScanner::queryRange(
 ) {
     outObjects.clear();
 
-    // 1. Binary search static objects sorted by X (zero virtual calls, zero RTTI).
+    // 1. Binary search static objects sorted by X (zero virtual calls, zero RTTI;
+    //    240u margin safely retains huge scaled 3x/4x static sawblades & beams in Extreme Demons!).
     auto it = std::lower_bound(
         m_staticObjects.begin(), m_staticObjects.end(),
-        minX - 90.f,
+        minX - 240.f,
         [](IndexedObj const& e, float val) { return e.sortX < val; }
     );
     for (; it != m_staticObjects.end(); ++it) {
-        if (it->sortX > maxX + 90.f) break;
+        if (it->sortX > maxX + 240.f) break;
         appendStaticIfLive(*it, minX, maxX, minY, maxY, isPlayer2, outObjects);
     }
 

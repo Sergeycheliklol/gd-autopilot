@@ -157,7 +157,8 @@ void testCubeUsesOrbsPadsAndDash() {
         st2.upsideDown = false;
         ActivatedSet act2{};
         PhysicsSim::step(st2, false, 1.f / 60.f, padObjs, act2, 0.f);
-        assert(act2.contains(302) && st2.upsideDown && st2.vy > 500.f && "Gravity Pad must launch UPWARD into inverted gravity!");
+        assert(act2.contains(302) && st2.upsideDown && st2.vy > 280.f && st2.vy < 400.f
+            && "Gravity Pad must launch UPWARD into inverted gravity with exact GD 0.4x (0.8 * 0.5) flipGravity velocity!");
     }
 
     // 3. Fingerdash Dash Orb glide across a 10-spike pit!
@@ -2219,6 +2220,211 @@ void testExtremeDemonsV26() {
     std::cout << "[PASS] testExtremeDemonsV26\n";
 }
 
+void testSilentClubstepAndExactGD22091PhysicsV27() {
+    // 1. Exact GD 2.2091 Cube/Robot ceiling headbonk uses pInner (0.3x = +-4.5u), NOT pOuter (+-15u):
+    //    - Jumping under a 3-block ceiling (wy=180..210): pOuter reaches 183.97 > 180, pInner reaches 173.47 < 180 -> SURVIVES!
+    //    - Jumping under a 2-block ceiling (wy=150..180): pInner reaches 150 -> DIES (unless H-block or Breakable)!
+    {
+        std::vector<WorldObject> ceil3{ WorldObject{ 8001, ObjectKind::Solid, { 0.f, 180.f, 400.f, 210.f } } };
+        SimState st{};
+        st.x = 50.f; st.y = 105.f; st.mode = PlayerMode::Cube; st.onGround = true;
+        ActivatedSet act{};
+        float peakY = 105.f;
+        for (int t = 0; t < 120; ++t) {
+            PhysicsSim::step(st, t == 0, 1.f / 240.f, ceil3, act, 0.f);
+            assert(st.alive && "Cube MUST survive jumping under a 3-block solid ceiling (pInner < 180)!");
+            if (st.y > peakY) peakY = st.y;
+        }
+        assert(peakY > 168.f && peakY < 171.f);
+
+        std::vector<WorldObject> ceil2{ WorldObject{ 8002, ObjectKind::Solid, { 0.f, 150.f, 400.f, 180.f } } };
+        SimState stLow{};
+        stLow.x = 50.f; stLow.y = 105.f; stLow.mode = PlayerMode::Cube; stLow.onGround = true;
+        ActivatedSet actLow{};
+        for (int t = 0; t < 60 && stLow.alive; ++t) {
+            PhysicsSim::step(stLow, t == 0, 1.f / 240.f, ceil2, actLow, 0.f);
+        }
+        assert(!stLow.alive && "Cube MUST die when pInner hits a 2-block ceiling (wy=150) without H-block!");
+
+        // Exact GD Ship snap tolerance (6.0f, NOT 11.5f): colliding 11u below block top (pInner hits 120) kills Ship!
+        std::vector<WorldObject> wall{ WorldObject{ 8003, ObjectKind::Solid, { 120.f, 90.f, 150.f, 120.f } } };
+        SimState ship{};
+        ship.x = 100.f; ship.y = 124.f; // bottom=109 -> 11u below block top 120 (> 6.0f Ship snapTol!), pInner.minY=119.5
+        ship.mode = PlayerMode::Ship; ship.vy = 0.f; ship.hasCeiling = true; ship.floorY = 90.f; ship.ceilingY = 390.f;
+        ActivatedSet actShip{};
+        for (int t = 0; t < 30 && ship.alive; ++t) {
+            PhysicsSim::step(ship, false, 1.f / 240.f, wall, actShip, 0.f);
+            ship.vy = 0.f;
+        }
+        assert(!ship.alive && "Ship colliding 11u below block top must die (exact GD flyM snapTol = 6.0f)!");
+    }
+
+    // 2. Exact GD 2.2091 per-tier horizontalSpeed() — ZERO +3.6%..+4.0% double-multiplication desync!
+    {
+        auto checkSpd = [](float pSpd, float mult, float expected) {
+            SimState s{};
+            s.playerSpeed = pSpd;
+            s.speedMultiplier = mult;
+            float got = PhysicsSim::horizontalSpeed(s);
+            assert(std::abs(got - expected) < 0.05f && "Per-tier horizontalSpeed must match GD 2.2091 exactly!");
+        };
+        checkSpd(0.7f, 5.980002f, 251.16f);
+        checkSpd(0.9f, 5.77000189f, 311.58f);
+        checkSpd(1.1f, 5.870002f, 387.42f);
+        checkSpd(1.3f, 6.000002f, 468.00f);
+        checkSpd(1.6f, 6.000002f, 576.00f);
+    }
+
+    // 3. Exact GD 2.2091 single-regular-orb-per-click: stacked overlapping Blue Orbs NEVER double-flip on one press!
+    {
+        std::vector<WorldObject> stackedOrbs{
+            WorldObject{ 8101, ObjectKind::BlueOrb, { 90.f, 237.f, 126.f, 273.f } },
+            WorldObject{ 8102, ObjectKind::BlueOrb, { 90.f, 267.f, 126.f, 303.f } },
+        };
+        SimState st{};
+        st.x = 105.f; st.y = 270.f; st.mode = PlayerMode::Cube; st.onGround = false; st.upsideDown = false;
+        ActivatedSet act{};
+        PhysicsSim::step(st, true, 1.f / 240.f, stackedOrbs, act, 0.f);
+        assert(st.upsideDown && act.contains(8101) && !act.contains(8102)
+            && "Single button press must only fire ONE overlapping regular orb (exact GD ringJump)!");
+    }
+
+    // 4. LevelMemory v4 format clears stale pre-v2.7 memory while round-tripping v4 cleanly.
+    {
+        LevelMemory mem;
+        assert(!mem.deserializeJson("{\"format\":\"gd-autopilot-mem-v3\",\"danger\":[[428,124,40,12,1]]}"));
+        mem.recordDeath(350.f, 120.f);
+        std::string v4 = mem.serializeJson();
+        assert(v4.find("gd-autopilot-mem-v4") != std::string::npos);
+        LevelMemory loaded;
+        assert(loaded.deserializeJson(v4) && loaded.dangerZoneCount() == 1);
+    }
+
+    // 5. FULL REAL SILENT CLUBSTEP OPENING (X = 0..1150 at 240Hz):
+    //    4 floor spikes under wy=180..210 solid ceiling -> 0.5x Speed Portal -> ceiling spike ->
+    //    0.5x 3-tick frame-perfect spike-block tower -> 1x Speed Portal + Blue Gravity Pad ->
+    //    stacked Blue-Orb thorn corridor -> Normal Gravity & Dual portal exit!
+    {
+        std::vector<WorldObject> objs;
+        int uid = 8200;
+        auto addSolid = [&](float cx, float cy) {
+            objs.push_back(WorldObject{ uid++, ObjectKind::Solid, { cx - 15.f, cy - 15.f, cx + 15.f, cy + 15.f } });
+        };
+        auto addSpike8 = [&](float cx, float cy, bool inv) {
+            objs.push_back(WorldObject{
+                uid++, ObjectKind::Hazard,
+                inv ? Rect{ cx - 3.f, cy - 3.f, cx + 3.f, cy + 9.f }
+                    : Rect{ cx - 3.f, cy - 9.f, cx + 3.f, cy + 3.f }
+            });
+        };
+        auto addSpike39 = [&](float cx, float cy, int rot) {
+            Rect hb = (rot == 0) ? Rect{ cx - 3.f, cy - 3.f, cx + 3.f, cy + 2.f }
+                : ((rot == -90) ? Rect{ cx - 2.f, cy - 3.f, cx + 3.f, cy + 3.f }
+                    : Rect{ cx - 3.f, cy - 3.f, cx + 2.f, cy + 3.f });
+            objs.push_back(WorldObject{ uid++, ObjectKind::Hazard, hb });
+        };
+
+        for (float cx : { 301.f, 331.f, 361.f, 391.f, 421.f, 451.f }) {
+            addSolid(cx, 195.f);
+            addSolid(cx, 225.f);
+        }
+        for (float sx : { 341.5f, 365.5f, 388.5f, 412.5f }) {
+            addSpike8(sx, 105.f, false);
+        }
+        objs.push_back(WorldObject{ uid++, ObjectKind::PortalSpeedSlow, { 450.f, 45.f, 540.f, 110.f } });
+        addSpike8(511.f, 165.f, true);
+        addSolid(511.f, 195.f);
+        addSpike39(540.f, 96.f, 0);
+        addSpike39(548.f, 105.f, -90);
+        addSolid(569.f, 105.f);
+        addSpike39(569.f, 126.f, 0);
+        addSpike8(569.f, 135.f, false);
+        addSpike39(590.f, 105.f, 90);
+        addSpike39(598.f, 96.f, 0);
+        objs.push_back(WorldObject{ uid++, ObjectKind::PortalSpeedNormal, { 586.f, 71.f, 676.f, 116.f } });
+        {
+            WorldObject pad{ uid++, ObjectKind::GravityPad, { 617.f, 90.f, 645.f, 98.f } };
+            pad.facingDown = false;
+            objs.push_back(pad);
+        }
+        for (float sy : { 105.f, 135.f, 165.f, 195.f }) {
+            objs.push_back(WorldObject{ uid++, ObjectKind::Hazard, { 712.f, sy - 10.f, 720.f, sy + 10.f } });
+        }
+        for (float cx = 705.f; cx <= 975.f; cx += 30.f) {
+            if (cx >= 735.f) {
+                objs.push_back(WorldObject{ uid++, ObjectKind::Hazard, { cx - 12.f, 208.f, cx + 12.f, 220.f } });
+            }
+            objs.push_back(WorldObject{ uid++, ObjectKind::Hazard, { cx - 12.f, 350.f, cx + 12.f, 362.f } });
+            addSolid(cx, 375.f);
+            for (float oy : { 255.f, 285.f, 315.f }) {
+                objs.push_back(WorldObject{ uid++, ObjectKind::BlueOrb, { cx - 18.f, oy - 18.f, cx + 18.f, oy + 18.f } });
+            }
+        }
+        addSolid(1005.f, 211.f);
+        addSolid(1005.f, 359.f);
+        objs.push_back(WorldObject{ uid++, ObjectKind::PortalGravityNormal, { 1004.f, 245.f, 1034.f, 325.f } });
+        for (float cx = 1035.f; cx <= 1350.f; cx += 30.f) {
+            addSolid(cx, 165.f);
+            addSolid(cx, 405.f);
+        }
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        SimState st{};
+        st.x = 0.f; st.y = 105.f; st.mode = PlayerMode::Cube;
+        st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+        st.onGround = true; st.alive = true;
+        ActivatedSet act{};
+
+        PlanResult lastPlan{};
+        int planStartProgress = 0;
+        int ticksSinceReplan = 0;
+        bool prevOnGround = true;
+        bool prevUp = false;
+        constexpr float dt240 = 1.f / 240.f;
+
+        for (int tick = 0; tick < 1100 && st.alive && st.x < 1130.f; ++tick) {
+            int frame = tick * 2;
+            bool stateTransition = (st.onGround != prevOnGround) || (st.upsideDown != prevUp);
+            bool fpUrgent = !lastPlan.survivedHorizon || lastPlan.fallDoomed || (lastPlan.minClearance < 4.5f);
+            bool fpCrisp = (lastPlan.precision240Hz || lastPlan.minClearance < 8.f) && (ticksSinceReplan >= 2);
+            bool forceReplan = (ticksSinceReplan == 0) || stateTransition || fpUrgent || fpCrisp;
+            int effInt = fpUrgent ? 1 : cfg.replanIntervalTicks;
+            if (!fpUrgent && !lastPlan.precision240Hz && lastPlan.survivedHorizon && !lastPlan.fallDoomed
+                && lastPlan.minClearance > 24.f && st.playerSpeed <= 1.0f) {
+                effInt = std::max(cfg.replanIntervalTicks, 4);
+            }
+            if (forceReplan || ticksSinceReplan >= effInt) {
+                float lookDist = std::max(320.f, PhysicsSim::horizontalSpeed(st) * (cfg.lookaheadSeconds + 0.18f));
+                std::vector<WorldObject> nearby;
+                for (auto const& o : objs) {
+                    if (o.hitbox.maxX >= st.x - 150.f && o.hitbox.minX <= st.x + lookDist) {
+                        WorldObject c = o;
+                        c.alreadyActivated = act.contains(o.uniqueId);
+                        nearby.push_back(c);
+                    }
+                }
+                lastPlan = planner.plan(st, nearby, {}, cfg, nullptr, nullptr);
+                planStartProgress = frame;
+                ticksSinceReplan = 0;
+            }
+            int stepUnits = std::max(1, lastPlan.stepProgressUnits);
+            size_t idx = static_cast<size_t>(std::max(0, (frame - planStartProgress) / stepUnits));
+            bool desired = (idx < lastPlan.actionSchedule.size()) ? lastPlan.actionSchedule[idx] : lastPlan.holdButton;
+            if (idx + 1 < lastPlan.actionSchedule.size() && lastPlan.actionSchedule[idx + 1] != desired) {
+                ticksSinceReplan = std::max(ticksSinceReplan, effInt - 1);
+            }
+            ++ticksSinceReplan;
+            prevOnGround = st.onGround;
+            prevUp = st.upsideDown;
+            PhysicsSim::step(st, desired, dt240, objs, act, 0.f);
+        }
+        assert(st.alive && st.x >= 1125.f && "AI must clear Silent Clubstep's 4 spikes + 0.5x FP + Blue Pad + Blue Orb corridor at 240Hz!");
+    }
+
+    std::cout << "[PASS] testSilentClubstepAndExactGD22091PhysicsV27\n";
+}
+
 } // namespace
 
 int main() {
@@ -2240,6 +2446,7 @@ int main() {
     testToE277AndCustomLevelMechanicsV24();
     testFramePerfect240HzAndFallVisionV25();
     testExtremeDemonsV26();
-    std::cout << "All GD AutoPilot v2.6.0 core tests passed!\n";
+    testSilentClubstepAndExactGD22091PhysicsV27();
+    std::cout << "All GD AutoPilot v2.7.0 core tests passed!\n";
     return 0;
 }

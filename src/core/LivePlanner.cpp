@@ -91,11 +91,12 @@ inline PrecisionSegSpec precisionSpecForDepth(int depth) noexcept {
         // Next 48 240Hz ticks (25ms..225ms): 4-tick blocks with ALL 4 exact 1-tick edge offsets!
         return { 4, kFramePerfectDt, 1 };
     }
-    if (depth <= 23) {
-        // 225ms..425ms: 120Hz substeps (4x 1/120s = 33.3ms/seg) with ALL 4 120Hz edge offsets!
+    if (depth <= 28) {
+        // 225ms..592ms: 120Hz substeps (4x 1/120s = 33.3ms/seg) covering FULL Cube/Robot/Ball
+        // jump arcs + landings (~432ms airtime) with ZERO 60Hz spike-corner tunneling!
         return { 4, kWaveSimDt, 2 };
     }
-    // 425ms..1150ms: 60Hz substeps (3x 1/60s = 50ms/seg) for full landing verification.
+    // 592ms..1350ms: 60Hz substeps (3x 1/60s = 50ms/seg) for downstream continuation verification.
     return { 3, kSimDt, 4 };
 }
 
@@ -1368,10 +1369,11 @@ PlanResult LivePlanner::plan(
 
     // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect & Straight-Fly/Spam Rescue):
     // Runs ONLY when Pass 1 couldn't survive cleanly, saw a fatal pit-fall, or hit tight clearance
-    // (< 3.5u in Ship/Wave for Bloodbath/Slaughterhouse/GRIEF/Tidal Wave, < 1.2u in other modes).
+    // (< 4.5u in Ship/Wave for Bloodbath/Slaughterhouse/GRIEF/Tidal Wave, < 3.5u in Cube/Ball/Robot/UFO
+    // so 60Hz coarse steps NEVER jump 3 ticks early or corner-tunnel through tight 4-spike / 0.5x jumps!).
     bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
         || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
-    float const tightClrThresh = isShipOrWave ? 3.5f : 1.2f;
+    float const tightClrThresh = isShipOrWave ? 4.5f : 3.5f;
     bool const needPrecision240Hz = !pass1.survivedHorizon
         || pass1.fallDoomed
         || (pass1.minClearance < tightClrThresh);
@@ -1388,15 +1390,14 @@ PlanResult LivePlanner::plan(
         bool pickPass2 = false;
         if (p2Clean && !p1Clean) {
             pickPass2 = true;
-        } else if (p2Clean && p1Clean) {
-            // Only replace an already clean, padded Pass 1 if Pass 2 matched its horizon and beat
-            // its score, OR opened substantially cleaner straight-fly/mini-wave clearance!
-            if (pass2.survivedSeconds >= pass1.survivedSeconds - 0.05f
-                && pass2.score > pass1.score + 25.f) {
-                pickPass2 = true;
-            } else if (isShipOrWave
-                && pass2.survivedSeconds >= pass1.survivedSeconds - 0.15f
-                && pass2.minClearance > pass1.minClearance + 0.8f) {
+        } else if ((p2Clean && p1Clean) || (pass2.survivedHorizon && pass1.survivedHorizon && pass2.fallDoomed == pass1.fallDoomed)) {
+            // Pass 2 is true 240Hz physics (capped at 1.35s vs Pass 1's 1.55s, so NEVER reject Pass 2
+            // merely for having a shorter cap — even when both passes see a downstream fallDoomed edge!).
+            // When Pass 1 only scraped through (< 2.2u — where 60Hz coarse steps easily corner-tunnel or
+            // fire 3 ticks early on Silent Clubstep!), ALWAYS trust Pass 2's 240Hz solution!
+            if (pass1.minClearance < 2.2f
+                || pass2.minClearance > pass1.minClearance + 0.25f
+                || pass2.score > pass1.score + 15.f) {
                 pickPass2 = true;
             }
         } else if (!p2Clean && !p1Clean) {

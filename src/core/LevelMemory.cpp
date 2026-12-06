@@ -229,7 +229,7 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
-    oss << "{\"format\":\"gd-autopilot-mem-v3\",\"danger\":[";
+    oss << "{\"format\":\"gd-autopilot-mem-v4\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
         if (i > 0) oss << ',';
@@ -291,8 +291,9 @@ void parseNestedTuples(
 } // namespace
 
 bool LevelMemory::deserializeJson(std::string const& json) {
-    // Only load v3 self-healing memory format (automatically discards stale v1/v2 memory files!).
-    if (json.find("gd-autopilot-mem-v3") == std::string::npos) {
+    // Only load v4 memory format (auto-clears pre-v2.7 stale memory learned before exact GD 2.2091
+    // pInner ceiling-headbonk & per-tier horizontal speed fixes; keeps all saved 100% macros untouched!).
+    if (json.find("gd-autopilot-mem-v4") == std::string::npos) {
         return false;
     }
     clear();
