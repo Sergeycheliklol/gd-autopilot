@@ -100,6 +100,7 @@ private:
         float bestXReached = 0.f;
         PlayerMode lastDeathMode = PlayerMode::Cube;
         bool lastWasHoldingAtDeath = false;
+        float lastDeathY = 0.f;
 
         // Directional timing gradient state (follows winning shift direction instead of blind sweep).
         int lastShiftDelta = 0;

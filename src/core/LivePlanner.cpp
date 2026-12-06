@@ -157,8 +157,16 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
     int key = (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
     if (node.hasDual) {
         int dualYBucket = static_cast<int>(std::floor(node.dualState.y / (isWave ? 8.f : 14.f)));
-        uint32_t dualHash = static_cast<uint32_t>(dualYBucket) * 2654435761u;
-        key ^= static_cast<int>(dualHash) ^ (node.dualState.upsideDown ? 0x5A5A : 0);
+        int dualVyBucket = (node.dualState.mode == PlayerMode::Wave)
+            ? (node.dualState.holding ? 1 : 0)
+            : static_cast<int>(std::round(node.dualState.vy / 90.f));
+        int dualFlags = (static_cast<int>(node.dualState.mode) & 7)
+            | (node.dualState.upsideDown ? 8 : 0)
+            | (node.dualState.onGround ? 16 : 0);
+        uint32_t dualHash = (static_cast<uint32_t>(dualYBucket) * 2654435761u)
+            ^ (static_cast<uint32_t>(dualVyBucket) * 2246822519u)
+            ^ (static_cast<uint32_t>(dualFlags) * 3266489917u);
+        key ^= static_cast<int>(dualHash);
     }
     return key;
 }
@@ -166,6 +174,7 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
 float LivePlanner::evaluateNode(
     BeamNode const& node,
     float horizonSec,
+    float playBandTopY,
     bool prevCommittedAction,
     bool hasCommittedAction,
     std::span<DeathZone const> deathZones,
@@ -187,6 +196,26 @@ float LivePlanner::evaluateNode(
         score += 20000.f + node.survivedSec * 2500.f;
     } else {
         score += node.survivedSec * 2000.f - (horizonSec - node.survivedSec) * 3800.f;
+    }
+
+    // 1b. Universal Unbounded Sky-Escape Doom Guard (fixes ToE2 77% BlueOrb skip & custom levels!):
+    //     An upside-down Cube/Robot/Ball/Spider with NO ceiling rising above every solid, orb, pad,
+    //     and portal in the lookahead band (`playBandTopY`) has ZERO way back down and is 100% doomed
+    //     to die at GD's sky-kill ceiling 2–4 seconds later (past the 1.55s lookahead horizon!).
+    auto penalizeSkyEscape = [&](SimState const& st) noexcept {
+        if (!st.alive || !st.upsideDown || st.hasCeiling || st.isDashing) return;
+        if (!isGroundedJumpMode(st.mode) || st.vy <= 40.f) return;
+        float excess = st.y - (playBandTopY + 55.f);
+        if (excess <= 0.f) return;
+        if (excess >= 135.f) {
+            score -= 18000.f;
+        } else {
+            score -= 28.f * excess + 0.7f * excess * excess;
+        }
+    };
+    penalizeSkyEscape(node.state);
+    if (node.hasDual) {
+        penalizeSkyEscape(node.dualState);
     }
 
     // 2. Mode-invariant hazard clearance & danger margin!
@@ -325,6 +354,8 @@ PlanResult LivePlanner::plan(
     bool hasMoving = false;
     float maxObjWidth = 60.f;
     float maxMoveMarginX = 0.f;
+    float maxPhysicalObjY = -1e9f;
+    bool hasPhysicalObj = false;
 
     float const waveLookMinX = currentState.goingLeft ? (currentState.x - 220.f) : (currentState.x - 10.f);
     float const waveLookMaxX = currentState.goingLeft ? (currentState.x + 10.f) : (currentState.x + 220.f);
@@ -334,8 +365,17 @@ PlanResult LivePlanner::plan(
         if (w > maxObjWidth) maxObjWidth = w;
         if (obj.vx != 0.f || obj.vy != 0.f) {
             hasMoving = true;
-            float mx = std::abs(obj.vx) * 0.45f;
+            float mx = std::abs(obj.vx) * 0.55f;
             if (mx > maxMoveMarginX) maxMoveMarginX = mx;
+        }
+        bool isLineTrig = (obj.kind == ObjectKind::TriggerReverse
+            || obj.kind == ObjectKind::TriggerTimeWarp
+            || obj.kind == ObjectKind::TriggerGravity);
+        if (!isLineTrig && obj.kind != ObjectKind::None) {
+            hasPhysicalObj = true;
+            if (obj.hitbox.maxY > maxPhysicalObjY) {
+                maxPhysicalObjY = obj.hitbox.maxY;
+            }
         }
         if (obj.kind == ObjectKind::PortalWave
             && obj.hitbox.maxX >= waveLookMinX
@@ -352,15 +392,28 @@ PlanResult LivePlanner::plan(
         }
     }
 
+    float playBandTopY = hasPhysicalObj
+        ? std::max(currentState.y, maxPhysicalObjY)
+        : 1e9f;
+    if (hasDual && hasPhysicalObj) {
+        playBandTopY = std::max(playBandTopY, dualPartner->y);
+    }
+
     bool const waveHighRate = (currentState.mode == PlayerMode::Wave)
         || (hasDual && dualPartner->mode == PlayerMode::Wave)
         || hasWavePortalSoon;
     float const simDt = waveHighRate ? kWaveSimDt : kSimDt;
     result.stepProgressUnits = waveHighRate ? 4 : 8;
 
-    float const horizonSec = waveHighRate
+    float baseHorizon = waveHighRate
         ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
         : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
+    // At 0.5x slow speed (e.g. ToE2 77% or custom slow memory cubes), extend lookahead time
+    // slightly so spatial lookahead distance stays generous (~465u) without extra CPU cost.
+    if (!waveHighRate && currentState.playerSpeed < 0.8f) {
+        baseHorizon = std::min(2.05f, baseHorizon * 1.22f);
+    }
+    float const horizonSec = baseHorizon;
     int const beamWidth = std::clamp(config.beamWidth, 8, 64);
 
     bool needsHover = currentState.mode == PlayerMode::Ship
@@ -429,7 +482,7 @@ PlanResult LivePlanner::plan(
         // Build per-depth active object slice (typically ~8..18 objects instead of ~250!)
         // and extrapolate live velocity of moving boss lasers/blocks into this time slice.
         std::span<WorldObject const> stepObjects = nearbyObjects;
-        float const extT = std::min(elapsed + 0.5f * segDuration, 0.40f);
+        float const extT = std::min(elapsed + 0.5f * segDuration, 0.55f);
 
         if (useSpatialSlice) {
             float xLo = m_frontier.front().state.x;
@@ -701,7 +754,7 @@ PlanResult LivePlanner::plan(
                 }
 
                 child.score = evaluateNode(
-                    child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
+                    child, horizonSec, playBandTopY, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
                 );
 
                 if (child.state.alive) {
@@ -885,7 +938,17 @@ PlanResult LivePlanner::plan(
     } else if (!m_deadBest.empty()) {
         auto bestIt = std::max_element(
             m_deadBest.begin(), m_deadBest.end(),
-            [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
+            [](BeamNode const& a, BeamNode const& b) {
+                // Prioritize clearly longer survival when all branches die, while letting
+                // strong LevelMemory dead-end penalties override near-equal survival times.
+                if (std::abs(a.score - b.score) > 3500.f) {
+                    return a.score < b.score;
+                }
+                if (std::abs(a.survivedSec - b.survivedSec) > 0.04f) {
+                    return a.survivedSec < b.survivedSec;
+                }
+                return a.score < b.score;
+            }
         );
         result.holdButton = bestIt->firstAction;
         result.survivedHorizon = false;

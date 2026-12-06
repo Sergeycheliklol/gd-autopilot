@@ -1007,13 +1007,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     if (usePracticeSolver && !isHalfTick) {
         m_solver.observeAppliedInput(frame, m_botHoldingP1);
 
-        // Place progress checkpoints when safely advancing and NOT mid-dash.
+        // Place progress checkpoints when safely advancing and NOT mid-dash or escaping into open sky.
         bool isSafeAir = p1State.mode == PlayerMode::Ship
             || p1State.mode == PlayerMode::Wave
             || p1State.mode == PlayerMode::UFO
             || p1State.mode == PlayerMode::Swing;
+        bool escapingIntoSky = p1State.upsideDown && !p1State.hasCeiling && p1State.vy > 150.f;
 
         bool isStable = !p1State.isDashing
+            && !escapingIntoSky
             && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 2.5f))
             && (p1State.onGround || isSafeAir);
 

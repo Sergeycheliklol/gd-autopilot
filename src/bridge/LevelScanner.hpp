@@ -53,7 +53,7 @@ private:
         WorldObject cached{};
         float sortX = 0.f;
         float circleRadius = 0.f;
-        bool isLineReverseTrigger = false;
+        bool isLineTrigger = false;
         bool needsActivationCheck = false;
         bool hasValidStaticBox = false;
 
@@ -101,6 +101,7 @@ private:
 
     std::vector<IndexedObj> m_staticObjects;
     std::vector<IndexedObj> m_dynamicObjects;
+    bool m_hasReverseOrTeleport = false;
 };
 
 } // namespace autopilot

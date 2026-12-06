@@ -174,6 +174,33 @@ float PhysicsSim::rectDistance(Rect const& a, Rect const& b) noexcept {
     return std::sqrt(dx * dx + dy * dy);
 }
 
+float PhysicsSim::obbRectSeparation(Rect const& box, WorldObject const& obb) noexcept {
+    // Exact 4-axis SAT separation between axis-aligned player `box` and rotated hazard `obb`.
+    float const pCx = box.centerX();
+    float const pCy = box.centerY();
+    float const pHalf = 0.5f * std::max(box.width(), box.height());
+    float const dx = pCx - obb.hitbox.centerX();
+    float const dy = pCy - obb.hitbox.centerY();
+
+    float const ac = std::abs(obb.obbCos);
+    float const as = std::abs(obb.obbSin);
+
+    // World X and Y axes
+    float const ex = obb.obbHalfW * ac + obb.obbHalfH * as;
+    float const ey = obb.obbHalfW * as + obb.obbHalfH * ac;
+    float const sepX = std::abs(dx) - (ex + pHalf);
+    float const sepY = std::abs(dy) - (ey + pHalf);
+
+    // OBB local U = (cos, sin) and V = (-sin, cos) axes
+    float const projU = std::abs(dx * obb.obbCos + dy * obb.obbSin);
+    float const projV = std::abs(-dx * obb.obbSin + dy * obb.obbCos);
+    float const pProj = pHalf * (ac + as);
+    float const sepU = projU - (obb.obbHalfW + pProj);
+    float const sepV = projV - (obb.obbHalfH + pProj);
+
+    return std::max(std::max(sepX, sepY), std::max(sepU, sepV));
+}
+
 float PhysicsSim::circleRectDistance(Rect const& box, Rect const& circleBounds) noexcept {
     float cx = circleBounds.centerX();
     float cy = circleBounds.centerY();
@@ -312,6 +339,8 @@ StepMetrics PhysicsSim::step(
 
     float const prevY = state.y;
     float const half = outerHalfSize(state);
+    bool const wasOnSlope = state.onSlope;
+    float const prevSlopeLaunchVy = state.slopeLaunchVy;
 
     // 1. Apply input & vertical kinematics for the active gamemode.
     if (state.isDashing) {
@@ -338,8 +367,13 @@ StepMetrics PhysicsSim::step(
                     : holdButton;
                 if (state.onGround && canCubeJump) {
                     state.vy = cubeJumpVelocity(state) * gravSign;
+                    if (wasOnSlope && prevSlopeLaunchVy * gravSign > 0.f) {
+                        state.vy += prevSlopeLaunchVy * 0.5f;
+                    }
                     startVy = state.vy;
                     state.onGround = false;
+                    state.onSlope = false;
+                    state.slopeLaunchVy = 0.f;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                 }
@@ -440,10 +474,15 @@ StepMetrics PhysicsSim::step(
                 float const robotGrav = cubeGravity(state) * 0.9f * gMod;
                 if (state.onGround && (risingEdge || state.jumpBuffered)) {
                     state.vy = cubeJumpVelocity(state) * 0.5f * gravSign;
+                    if (wasOnSlope && prevSlopeLaunchVy * gravSign > 0.f) {
+                        state.vy += prevSlopeLaunchVy * 0.5f;
+                    }
                     startVy = state.vy;
                     state.robotBoosting = true;
                     state.robotBoostProgress = 0.f;
                     state.onGround = false;
+                    state.onSlope = false;
+                    state.slopeLaunchVy = 0.f;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                 } else if (state.robotBoosting && holdButton && state.robotBoostProgress < kRobotMaxBoost) {
@@ -526,6 +565,8 @@ StepMetrics PhysicsSim::step(
     state.holding = holdButton;
 
     bool landedThisStep = false;
+    bool touchedSlopeThisStep = false;
+    float newSlopeLaunchVy = 0.f;
 
     // 2. Floor and ceiling constraints.
     float minAllowedY = state.floorY + half;
@@ -618,6 +659,16 @@ StepMetrics PhysicsSim::step(
                         metrics.nearestHazardDist = dist;
                     }
                     if (rawDist <= hazardPadding * 0.75f) {
+                        state.alive = false;
+                        return metrics;
+                    }
+                } else if (obj.isOBB) {
+                    float rawSep = obbRectSeparation(pOuter, obj);
+                    float dist = std::max(0.f, rawSep);
+                    if (dist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = dist;
+                    }
+                    if (rawSep <= hazardPadding) {
                         state.alive = false;
                         return metrics;
                     }
@@ -799,28 +850,63 @@ StepMetrics PhysicsSim::step(
 
                 float surfaceY = evalSlopeSurfaceY(obj, state.x);
                 bool ceilingSlope = isSlopeCeiling(obj.slopeDirection);
+                bool ascending = isSlopeAscending(obj.slopeDirection);
+                bool uphill = (!ceilingSlope)
+                    ? ((dirX > 0.f) ? ascending : !ascending)
+                    : ((dirX > 0.f) ? !ascending : ascending);
                 float w = std::max(obj.hitbox.width(), 1.f);
                 float h = std::max(obj.hitbox.height(), 1.f);
                 float cosAngle = w / std::sqrt(w * w + h * h);
                 float slopeOffset = half / std::max(0.25f, cosAngle);
+
+                // Exact GD 2.2 slope launch boost (PlayerObject::collidedWithSlopeInternal):
+                // riding uphill on a floor / or inverted ceiling \ stores tangential launch vy!
+                float const angleRatio = h / w;
+                float const slopeSpeedFactor = std::min(1.1f, 0.8f / std::max(angleRatio, 0.2f));
+                float slopeBoost = obj.noBoostY
+                    ? 0.f
+                    : (slopeSpeedFactor * (vx * angleRatio) * 1.4f);
+                if (isFlyingBoundedMode(state.mode)) {
+                    slopeBoost *= 0.75f;
+                }
 
                 if (!ceilingSlope) {
                     float minY = std::min(surfaceY + slopeOffset, obj.hitbox.maxY + half);
                     if (state.y < minY && prevY >= surfaceY - kSnapTolerance) {
                         state.y = minY;
                         if (state.vy < 0.f) state.vy = 0.f;
-                        if (!state.upsideDown) landedThisStep = true;
+                        if (!state.upsideDown) {
+                            landedThisStep = true;
+                            touchedSlopeThisStep = true;
+                            if (uphill && slopeBoost > 0.f) {
+                                newSlopeLaunchVy = slopeBoost;
+                            }
+                        }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                    } else if (pInner.intersects(obj.hitbox) && dPlane < -half * 0.45f) {
+                        // Head-first collision into the solid back/underside face of a floor slope.
+                        state.alive = false;
+                        return metrics;
                     }
                 } else {
                     float maxY = std::max(surfaceY - slopeOffset, obj.hitbox.minY - half);
                     if (state.y > maxY && prevY <= surfaceY + kSnapTolerance) {
                         state.y = maxY;
                         if (state.vy > 0.f) state.vy = 0.f;
-                        if (state.upsideDown) landedThisStep = true;
+                        if (state.upsideDown) {
+                            landedThisStep = true;
+                            touchedSlopeThisStep = true;
+                            if (uphill && slopeBoost > 0.f) {
+                                newSlopeLaunchVy = -slopeBoost;
+                            }
+                        }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                    } else if (pInner.intersects(obj.hitbox) && dPlane < -half * 0.45f) {
+                        // Head-first collision into the solid back/top face of a ceiling slope.
+                        state.alive = false;
+                        return metrics;
                     }
                 }
                 break;
@@ -1055,6 +1141,8 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::PortalSolo:
             case ObjectKind::PortalTeleport:
             case ObjectKind::TriggerReverse:
+            case ObjectKind::TriggerTimeWarp:
+            case ObjectKind::TriggerGravity:
             case ObjectKind::PortalSpeedSlow:
             case ObjectKind::PortalSpeedNormal:
             case ObjectKind::PortalSpeedFast:
@@ -1074,6 +1162,7 @@ StepMetrics PhysicsSim::step(
                 PlayerMode const prevMode = state.mode;
                 bool const wasWave = (prevMode == PlayerMode::Wave);
                 bool const wasMini = state.mini;
+                bool const wasUpsideDown = state.upsideDown;
                 float const prevSpeed = state.playerSpeed;
                 auto applyWaveExitDamping = [&]() {
                     if (wasWave) {
@@ -1095,11 +1184,15 @@ StepMetrics PhysicsSim::step(
                         state.vy *= 0.5f;
                     }
                     state.mode = m;
-                    state.hasCeiling = true;
-                    float portalCenterY = obj.hitbox.centerY();
-                    float halfSpan = spanHeight * 0.5f;
-                    state.floorY = std::max(kGroundFloorY, portalCenterY - halfSpan);
-                    state.ceilingY = state.floorY + spanHeight;
+                    if (!state.freeMode) {
+                        state.hasCeiling = true;
+                        float portalCenterY = obj.hitbox.centerY();
+                        float halfSpan = spanHeight * 0.5f;
+                        state.floorY = std::max(kGroundFloorY, portalCenterY - halfSpan);
+                        state.ceilingY = state.floorY + spanHeight;
+                    } else {
+                        state.hasCeiling = false;
+                    }
                 };
 
                 switch (obj.kind) {
@@ -1187,6 +1280,16 @@ StepMetrics PhysicsSim::step(
                     case ObjectKind::TriggerReverse:
                         state.goingLeft = !state.goingLeft;
                         break;
+                    case ObjectKind::TriggerTimeWarp:
+                        if (obj.triggerValue >= 0.08f && obj.triggerValue <= 4.0f) {
+                            state.timeWarp = obj.triggerValue;
+                        }
+                        break;
+                    case ObjectKind::TriggerGravity:
+                        if (obj.triggerValue >= 0.08f && obj.triggerValue <= 4.0f) {
+                            state.gravityMod = obj.triggerValue;
+                        }
+                        break;
                     case ObjectKind::PortalSpeedSlow:
                         state.playerSpeed = 0.7f;
                         break;
@@ -1208,7 +1311,10 @@ StepMetrics PhysicsSim::step(
                 if (state.mode != prevMode) {
                     metrics.hitGamemodePortal = true;
                     metrics.portalCenterError = std::abs(state.y - obj.hitbox.centerY());
-                } else if (state.mini != wasMini || std::abs(state.playerSpeed - prevSpeed) > 0.05f) {
+                } else if (state.mini != wasMini
+                    || std::abs(state.playerSpeed - prevSpeed) > 0.05f
+                    || state.upsideDown != wasUpsideDown
+                    || obj.kind == ObjectKind::PortalTeleport) {
                     metrics.hitSizeOrSpeedPortal = true;
                 }
                 break;
@@ -1221,6 +1327,23 @@ StepMetrics PhysicsSim::step(
     state.hitHeadSafe = touchedHBlock;
     state.noAutoJump = touchedJBlock;
     state.flipGravityOnHead = touchedFBlock;
+
+    // Slope launch: leaving the top of an uphill ramp without jumping imparts stored slope vy!
+    if (touchedSlopeThisStep) {
+        state.onSlope = true;
+        state.slopeLaunchVy = newSlopeLaunchVy;
+    } else {
+        if (wasOnSlope && !metrics.jumped && std::abs(prevSlopeLaunchVy) > 20.f) {
+            float const gSignNow = state.upsideDown ? -1.f : 1.f;
+            if (prevSlopeLaunchVy * gSignNow > 0.f && state.vy * gSignNow < prevSlopeLaunchVy * gSignNow) {
+                state.vy = prevSlopeLaunchVy;
+                landedThisStep = false;
+                state.onGround = false;
+            }
+        }
+        state.onSlope = false;
+        state.slopeLaunchVy = 0.f;
+    }
 
     if (landedThisStep) {
         state.onGround = true;

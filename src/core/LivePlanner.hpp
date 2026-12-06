@@ -89,6 +89,7 @@ private:
     static float evaluateNode(
         BeamNode const& node,
         float horizonSec,
+        float playBandTopY,
         bool prevCommittedAction,
         bool hasCommittedAction,
         std::span<DeathZone const> deathZones,

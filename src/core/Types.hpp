@@ -104,6 +104,8 @@ enum class ObjectKind : uint8_t {
     PortalSolo,
     PortalTeleport,
     TriggerReverse,
+    TriggerTimeWarp, // ID 1935: 2.2 TimeWarp speed scaling trigger
+    TriggerGravity,  // ID 2066: 2.2 Gravity multiplier trigger
     PortalSpeedSlow,
     PortalSpeedNormal,
     PortalSpeedFast,
@@ -118,11 +120,18 @@ struct WorldObject {
     float rotationDeg = 0.f;
     int slopeDirection = 0; // Exact GD m_slopeDirection (0..7): floor / (0,7), floor \ (2,4), ceil \ (1,5), ceil / (3,6)
     bool isCircle = false;  // True for circular sawblades/hazards (m_objectRadius > 0)
+    bool isOBB = false;     // True for non-axis-aligned rotated OBB hazards (tilted spikes/lasers)
+    float obbHalfW = 0.f;
+    float obbHalfH = 0.f;
+    float obbCos = 1.f;
+    float obbSin = 0.f;
     bool passable = false;
+    bool noBoostY = false;  // True if slope has m_isDontBoostY (no slope launch boost)
     bool alreadyActivated = false;
     bool isMultiActivate = false;
     bool facingDown = false;
     bool reversesPlayer = false;
+    float triggerValue = 0.f; // TimeWarp scale (TriggerTimeWarp) or Gravity mod (TriggerGravity)
     bool hasTeleportTarget = false;
     float teleportX = 0.f;
     float teleportY = 0.f;
@@ -162,6 +171,11 @@ struct SimState {
 
     // Legacy 2.1 vs 2.2 upside-down Ship/UFO gravity flag (PlayerObject::m_fixGravityBug)
     bool fixGravityBug = true;
+    bool freeMode = false; // 2.2 Free Mode (no portal-locked 300u ceiling/floor bounds)
+
+    // Exact GD slope tangential launch velocity (u/s) carried when riding an uphill ramp
+    float slopeLaunchVy = 0.f;
+    bool onSlope = false;
 
     // Dash orb state
     bool isDashing = false;

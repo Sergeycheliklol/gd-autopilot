@@ -288,6 +288,7 @@ SolverAction PracticeSolver::onPlayerDeath(
     ++top.attempts;
     top.lastDeathMode = modeAtDeath;
     top.lastWasHoldingAtDeath = wasHoldingAtDeath;
+    top.lastDeathY = deathY;
 
     if (deathProgress > m_bestTickOverall) {
         m_bestTickOverall = deathProgress;
@@ -869,19 +870,50 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     } else {
         // Phase B: Multi-Elite Crossover + Guided Evolutionary Mutation
+        // Supports BOTH near-death tuning AND delayed-death early-decision windows (e.g. skipped
+        // upside-down orb 2–3s before hitting sky ceiling, or early memory fork on custom levels!).
         node.strategyName = "Elite evo";
         int baseWindow = isWaveMode ? 280 : 460;
         if (sk >= 16) baseWindow = isWaveMode ? 440 : 680;
         if (sk >= 22) baseWindow = isWaveMode ? 620 : 900;
+        if (node.lastDeathY > 1100.f) {
+            // Sky-escape death: fatal missed orb/portal occurred much earlier in the segment!
+            baseWindow = std::max(baseWindow, anchorTick - node.tick);
+        }
         int windowStart = std::max(node.tick, anchorTick - baseWindow);
         int windowEnd = anchorTick + 24;
+        // On long segments (> 1.1s), alternate every 3rd evolution attempt into the earlier
+        // upstream decision window so Solver fixes root mistakes instead of only last-0.5s tweaks.
+        if (anchorTick - node.tick > 520 && (sk % 3 == 2)) {
+            windowStart = node.tick;
+            windowEnd = std::max(node.tick + 120, anchorTick - 240);
+            node.strategyName = "Early-fork evo";
+        }
 
         // Pick parent from Elite Archive (or single-point crossover between top-2 elites!).
         if (node.elites.size() >= 2) {
             unsigned r = m_rng() % 100;
             if (r < 25) {
                 // Single-point crossover combining elite[0] prefix + elite[1] suffix!
-                int span = std::max(24, windowEnd - windowStart);
+                if (op == 3 && !trial.empty() && !isWaveMode && !isShipMode) {
+                // Split a sustained hold into a crisp tap + release gap + mid-air orb tap!
+                std::vector<size_t> candidates;
+                for (size_t i = 0; i < trial.size(); ++i) {
+                    if (trial[i].endTick >= windowStart && trial[i].endTick - trial[i].startTick >= 24) {
+                        candidates.push_back(i);
+                    }
+                }
+                if (!candidates.empty()) {
+                    size_t pick = candidates[m_rng() % candidates.size()];
+                    int s0 = trial[pick].startTick;
+                    int tapEnd = s0 + 18;
+                    int gap = 14 + static_cast<int>(m_rng() % 44);
+                    trial[pick].endTick = tapEnd;
+                    trial.push_back({ tapEnd + gap, tapEnd + gap + 22 });
+                    continue;
+                }
+            }
+            int span = std::max(24, windowEnd - windowStart);
                 int cutTick = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
                 std::vector<HoldInterval> child;
                 for (auto const& iv : node.elites[0].intervals) {
@@ -904,7 +936,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         bool const tapLikeMode = isUfoMode || isFlipMode || isSwingMode;
 
         for (int m = 0; m < mutations; ++m) {
-            int op = static_cast<int>(m_rng() % 5);
+            int op = static_cast<int>(m_rng() % 6);
             if (op == 0 && !trial.empty()) {
                 std::vector<size_t> candidates;
                 for (size_t i = 0; i < trial.size(); ++i) {
@@ -938,13 +970,49 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 }
             }
             if (op == 2 && !tapLikeMode) {
-                int span = std::max(24, windowEnd - windowStart);
+                if (op == 3 && !trial.empty() && !isWaveMode && !isShipMode) {
+                // Split a sustained hold into a crisp tap + release gap + mid-air orb tap!
+                std::vector<size_t> candidates;
+                for (size_t i = 0; i < trial.size(); ++i) {
+                    if (trial[i].endTick >= windowStart && trial[i].endTick - trial[i].startTick >= 24) {
+                        candidates.push_back(i);
+                    }
+                }
+                if (!candidates.empty()) {
+                    size_t pick = candidates[m_rng() % candidates.size()];
+                    int s0 = trial[pick].startTick;
+                    int tapEnd = s0 + 18;
+                    int gap = 14 + static_cast<int>(m_rng() % 44);
+                    trial[pick].endTick = tapEnd;
+                    trial.push_back({ tapEnd + gap, tapEnd + gap + 22 });
+                    continue;
+                }
+            }
+            int span = std::max(24, windowEnd - windowStart);
                 int a = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
                 int len = isWaveMode
                     ? (10 + static_cast<int>(m_rng() % 42))
                     : (24 + static_cast<int>(m_rng() % 120));
                 invertWindow(trial, a, std::min(windowEnd, a + len));
                 continue;
+            }
+            if (op == 3 && !trial.empty() && !isWaveMode && !isShipMode) {
+                // Split a sustained hold into a crisp tap + release gap + mid-air orb tap!
+                std::vector<size_t> candidates;
+                for (size_t i = 0; i < trial.size(); ++i) {
+                    if (trial[i].endTick >= windowStart && trial[i].endTick - trial[i].startTick >= 24) {
+                        candidates.push_back(i);
+                    }
+                }
+                if (!candidates.empty()) {
+                    size_t pick = candidates[m_rng() % candidates.size()];
+                    int s0 = trial[pick].startTick;
+                    int tapEnd = s0 + 18;
+                    int gap = 14 + static_cast<int>(m_rng() % 44);
+                    trial[pick].endTick = tapEnd;
+                    trial.push_back({ tapEnd + gap, tapEnd + gap + 22 });
+                    continue;
+                }
             }
             int span = std::max(24, windowEnd - windowStart);
             int start = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));

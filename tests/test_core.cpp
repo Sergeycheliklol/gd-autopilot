@@ -1530,6 +1530,212 @@ void testDeadlocked3OrbChainAnd95LowerRouteV23() {
     std::cout << "[PASS] testDeadlocked3OrbChainAnd95LowerRouteV23\n";
 }
 
+void testToE277AndCustomLevelMechanicsV24() {
+    // 1. Exact Theory of Everything 2 (77%) Upside-Down 0.5x Mini-Cube BlueOrb Sky-Escape Test:
+    //    At 0.5x speed, skipping BlueOrb (22185, 345) sends the upside-down Mini Cube floating into
+    //    open sky for >3.1s (well past the 1.55s lookahead!) before dying at Y=2794.8.
+    //    With Sky-Escape Doom Detection, AI MUST click BlueOrb (22185, 345), land on 22229..22289,
+    //    hit YellowPad (22289, 182), and clear sawblade (22356.6, 175.2)!
+    {
+        std::vector<WorldObject> objs;
+        int id = 5000;
+        // Platform 22035 with Blue GravityPad (22035, 213)
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 22015.f, 180.f, 22050.f, 210.f } });
+        WorldObject gPad{ 5101, ObjectKind::GravityPad, { 22020.f, 210.f, 22050.f, 218.f } };
+        gPad.facingDown = false;
+        objs.push_back(gPad);
+        // Upside-down ceiling blocks 22065 (y=300..330) & 22125 (y=330..360)
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 22050.f, 300.f, 22080.f, 330.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 22110.f, 330.f, 22140.f, 360.f } });
+        // Required BlueOrb #4 at (22185, 345) -> flips back to normal gravity!
+        int const blueOrbId = 5102;
+        objs.push_back(WorldObject{ blueOrbId, ObjectKind::BlueOrb, { 22185.f - 18.f, 345.f - 18.f, 22185.f + 18.f, 345.f + 18.f } });
+        // Landing platform 22215..22304 (top 180) + YellowPad (22289, 182)
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 22215.f, 90.f, 22304.f, 180.f } });
+        int const yellowPadId = 5103;
+        objs.push_back(WorldObject{ yellowPadId, ObjectKind::YellowPad, { 22274.f, 180.f, 22304.f, 188.f } });
+        // Sawblade (22356.6, 175.2, r=19) + floor hazards below
+        WorldObject saw{ id++, ObjectKind::Hazard, { 22356.6f - 19.f, 175.2f - 19.f, 22356.6f + 19.f, 175.2f + 19.f } };
+        saw.isCircle = true;
+        objs.push_back(saw);
+        objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { 22310.f, 90.f, 22430.f, 110.f } });
+        // Safe continuation floor past the saw
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 22435.f, 90.f, 22700.f, 180.f } });
+
+        SimState state{};
+        state.x = 22020.f;
+        state.y = 219.f;
+        state.mode = PlayerMode::Cube;
+        state.mini = true;
+        state.playerSpeed = 0.7f; // 0.5x slow speed (251.16 u/s)!
+        state.floorY = kGroundFloorY;
+        state.ceilingY = 2795.f;  // Exact ToE2 sky-kill height!
+        state.hasCeiling = false;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        float maxY = 0.f;
+        for (int step = 0; step < 125; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "ToE2 77% Mini Cube must click BlueOrb and clear sawblade!");
+            maxY = std::max(maxY, state.y);
+            if (state.x >= 22470.f) break;
+        }
+        assert(act.contains(blueOrbId) && "ToE2 77% AI MUST click BlueOrb (22185, 345) instead of floating into sky!");
+        assert(act.contains(yellowPadId) && "ToE2 77% AI should land on YellowPad (22289, 182)!");
+        assert(!state.upsideDown && maxY < 480.f && state.x >= 22460.f);
+    }
+
+    // 2. Custom Level 45-Degree Rotated OBB Laser Beam Corridor (exact 4-axis SAT!):
+    //    Two parallel 160x10 tilted laser beams separated by 80u perp (their outer AABBs completely
+    //    overlap in X and Y, so an AABB-only AI sees an impossible wall!).
+    {
+        auto makeBeam45 = [](int uid, float cx, float cy) {
+            WorldObject b{};
+            b.uniqueId = uid;
+            b.kind = ObjectKind::Hazard;
+            b.isOBB = true;
+            b.obbHalfW = 80.f;
+            b.obbHalfH = 5.f;
+            b.obbCos = 0.70710678f;
+            b.obbSin = 0.70710678f;
+            float ext = b.obbHalfW * b.obbCos + b.obbHalfH * b.obbSin;
+            b.hitbox = { cx - ext, cy - ext, cx + ext, cy + ext };
+            return b;
+        };
+
+        std::vector<WorldObject> objs;
+        objs.push_back(makeBeam45(5201, 220.f, 165.f)); // Lower diagonal laser
+        objs.push_back(makeBeam45(5202, 220.f, 295.f)); // Upper diagonal laser (130u vertical = 92u perp!)
+
+        // Verify exact SAT passes through the center between the overlapping AABBs
+        SimState ship{};
+        ship.x = 60.f;
+        ship.y = 140.f;
+        ship.mode = PlayerMode::Ship;
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 28;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 65; ++step) {
+            auto plan = planner.plan(ship, objs, {}, cfg);
+            PhysicsSim::step(ship, plan.holdButton, dt, objs, act, 0.f);
+            assert(ship.alive && "Ship AI must thread 45-deg OBB laser beam corridor using exact SAT!");
+        }
+        assert(ship.x > 360.f);
+    }
+
+    // 3. Custom 2.2 Mechanics: TimeWarp + Gravity Trigger + Free-Mode Ship + Slope Launch + Asymmetric Dual!
+    {
+        constexpr float dt = 1.f / 60.f;
+
+        // 3a. TimeWarp (0.5x) & Gravity Trigger (0.5x) inside lookahead:
+        WorldObject tw{ 5301, ObjectKind::TriggerTimeWarp, { 100.f, 0.f, 130.f, 1000.f } };
+        tw.triggerValue = 0.5f;
+        WorldObject gr{ 5302, ObjectKind::TriggerGravity, { 100.f, 0.f, 130.f, 1000.f } };
+        gr.triggerValue = 0.5f;
+        std::vector<WorldObject> trigObjs{ tw, gr };
+        SimState st{};
+        st.x = 105.f;
+        st.y = 150.f;
+        st.onGround = false;
+        ActivatedSet act{};
+        PhysicsSim::step(st, false, dt, trigObjs, act, 0.f);
+        assert(std::abs(st.timeWarp - 0.5f) < 0.01f && "TriggerTimeWarp must update SimState::timeWarp!");
+        assert(std::abs(st.gravityMod - 0.5f) < 0.01f && "TriggerGravity must update SimState::gravityMod!");
+        assert(PhysicsSim::horizontalSpeed(st) < 170.f && "0.5x TimeWarp must halve horizontal speed!");
+
+        // 3b. 2.2 Free-Mode Ship portal keeps hasCeiling == false!
+        WorldObject shipPortal{ 5303, ObjectKind::PortalShip, { 100.f, 150.f, 130.f, 240.f } };
+        std::vector<WorldObject> fmObjs{ shipPortal };
+        SimState fm{};
+        fm.x = 105.f;
+        fm.y = 195.f;
+        fm.freeMode = true;
+        fm.hasCeiling = false;
+        fm.ceilingY = 1200.f;
+        ActivatedSet fmAct{};
+        PhysicsSim::step(fm, true, dt, fmObjs, fmAct, 0.f);
+        assert(fm.mode == PlayerMode::Ship && !fm.hasCeiling
+            && "2.2 Free-Mode Ship portal must NOT invent fake 300u ceiling/floor bounds!");
+
+        // 3c. Uphill 45-degree Slope Launch boosts Cube upward off ramp!
+        std::vector<WorldObject> rampObjs;
+        for (int i = 0; i < 3; ++i) {
+            WorldObject sl{ 5310 + i, ObjectKind::Slope, { 100.f + i * 30.f, 90.f + i * 30.f, 130.f + i * 30.f, 120.f + i * 30.f } };
+            sl.slopeDirection = 0; // Floor /
+            rampObjs.push_back(sl);
+        }
+        SimState rampCube{};
+        rampCube.x = 102.f;
+        rampCube.y = 115.f;
+        rampCube.mode = PlayerMode::Cube;
+        rampCube.onGround = true;
+        ActivatedSet rampAct{};
+        float peakY = 0.f;
+        for (int s = 0; s < 35; ++s) {
+            PhysicsSim::step(rampCube, false, dt, rampObjs, rampAct, 0.f);
+            assert(rampCube.alive);
+            peakY = std::max(peakY, rampCube.y);
+        }
+        assert(peakY > 215.f && "Leaving an ascending 45-deg slope without jumping must launch Cube upward!");
+
+        // 3d. Asymmetric Custom Dual (Cube P1 on floor + Ship P2 in upper tunnel!):
+        std::vector<WorldObject> dualObjs;
+        int did = 5400;
+        // Ground spikes for Cube P1 at x=250 and x=430
+        dualObjs.push_back(WorldObject{ did++, ObjectKind::Hazard, { 252.f, kGroundFloorY + 6.f, 258.f, kGroundFloorY + 18.f } });
+        dualObjs.push_back(WorldObject{ did++, ObjectKind::Hazard, { 432.f, kGroundFloorY + 6.f, 438.f, kGroundFloorY + 18.f } });
+        // Upper ceiling barrier for Ship P2 (must stay in y=240..365 while P1 jumps!)
+        for (float x = 180.f; x < 540.f; x += 30.f) {
+            dualObjs.push_back(WorldObject{ did++, ObjectKind::Solid, { x, 375.f, x + 30.f, 410.f } });
+        }
+        SimState p1{};
+        p1.x = 60.f;
+        p1.y = kGroundFloorY + 15.f;
+        p1.mode = PlayerMode::Cube;
+        p1.floorY = kGroundFloorY;
+        p1.onGround = true;
+
+        SimState p2{};
+        p2.x = 60.f;
+        p2.y = 290.f;
+        p2.mode = PlayerMode::Ship;
+        p2.hasCeiling = true;
+        p2.floorY = kGroundFloorY;
+        p2.ceilingY = kGroundFloorY + 320.f;
+
+        LivePlanner dualPlanner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 32;
+        ActivatedSet da1{}, da2{};
+        for (int step = 0; step < 95; ++step) {
+            auto plan = dualPlanner.plan(p1, dualObjs, {}, cfg, &p2);
+            PhysicsSim::step(p1, plan.holdButton, dt, dualObjs, da1, 0.f);
+            PhysicsSim::step(p2, plan.holdButton, dt, dualObjs, da2, 0.f);
+            assert(p1.alive && p2.alive && "Asymmetric Cube+Ship Dual AI must keep BOTH players alive!");
+        }
+        assert(p1.x > 520.f);
+    }
+
+    std::cout << "[PASS] testToE277AndCustomLevelMechanicsV24\n";
+}
+
 } // namespace
 
 int main() {
@@ -1548,6 +1754,7 @@ int main() {
     testDeadlockedMiniWaveCubePortalAndSmartSolverV21();
     testAntiPortalSkipAndRobotGauntletV22();
     testDeadlocked3OrbChainAnd95LowerRouteV23();
-    std::cout << "All GD AutoPilot v2.3.0 core tests passed!\n";
+    testToE277AndCustomLevelMechanicsV24();
+    std::cout << "All GD AutoPilot v2.4.0 core tests passed!\n";
     return 0;
 }

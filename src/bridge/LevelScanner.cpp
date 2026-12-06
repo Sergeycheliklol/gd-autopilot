@@ -27,6 +27,7 @@ inline bool isBoundedPlayerMode(PlayerMode m) noexcept {
 void LevelScanner::clear() {
     m_staticObjects.clear();
     m_dynamicObjects.clear();
+    m_hasReverseOrTeleport = false;
 }
 
 void LevelScanner::resetDynamicMotionTracking() noexcept {
@@ -128,6 +129,8 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
                 case 203:  return ObjectKind::PortalSpeedFaster;
                 case 1334: return ObjectKind::PortalSpeedFastest;
                 case 1917: return ObjectKind::TriggerReverse;
+                case 1935: return ObjectKind::TriggerTimeWarp;
+                case 2066: return ObjectKind::TriggerGravity;
                 default:   return ObjectKind::None;
             }
         }
@@ -161,16 +164,35 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             }
         }
 
-        if (kind == ObjectKind::TriggerReverse) {
+        if (kind == ObjectKind::TriggerReverse
+            || kind == ObjectKind::TriggerTimeWarp
+            || kind == ObjectKind::TriggerGravity) {
             auto* eff = typeinfo_cast<EffectGameObject*>(obj);
             if (!eff || eff->m_isSpawnTriggered) {
                 continue;
             }
-            entry.isLineReverseTrigger = !eff->m_isTouchTriggered;
-            entry.cached.reversesPlayer = eff->m_isReverse;
+            entry.isLineTrigger = !eff->m_isTouchTriggered;
+            if (kind == ObjectKind::TriggerReverse) {
+                entry.cached.reversesPlayer = eff->m_isReverse;
+                m_hasReverseOrTeleport = true;
+            } else if (kind == ObjectKind::TriggerTimeWarp) {
+                float tw = eff->m_timeWarpTimeMod;
+                if (tw < 0.08f || tw > 4.0f) continue;
+                entry.cached.triggerValue = tw;
+            } else if (kind == ObjectKind::TriggerGravity) {
+                float gm = eff->m_gravityMod;
+                if (gm < 0.08f || gm > 4.0f) continue;
+                entry.cached.triggerValue = gm;
+            }
         } else if (entry.needsActivationCheck) {
             if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
                 entry.cached.reversesPlayer = eff->m_isReverse;
+                if (eff->m_isReverse) {
+                    m_hasReverseOrTeleport = true;
+                }
+            }
+            if (kind == ObjectKind::PortalTeleport || kind == ObjectKind::TeleportOrb) {
+                m_hasReverseOrTeleport = true;
             }
         }
 
@@ -183,6 +205,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         }
         wo.slopeDirection = obj->m_slopeDirection;
         wo.passable = obj->m_isPassable;
+        wo.noBoostY = obj->m_isDontBoostY;
         wo.facingDown = obj->isFacingDown();
 
         if (entry.enhancedPtr) {
@@ -207,6 +230,23 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             if (r.size.width > 0.1f && r.size.height > 0.1f) {
                 wo.hitbox = Rect{ r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height };
                 entry.hasValidStaticBox = true;
+            }
+            // Exact GD OBB geometry for non-axis-aligned rotated hazards (45-deg spikes & tilted beams).
+            if (kind == ObjectKind::Hazard && obj->m_shouldUseOuterOb) {
+                float rawRot = obj->getObjectRotation();
+                float mod90 = std::abs(std::fmod(rawRot, 90.f));
+                if (mod90 > 2.f && mod90 < 88.f) {
+                    float ow = std::abs(obj->m_width * obj->m_spriteWidthScale * obj->m_scaleX);
+                    float oh = std::abs(obj->m_height * obj->m_spriteHeightScale * obj->m_scaleY);
+                    if (ow > 0.5f && oh > 0.5f) {
+                        wo.isOBB = true;
+                        wo.obbHalfW = 0.5f * ow;
+                        wo.obbHalfH = 0.5f * oh;
+                        float rad = -rawRot * (3.14159265358979323846f / 180.f);
+                        wo.obbCos = std::cos(rad);
+                        wo.obbSin = std::sin(rad);
+                    }
+                }
             }
         }
 
@@ -296,6 +336,11 @@ SimState LevelScanner::extractPlayerState(
         && (player->m_accelerationOrSpeed < 1.5);
     s.robotBoostProgress = static_cast<float>(std::clamp(player->m_accelerationOrSpeed, 0.0, 1.5));
     s.fixGravityBug = player->m_fixGravityBug;
+    s.freeMode = playLayer->m_gameState.m_isFreeMode;
+    s.onSlope = player->m_isOnSlope;
+    s.slopeLaunchVy = player->m_isOnSlope
+        ? static_cast<float>(player->m_slopeVelocity * kYVelToWorldUnitsPerSec)
+        : 0.f;
 
     s.isDashing = player->m_isDashing;
     // PlayerObject::m_dashAngle is stored in DEGREES (converted via * 0.017453f in startDashing).
@@ -321,12 +366,12 @@ SimState LevelScanner::extractPlayerState(
         } else {
             s.hasCeiling = false;
             s.floorY = kGroundFloorY;
-            s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
+            s.ceilingY = std::max({ playLayer->m_maxGameplayY + 250.f, s.y + 450.f, 1200.f });
         }
     } else {
         s.hasCeiling = false;
         s.floorY = kGroundFloorY;
-        s.ceilingY = std::max(playLayer->m_maxGameplayY, 3000.f);
+        s.ceilingY = std::max({ playLayer->m_maxGameplayY + 250.f, s.y + 450.f, 1200.f });
     }
 
     return s;
@@ -355,10 +400,10 @@ void LevelScanner::appendStaticIfLive(
 
     Rect const& hb = entry.cached.hitbox;
     if (hb.maxX < minX || hb.minX > maxX) return;
-    if (!entry.isLineReverseTrigger && (hb.maxY < minY || hb.minY > maxY)) return;
+    if (!entry.isLineTrigger && (hb.maxY < minY || hb.minY > maxY)) return;
 
     WorldObject wo = entry.cached;
-    if (entry.isLineReverseTrigger) {
+    if (entry.isLineTrigger) {
         wo.hitbox.minY = minY;
         wo.hitbox.maxY = maxY;
     }
@@ -395,7 +440,7 @@ void LevelScanner::appendDynamicIfLive(
     }
 
     // Ultra-fast direct-field pre-rejection (avoids virtual getObjectRect on 95%+ of dynamic objects!).
-    if (!entry.isLineReverseTrigger) {
+    if (!entry.isLineTrigger) {
         float const px = static_cast<float>(obj->m_positionX);
         float const py = static_cast<float>(obj->m_positionY);
         if (px < minX - 240.f || px > maxX + 240.f || py < minY - 240.f || py > maxY + 240.f) {
@@ -406,7 +451,11 @@ void LevelScanner::appendDynamicIfLive(
     float objMinX = 0.f, objMinY = 0.f, objMaxX = 0.f, objMaxY = 0.f;
     if (entry.cached.isCircle) {
         CCPoint center = obj->getRealPosition();
-        float r = entry.circleRadius;
+        // Live Scale-Trigger support: update circle radius dynamically without virtual calls.
+        float scale = std::max(std::abs(obj->m_scaleX), std::abs(obj->m_scaleY));
+        float r = (scale >= 0.05f && obj->m_objectRadius > 0.1f)
+            ? (obj->m_objectRadius * scale)
+            : entry.circleRadius;
         objMinX = center.x - r;
         objMinY = center.y - r;
         objMaxX = center.x + r;
@@ -420,7 +469,7 @@ void LevelScanner::appendDynamicIfLive(
         objMaxY = r.origin.y + r.size.height;
     }
 
-    if (entry.isLineReverseTrigger) {
+    if (entry.isLineTrigger) {
         objMinY = minY;
         objMaxY = maxY;
     }
@@ -429,7 +478,7 @@ void LevelScanner::appendDynamicIfLive(
         return;
     }
 
-    // Estimate live velocity (units/sec) for dynamically moving blocks / boss lasers.
+    // Estimate smoothed live velocity (units/sec) for dynamically moving blocks / boss lasers.
     float const cx = 0.5f * (objMinX + objMaxX);
     float const cy = 0.5f * (objMinY + objMaxY);
     if (currentProgress > 0) {
@@ -440,10 +489,12 @@ void LevelScanner::appendDynamicIfLive(
                 float const dx = cx - entry.prevX;
                 float const dy = cy - entry.prevY;
                 if (std::abs(dx) < 220.f && std::abs(dy) < 220.f) {
-                    float vx = dx / dtSec;
-                    float vy = dy / dtSec;
-                    entry.velX = (std::abs(vx) >= 8.f) ? std::clamp(vx, -1000.f, 1000.f) : 0.f;
-                    entry.velY = (std::abs(vy) >= 8.f) ? std::clamp(vy, -1000.f, 1000.f) : 0.f;
+                    float vx = std::clamp(dx / dtSec, -1000.f, 1000.f);
+                    float vy = std::clamp(dy / dtSec, -1000.f, 1000.f);
+                    float smoothVx = (entry.velX != 0.f) ? (entry.velX * 0.45f + vx * 0.55f) : vx;
+                    float smoothVy = (entry.velY != 0.f) ? (entry.velY * 0.45f + vy * 0.55f) : vy;
+                    entry.velX = (std::abs(smoothVx) >= 8.f) ? smoothVx : 0.f;
+                    entry.velY = (std::abs(smoothVy) >= 8.f) ? smoothVy : 0.f;
                 } else {
                     entry.velX = 0.f;
                     entry.velY = 0.f;
@@ -468,6 +519,26 @@ void LevelScanner::appendDynamicIfLive(
     wo.hitbox = Rect{ objMinX, objMinY, objMaxX, objMaxY };
     wo.vx = entry.velX;
     wo.vy = entry.velY;
+
+    // Live Rotate-Trigger & Scale-Trigger support for dynamically rotating/scaling OBB hazards!
+    if (wo.kind == ObjectKind::Hazard && !wo.isCircle && obj->m_shouldUseOuterOb) {
+        float rawRot = obj->getObjectRotation();
+        float mod90 = std::abs(std::fmod(rawRot, 90.f));
+        if (mod90 > 2.f && mod90 < 88.f) {
+            float ow = std::abs(obj->m_width * obj->m_spriteWidthScale * obj->m_scaleX);
+            float oh = std::abs(obj->m_height * obj->m_spriteHeightScale * obj->m_scaleY);
+            if (ow > 0.5f && oh > 0.5f) {
+                wo.isOBB = true;
+                wo.obbHalfW = 0.5f * ow;
+                wo.obbHalfH = 0.5f * oh;
+                float rad = -rawRot * (3.14159265358979323846f / 180.f);
+                wo.obbCos = std::cos(rad);
+                wo.obbSin = std::sin(rad);
+            }
+        } else {
+            wo.isOBB = false;
+        }
+    }
 
     if (entry.needsActivationCheck && entry.enhancedPtr) {
         wo.alreadyActivated = !wo.isMultiActivate
@@ -519,8 +590,9 @@ void LevelScanner::queryLookahead(
     bool isPlayer2,
     int currentProgress
 ) {
-    float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - 150.f);
-    float maxX = state.goingLeft ? (state.x + 150.f) : (state.x + lookaheadDist);
+    float backMargin = m_hasReverseOrTeleport ? std::min(lookaheadDist, 450.f) : 150.f;
+    float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - backMargin);
+    float maxX = state.goingLeft ? (state.x + backMargin) : (state.x + lookaheadDist);
     float minY = state.y - 750.f;
     float maxY = state.y + 750.f;
     queryRange(minX, maxX, minY, maxY, isPlayer2, currentProgress, outObjects);
@@ -535,8 +607,9 @@ void LevelScanner::queryLookaheadDual(
 ) {
     float loX = std::min(state1.x, state2.x);
     float hiX = std::max(state1.x, state2.x);
-    float minX = state1.goingLeft ? (loX - lookaheadDist) : (loX - 150.f);
-    float maxX = state1.goingLeft ? (hiX + 150.f) : (hiX + lookaheadDist);
+    float backMargin = m_hasReverseOrTeleport ? std::min(lookaheadDist, 450.f) : 150.f;
+    float minX = state1.goingLeft ? (loX - lookaheadDist) : (loX - backMargin);
+    float maxX = state1.goingLeft ? (hiX + backMargin) : (hiX + lookaheadDist);
     float minY = std::min(state1.y, state2.y) - 750.f;
     float maxY = std::max(state1.y, state2.y) + 750.f;
     queryRange(minX, maxX, minY, maxY, false, currentProgress, outObjects);
