@@ -82,9 +82,32 @@ class $modify(AutoPilotPlayLayer, PlayLayer) {
         }
     }
 
+    CheckpointObject* createCheckpoint() {
+        auto* cp = PlayLayer::createCheckpoint();
+        if (cp) {
+            AutoPilotEngine::get().onCheckpointStored(this, cp);
+        }
+        return cp;
+    }
+
     void storeCheckpoint(CheckpointObject* checkpoint) {
         PlayLayer::storeCheckpoint(checkpoint);
         AutoPilotEngine::get().onCheckpointStored(this, checkpoint);
+    }
+
+    void removeCheckpoint(bool first) {
+        if (m_checkpointArray && m_checkpointArray->count() > 0) {
+            auto* cp = static_cast<CheckpointObject*>(
+                first ? m_checkpointArray->objectAtIndex(0) : m_checkpointArray->lastObject()
+            );
+            AutoPilotEngine::get().onCheckpointRemoved(cp);
+        }
+        PlayLayer::removeCheckpoint(first);
+    }
+
+    void removeAllCheckpoints() {
+        AutoPilotEngine::get().onAllCheckpointsRemoved();
+        PlayLayer::removeAllCheckpoints();
     }
 
     void loadFromCheckpoint(CheckpointObject* checkpoint) {

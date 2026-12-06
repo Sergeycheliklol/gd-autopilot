@@ -4,10 +4,27 @@
 #include <asp/fs/fs.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 
 using namespace geode::prelude;
 
 namespace autopilot {
+
+namespace {
+
+PlayerMode detectPlayerMode(PlayerObject* player) noexcept {
+    if (!player) return PlayerMode::Cube;
+    if (player->m_isShip)   return PlayerMode::Ship;
+    if (player->m_isBall)   return PlayerMode::Ball;
+    if (player->m_isBird)   return PlayerMode::UFO;
+    if (player->m_isDart)   return PlayerMode::Wave;
+    if (player->m_isRobot)  return PlayerMode::Robot;
+    if (player->m_isSpider) return PlayerMode::Spider;
+    if (player->m_isSwing)  return PlayerMode::Swing;
+    return PlayerMode::Cube;
+}
+
+} // namespace
 
 AutoPilotEngine& AutoPilotEngine::get() {
     static AutoPilotEngine instance;
@@ -55,6 +72,11 @@ PlayerFixState AutoPilotEngine::capturePlayerFix(PlayerObject* p) {
 
 void AutoPilotEngine::applyPlayerFix(PlayerObject* p, PlayerFixState const& s) {
     if (!p || !s.valid) return;
+    // Safety guard: never teleport the player if a checkpoint snapshot doesn't match GD's restored pos!
+    cocos2d::CCPoint const curPos = p->getPosition();
+    if (std::abs(curPos.x - s.position.x) > 4.0f || std::abs(curPos.y - s.position.y) > 4.0f) {
+        return;
+    }
     p->setPosition(s.position);
     p->m_position = s.position;
     p->m_lastPosition = s.lastPosition;
@@ -316,6 +338,7 @@ void AutoPilotEngine::onLevelInitialized(PlayLayer* playLayer) {
     if (!playLayer) return;
     m_inLevel = true;
     m_isPlatformer = playLayer->m_isPlatformer;
+    m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
 
     // Fallback: if setupHasCompleted did not index yet, index now without clearing.
     if (m_scanner.indexedStaticCount() == 0 && m_scanner.indexedDynamicCount() == 0
@@ -363,16 +386,17 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
     m_planStartProgress = frame;
+    m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
 
     bool hasActiveCheckpoints = playLayer->m_isPracticeMode
         && playLayer->m_checkpointArray
         && playLayer->m_checkpointArray->count() > 0;
 
     if (hasActiveCheckpoints) {
-        // Re-apply Practice Fix snapshot after resetLevel finishes so m_yVelocity and
-        // exact player physics state stay bit-exact with Normal Mode!
+        // Re-apply Practice Fix snapshot ONLY when progressFrame matches GD's restored tick!
         if (m_lastLoadedCheckpoint) {
-            if (auto it = m_checkpointFixes.find(m_lastLoadedCheckpoint); it != m_checkpointFixes.end()) {
+            if (auto it = m_checkpointFixes.find(m_lastLoadedCheckpoint);
+                it != m_checkpointFixes.end() && it->second.progressFrame == frame) {
                 applyPlayerFix(playLayer->m_player1, it->second.p1);
                 if (playLayer->m_player2) {
                     applyPlayerFix(playLayer->m_player2, it->second.p2);
@@ -488,11 +512,26 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
     }
 }
 
+void AutoPilotEngine::onCheckpointRemoved(CheckpointObject* cp) {
+    if (!cp) return;
+    m_checkpointFixes.erase(cp);
+    if (m_lastLoadedCheckpoint == cp) {
+        m_lastLoadedCheckpoint = nullptr;
+    }
+}
+
+void AutoPilotEngine::onAllCheckpointsRemoved() {
+    m_checkpointFixes.clear();
+    m_lastLoadedCheckpoint = nullptr;
+}
+
 void AutoPilotEngine::onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp) {
     if (!playLayer || !cp) return;
     m_lastLoadedCheckpoint = cp;
 
-    if (auto it = m_checkpointFixes.find(cp); it != m_checkpointFixes.end()) {
+    int const restoredFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    if (auto it = m_checkpointFixes.find(cp);
+        it != m_checkpointFixes.end() && it->second.progressFrame == restoredFrame) {
         applyPlayerFix(playLayer->m_player1, it->second.p1);
         if (playLayer->m_player2) {
             applyPlayerFix(playLayer->m_player2, it->second.p2);
@@ -580,6 +619,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
     m_currentPercent = playLayer->getCurrentPercent();
+    m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
 
     if (!m_config.enabled || m_isPlatformer) {
         return;

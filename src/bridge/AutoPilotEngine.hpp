@@ -102,6 +102,8 @@ public:
     void onLevelQuit();
 
     void onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp);
+    void onCheckpointRemoved(CheckpointObject* cp);
+    void onAllCheckpointsRemoved();
     void onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp);
 
     // Core tick hook called right AFTER GJBaseGameLayer::processCommands

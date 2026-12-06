@@ -212,6 +212,6 @@ int main() {
     testWaveNavigatesTunnel();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.4.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.5.0 core tests passed!\n";
     return 0;
 }
