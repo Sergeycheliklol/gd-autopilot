@@ -423,7 +423,9 @@ PlanResult LivePlanner::plan(
             // (steepest dive/climb, highest/lowest y, S-curve setups, full Robot boost)
             // so long-horizon maneuvers are never starved by lazy/level-flight branches!
             std::vector<BeamNode> deduped;
+            std::vector<BeamNode> leftover;
             deduped.reserve(nextFrontier.size());
+            leftover.reserve(nextFrontier.size());
             std::unordered_map<int, bool> seenBuckets;
             seenBuckets.reserve(nextFrontier.size() * 2 + 1);
 
@@ -431,11 +433,17 @@ PlanResult LivePlanner::plan(
                 int key = stateBucketKey(candidate);
                 if (seenBuckets.emplace(key, true).second) {
                     deduped.push_back(std::move(candidate));
+                } else {
+                    leftover.push_back(std::move(candidate));
                 }
             }
 
             if (static_cast<int>(deduped.size()) <= beamWidth) {
                 pruned = std::move(deduped);
+                for (auto& extra : leftover) {
+                    if (static_cast<int>(pruned.size()) >= beamWidth) break;
+                    pruned.push_back(std::move(extra));
+                }
             } else {
                 int const reserveSlots = std::min(8, std::max(2, beamWidth / 3));
                 int const coreCount = std::max(1, beamWidth - reserveSlots);
