@@ -34,6 +34,7 @@ struct HudSnapshot {
 struct PlayerFixState {
     bool valid = false;
     cocos2d::CCPoint position{};
+    cocos2d::CCPoint lastPosition{};
     double yVelocity = 0.0;
     double fallSpeed = 0.0;
     double gravity = 0.958199024;
@@ -87,6 +88,7 @@ public:
     void setSafeMode(bool safe);
     void setDrawTrajectory(bool draw);
     void setAutoPractice(bool autoPractice);
+    void setReplayAccuracyFix(bool fix);
 
     [[nodiscard]] BotConfig const& config() const noexcept { return m_config; }
 
@@ -166,11 +168,12 @@ private:
     bool m_deathHandledThisAttempt = false;
     bool m_pendingSwitchToReplay = false;
     bool m_pendingPracticeEnable = false;
-    bool m_wantPlaceCheckpointAfterStep = false;
+    bool m_pendingSolverCheckpoint = false;
 
     int m_levelId = 0;
     std::string m_levelName;
     int m_currentProgress = 0;
+    int m_lastAnchorProgress = 0;
     int m_ticksSinceReplan = 0;
     int m_planStartProgress = 0;
     bool m_prevOnGround = true;

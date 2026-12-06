@@ -36,6 +36,10 @@ void testCubeJumpsOverStereoMadnessSpikes() {
     constexpr float dt = 1.f / 60.f;
     for (int step = 0; step < 180; ++step) {
         auto plan = planner.plan(state, objs, {}, cfg);
+        // Verify anti-pogo discipline: stay calmly grounded well before the first spike!
+        if (state.x < 120.f) {
+            assert(!plan.holdButton && "Cube AI should NOT pogo-jump needlessly on safe flat ground!");
+        }
         PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
         assert(state.alive && "Cube AI should clear Stereo Madness ground spikes!");
     }
@@ -115,7 +119,8 @@ void testPracticeSolverBacktracks() {
     cfg.checkpointIntervalSec = 0.5f;
     cfg.maxAttemptsPerCheckpoint = 6;
 
-    assert(solver.shouldPlaceCheckpoint(300, 300.f, true, false, cfg));
+    assert(!solver.shouldPlaceCheckpoint(300, 300.f, PlayerMode::Cube, true, true, cfg));
+    assert(solver.shouldPlaceCheckpoint(300, 300.f, PlayerMode::Cube, true, false, cfg));
     solver.onCheckpointPlaced(300, 300.f, kGroundFloorY + 15.f, false);
     assert(solver.activeCheckpointTick() == 300);
 
@@ -135,25 +140,28 @@ void testPracticeSolverBacktracks() {
 void testMacroCheckpointReleaseSync() {
     MacroManager mm;
     mm.startRecording(1, "Stereo Madness");
-    mm.recordInput(100, true, 1, false);
-    mm.recordInput(250, false, 1, false);
+    mm.recordInput(100, true, 1, false, true, 64.89f, 105.0f, 0.0);
+    mm.recordInput(250, false, 1, false, true, 162.25f, 152.4f, 4.125);
 
     // Reload checkpoint at progress=200 while button was held at tick 100!
     mm.truncateAtOrAfterTick(200);
-    mm.syncCheckpointRelease(200, 1, false);
-    assert(!mm.isHoldingAtTick(200, 1, false));
+    mm.syncCheckpointRelease(202, 1, false, true, 131.08f, 148.2f, 6.5);
+    assert(!mm.isHoldingAtTick(202, 1, false));
     assert(mm.data().events.size() == 2);
-    assert(mm.data().events[1].tick == 200 && !mm.data().events[1].down);
+    assert(mm.data().events[1].tick == 202 && !mm.data().events[1].down && mm.data().events[1].hasState);
 
-    mm.recordInput(260, true, 1, false);
-    mm.recordInput(300, false, 1, false);
+    mm.recordStateAnchor(240, false, 155.79f, 118.0f, -5.25);
+    mm.recordInput(260, true, 1, false, true, 168.77f, 105.0f, 0.0);
+    mm.recordInput(300, false, 1, false, true, 194.73f, 141.5f, 7.875);
     mm.markCompleted(400);
 
     std::string json = mm.serializeJson();
     MacroData decoded{};
     assert(MacroManager::deserializeJson(json, decoded));
     assert(decoded.tps == 480);
-    assert(decoded.events.size() == 4);
+    assert(decoded.events.size() == 5);
+    assert(decoded.events[0].hasState && std::abs(decoded.events[0].x - 64.89f) < 0.001f);
+    assert(decoded.events[2].button == 0 && decoded.events[2].hasState);
     std::cout << "[PASS] testMacroCheckpointReleaseSync\n";
 }
 
@@ -165,6 +173,6 @@ int main() {
     testWaveNavigatesTunnel();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.1.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.3.0 core tests passed!\n";
     return 0;
 }

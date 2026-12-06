@@ -145,6 +145,7 @@ void PracticeSolver::finalizeCurrentAttemptIntervals(int endTick) {
 bool PracticeSolver::shouldPlaceCheckpoint(
     int currentProgress,
     float playerX,
+    PlayerMode mode,
     bool isStable,
     bool isHolding,
     BotConfig const& config
@@ -153,24 +154,27 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     auto const& top = m_stack.back();
 
     int baseInterval = std::max(120, static_cast<int>(config.checkpointIntervalSec * kProgressPerSecond));
-    float minDist = 135.f;
+    float minDist = 130.f;
 
     // Smart adaptive micro-checkpoint: if we just pushed past our previous hardest spot
     // (after dying earlier), lock in progress much sooner so we don't lose hard-won gains!
-    bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 45.f);
+    bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 40.f);
     if (clearedHardSection) {
-        baseInterval = std::min(baseInterval, static_cast<int>(0.38f * kProgressPerSecond));
-        minDist = 80.f;
+        baseInterval = std::min(baseInterval, static_cast<int>(0.36f * kProgressPerSecond));
+        minDist = 75.f;
     }
 
     int elapsed = currentProgress - top.tick;
     if (elapsed < baseInterval) return false;
     if (std::abs(playerX - top.x) < minDist) return false;
 
-    // Prefer placing checkpoints when button is RELEASED (cleaner Practice->Normal replay seam),
-    // unless we've traveled 1.8x the interval continuously holding (e.g. long Ship/Wave section).
-    if (isHolding && elapsed < static_cast<int>(baseInterval * 1.8f)) {
-        return false;
+    // Never place checkpoints mid-hold in grounded/tap modes (prevents cutting Robot/Cube/UFO jumps).
+    // Even in continuous Ship/Wave climbs, wait unless held uninterrupted for >= 3.0x interval.
+    if (isHolding) {
+        bool continuousHoldMode = (mode == PlayerMode::Ship || mode == PlayerMode::Wave);
+        if (!continuousHoldMode || elapsed < static_cast<int>(baseInterval * 3.0f)) {
+            return false;
+        }
     }
 
     // Do not drop a checkpoint while still inside an active exploratory trial window.
@@ -466,7 +470,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
 
     normalizeIntervals(trial, node.tick);
     node.activeTrial = std::move(trial);
-    node.trialEndTick = anchorTick + 84; // Hand back to Live AI shortly past the death point.
+    node.trialEndTick = anchorTick + 48; // Hand back to Live AI 0.10s past the cleared obstacle.
 }
 
 int PracticeSolver::activeCheckpointTick() const noexcept {

@@ -9,8 +9,12 @@ namespace autopilot {
 struct MacroEvent {
     int tick = 0; // GD 2.2 m_gameState.m_currentProgress (480 units/sec)
     bool down = false;
-    int button = 1; // PlayerButton::Jump = 1
+    int button = 1; // PlayerButton::Jump = 1; 0 = state-anchor keyframe only
     bool player2 = false;
+    bool hasState = false;
+    float x = 0.f;
+    float y = 0.f;
+    double yVel = 0.0;
 };
 
 struct MacroData {
@@ -27,7 +31,17 @@ public:
     MacroManager() = default;
 
     void startRecording(int levelId, std::string levelName);
-    void recordInput(int tick, bool down, int button = 1, bool player2 = false);
+    void recordInput(
+        int tick,
+        bool down,
+        int button = 1,
+        bool player2 = false,
+        bool hasState = false,
+        float x = 0.f,
+        float y = 0.f,
+        double yVel = 0.0
+    );
+    void recordStateAnchor(int tick, bool player2, float x, float y, double yVel);
 
     // Removes all events with e.tick >= tick (used when reloading a checkpoint at `tick`).
     void truncateAtOrAfterTick(int tick);
@@ -35,7 +49,15 @@ public:
     void truncateAfterTick(int tick);
     // Ensures the button state at `tick` is explicitly released if it was held before `tick`
     // (matches GD's Practice Mode checkpoint button release so Normal Replay never desyncs).
-    void syncCheckpointRelease(int tick, int button = 1, bool player2 = false);
+    void syncCheckpointRelease(
+        int tick,
+        int button = 1,
+        bool player2 = false,
+        bool hasState = false,
+        float x = 0.f,
+        float y = 0.f,
+        double yVel = 0.0
+    );
 
     void markCompleted(int finalTick);
 

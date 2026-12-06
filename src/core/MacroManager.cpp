@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <iomanip>
 #include <sstream>
 
 namespace autopilot {
@@ -49,6 +51,18 @@ bool parseIntField(std::string const& s, size_t& i, int& out) {
         ++i;
     }
     out = static_cast<int>(neg ? -val : val);
+    return true;
+}
+
+bool parseDoubleField(std::string const& s, size_t& i, double& out) {
+    skipWs(s, i);
+    if (i >= s.size()) return false;
+    char const* begin = s.c_str() + i;
+    char* end = nullptr;
+    double val = std::strtod(begin, &end);
+    if (end == begin) return false;
+    i = static_cast<size_t>(end - s.c_str());
+    out = val;
     return true;
 }
 
@@ -116,25 +130,61 @@ void MacroManager::startRecording(int levelId, std::string levelName) {
     m_lastRecordedP2 = false;
 }
 
-void MacroManager::recordInput(int tick, bool down, int button, bool player2) {
+void MacroManager::recordInput(
+    int tick,
+    bool down,
+    int button,
+    bool player2,
+    bool hasState,
+    float x,
+    float y,
+    double yVel
+) {
     if (button == 1) {
         bool& lastState = player2 ? m_lastRecordedP2 : m_lastRecordedP1;
-        if (lastState == down && !m_data.events.empty()) {
+        bool hasPriorButtonEvent = false;
+        for (auto it = m_data.events.rbegin(); it != m_data.events.rend(); ++it) {
+            if (it->button == 1 && it->player2 == player2) {
+                hasPriorButtonEvent = true;
+                break;
+            }
+        }
+        if (lastState == down && hasPriorButtonEvent) {
             return;
         }
         lastState = down;
     }
 
-    // If an event already exists at the exact same tick for the same player/button, replace it.
+    // If an event or state anchor already exists at the exact same tick for the same player, update it.
     if (!m_data.events.empty()) {
         auto& back = m_data.events.back();
-        if (back.tick == tick && back.button == button && back.player2 == player2) {
+        if (back.tick == tick && back.player2 == player2 && (back.button == button || back.button == 0)) {
             back.down = down;
+            back.button = button;
+            if (hasState) {
+                back.hasState = true;
+                back.x = x;
+                back.y = y;
+                back.yVel = yVel;
+            }
             return;
         }
     }
 
-    m_data.events.push_back(MacroEvent{ tick, down, button, player2 });
+    m_data.events.push_back(MacroEvent{ tick, down, button, player2, hasState, x, y, yVel });
+    if (tick > m_data.totalTicks) {
+        m_data.totalTicks = tick;
+    }
+}
+
+void MacroManager::recordStateAnchor(int tick, bool player2, float x, float y, double yVel) {
+    if (!m_data.events.empty()) {
+        auto const& back = m_data.events.back();
+        if (back.tick == tick && back.player2 == player2) {
+            return;
+        }
+    }
+    m_data.events.push_back(MacroEvent{ tick, false, 0, player2, true, x, y, yVel });
     if (tick > m_data.totalTicks) {
         m_data.totalTicks = tick;
     }
@@ -162,13 +212,26 @@ void MacroManager::truncateAfterTick(int tick) {
     m_lastRecordedP2 = isHoldingAtTick(tick, 1, true);
 }
 
-void MacroManager::syncCheckpointRelease(int tick, int button, bool player2) {
+void MacroManager::syncCheckpointRelease(
+    int tick,
+    int button,
+    bool player2,
+    bool hasState,
+    float x,
+    float y,
+    double yVel
+) {
     bool wasHeld = isHoldingAtTick(tick - 1, button, player2);
     if (wasHeld) {
-        recordInput(tick, false, button, player2);
-    } else if (button == 1) {
-        if (player2) m_lastRecordedP2 = false;
-        else m_lastRecordedP1 = false;
+        recordInput(tick, false, button, player2, hasState, x, y, yVel);
+    } else {
+        if (button == 1) {
+            if (player2) m_lastRecordedP2 = false;
+            else m_lastRecordedP1 = false;
+        }
+        if (hasState) {
+            recordStateAnchor(tick, player2, x, y, yVel);
+        }
     }
 }
 
@@ -223,8 +286,9 @@ bool MacroManager::isHoldingAtTick(int tick, int button, bool player2) const noe
 
 std::string MacroManager::serializeJson() const {
     std::ostringstream oss;
+    oss << std::setprecision(8);
     oss << "{\n";
-    oss << "  \"format\": \"gd-autopilot-v1\",\n";
+    oss << "  \"format\": \"gd-autopilot-v2\",\n";
     oss << "  \"levelId\": " << m_data.levelId << ",\n";
     oss << "  \"levelName\": \"" << escapeJson(m_data.levelName) << "\",\n";
     oss << "  \"tps\": " << m_data.tps << ",\n";
@@ -233,7 +297,11 @@ std::string MacroManager::serializeJson() const {
     oss << "  \"events\": [\n";
     for (size_t i = 0; i < m_data.events.size(); ++i) {
         auto const& e = m_data.events[i];
-        oss << "    [" << e.tick << "," << (e.down ? 1 : 0) << "," << e.button << "," << (e.player2 ? 1 : 0) << "]";
+        oss << "    [" << e.tick << "," << (e.down ? 1 : 0) << "," << e.button << "," << (e.player2 ? 1 : 0);
+        if (e.hasState) {
+            oss << "," << e.x << "," << e.y << "," << e.yVel;
+        }
+        oss << "]";
         if (i + 1 < m_data.events.size()) oss << ",";
         oss << "\n";
     }
@@ -299,10 +367,37 @@ bool MacroManager::deserializeJson(std::string const& jsonStr, MacroData& outDat
         ++pos;
         if (!parseIntField(jsonStr, pos, p2Int)) return false;
         skipWs(jsonStr, pos);
+
+        bool hasState = false;
+        double xVal = 0.0, yVal = 0.0, yVelVal = 0.0;
+        if (pos < jsonStr.size() && jsonStr[pos] == ',') {
+            ++pos;
+            if (!parseDoubleField(jsonStr, pos, xVal)) return false;
+            skipWs(jsonStr, pos);
+            if (pos >= jsonStr.size() || jsonStr[pos] != ',') return false;
+            ++pos;
+            if (!parseDoubleField(jsonStr, pos, yVal)) return false;
+            skipWs(jsonStr, pos);
+            if (pos >= jsonStr.size() || jsonStr[pos] != ',') return false;
+            ++pos;
+            if (!parseDoubleField(jsonStr, pos, yVelVal)) return false;
+            skipWs(jsonStr, pos);
+            hasState = true;
+        }
+
         if (pos >= jsonStr.size() || jsonStr[pos] != ']') return false;
         ++pos;
 
-        parsed.events.push_back(MacroEvent{ tick, downInt != 0, button, p2Int != 0 });
+        parsed.events.push_back(MacroEvent{
+            tick,
+            downInt != 0,
+            button,
+            p2Int != 0,
+            hasState,
+            static_cast<float>(xVal),
+            static_cast<float>(yVal),
+            yVelVal
+        });
     }
 
     outData = std::move(parsed);

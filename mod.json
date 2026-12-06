@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v1.2.0",
+	"version": "v1.3.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -60,6 +60,12 @@
 			"description": "Once the Practice Solver reaches 100% and saves a macro, automatically switch to Replay mode in Normal Mode.",
 			"default": true
 		},
+		"replay-accuracy-fix": {
+			"type": "bool",
+			"name": "Frame-Fix Replay Accuracy",
+			"description": "Anchors exact player X/Y/velocity along the recorded macro so Normal Mode replays never drift or desync.",
+			"default": true
+		},
 		"section-ai": {
 			"type": "title",
 			"name": "Real-Time AI & Solver Tuning"
@@ -68,9 +74,9 @@
 			"type": "float",
 			"name": "AI Lookahead Horizon (sec)",
 			"description": "How far ahead in seconds the real-time beam search simulates trajectories.",
-			"default": 1.35,
+			"default": 1.55,
 			"min": 0.5,
-			"max": 2.0,
+			"max": 2.2,
 			"control": {
 				"slider": true,
 				"slider-step": 0.05,
@@ -82,9 +88,9 @@
 			"type": "int",
 			"name": "AI Beam Width",
 			"description": "Number of parallel trajectory branches kept per planning step. Higher = smarter, slightly more CPU.",
-			"default": 28,
+			"default": 32,
 			"min": 6,
-			"max": 48,
+			"max": 64,
 			"control": {
 				"slider": true,
 				"slider-step": 2,
@@ -110,7 +116,7 @@
 			"type": "float",
 			"name": "Solver Checkpoint Interval (sec)",
 			"description": "How often the Practice Solver places progress checkpoints while advancing.",
-			"default": 0.75,
+			"default": 0.7,
 			"min": 0.3,
 			"max": 3.5,
 			"control": {
@@ -124,7 +130,7 @@
 			"type": "int",
 			"name": "Max Attempts Before Backtrack",
 			"description": "If the solver dies this many times from a checkpoint without making new progress, it deletes that checkpoint and backtracks.",
-			"default": 16,
+			"default": 14,
 			"min": 6,
 			"max": 120,
 			"control": {

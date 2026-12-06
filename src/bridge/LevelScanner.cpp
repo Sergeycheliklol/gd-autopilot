@@ -135,8 +135,9 @@ SimState LevelScanner::extractPlayerState(
         return s;
     }
 
-    s.x = player->m_position.x;
-    s.y = player->m_position.y;
+    cocos2d::CCPoint const livePos = player->getPosition();
+    s.x = livePos.x;
+    s.y = livePos.y;
     s.vy = static_cast<float>(player->m_yVelocity * kYVelToWorldUnitsPerSec);
     s.playerSpeed = player->m_playerSpeed > 0.05f ? player->m_playerSpeed : 0.9f;
     s.speedMultiplier = player->m_speedMultiplier > 0.5

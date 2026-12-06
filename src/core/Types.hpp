@@ -158,13 +158,14 @@ struct BotConfig {
     bool safeMode = true;
     bool autoPractice = true;
     bool autoReplayAfterSolve = true;
+    bool replayAccuracyFix = true;
 
-    float lookaheadSeconds = 1.35f;
-    int beamWidth = 28;
+    float lookaheadSeconds = 1.55f;
+    int beamWidth = 32;
     int replanIntervalTicks = 2;
 
-    float checkpointIntervalSec = 0.75f;
-    int maxAttemptsPerCheckpoint = 16;
+    float checkpointIntervalSec = 0.70f;
+    int maxAttemptsPerCheckpoint = 14;
 
     bool showHud = true;
     bool drawTrajectory = true;

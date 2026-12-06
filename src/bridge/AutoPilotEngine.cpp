@@ -18,7 +18,8 @@ PlayerFixState AutoPilotEngine::capturePlayerFix(PlayerObject* p) {
     PlayerFixState s{};
     if (!p) return s;
     s.valid = true;
-    s.position = p->m_position;
+    s.position = p->getPosition();
+    s.lastPosition = p->m_lastPosition;
     s.yVelocity = p->m_yVelocity;
     s.fallSpeed = p->m_fallSpeed;
     s.gravity = p->m_gravity;
@@ -56,6 +57,7 @@ void AutoPilotEngine::applyPlayerFix(PlayerObject* p, PlayerFixState const& s) {
     if (!p || !s.valid) return;
     p->setPosition(s.position);
     p->m_position = s.position;
+    p->m_lastPosition = s.lastPosition;
     p->m_yVelocity = s.yVelocity;
     p->m_fallSpeed = s.fallSpeed;
     p->m_gravity = s.gravity;
@@ -95,6 +97,7 @@ void AutoPilotEngine::syncConfigFromSettings() {
     m_config.safeMode = mod->getSettingValue<bool>("safe-mode");
     m_config.autoPractice = mod->getSettingValue<bool>("auto-practice");
     m_config.autoReplayAfterSolve = mod->getSettingValue<bool>("auto-replay-after-solve");
+    m_config.replayAccuracyFix = mod->getSettingValue<bool>("replay-accuracy-fix");
 
     m_config.lookaheadSeconds = static_cast<float>(mod->getSettingValue<double>("lookahead-seconds"));
     m_config.beamWidth = static_cast<int>(mod->getSettingValue<int64_t>("beam-width"));
@@ -180,6 +183,11 @@ void AutoPilotEngine::setAutoPractice(bool autoPractice) {
     Mod::get()->setSettingValue<bool>("auto-practice", autoPractice);
 }
 
+void AutoPilotEngine::setReplayAccuracyFix(bool fix) {
+    m_config.replayAccuracyFix = fix;
+    Mod::get()->setSettingValue<bool>("replay-accuracy-fix", fix);
+}
+
 asp::fs::Path AutoPilotEngine::macroPathForLevel(int levelId, std::string const& levelName) const {
     auto dir = Mod::get()->getSaveDir() / "macros";
     if (levelId > 0) {
@@ -258,8 +266,9 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_deathHandledThisAttempt = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
-    m_wantPlaceCheckpointAfterStep = false;
+    m_pendingSolverCheckpoint = false;
     m_currentProgress = 0;
+    m_lastAnchorProgress = 0;
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
     m_prevOnGround = true;
@@ -342,7 +351,8 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     if (!playLayer) return;
 
     m_deathHandledThisAttempt = false;
-    m_wantPlaceCheckpointAfterStep = false;
+    m_pendingSolverCheckpoint = false;
+    playLayer->m_tryPlaceCheckpoint = false;
     m_ticksSinceReplan = 0;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
@@ -372,30 +382,56 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
         }
 
         if (m_config.mode == BotMode::Replay) {
-            m_savedMacro.resetReplayCursor(frame);
+            m_savedMacro.resetReplayCursor(frame + 1);
         } else {
-            // Checkpoints are placed in postUpdate (AFTER step `frame` completed),
-            // so keep events <= frame and schedule a clean release at `frame + 1`
-            // (fires on the first tick after reload, matching GD's button release!).
+            // Checkpoints are placed via processCheckpoints() at the end of substep `frame`,
+            // so keep events <= frame and anchor the exact respawn state at `frame + 2`
+            // (the very first 240Hz physics substep executed after reload!).
+            int nextTick = frame + 2;
             m_recordingMacro.truncateAfterTick(frame);
-            m_recordingMacro.syncCheckpointRelease(frame + 1, static_cast<int>(PlayerButton::Jump), false);
             if (playLayer->m_player1) {
+                cocos2d::CCPoint p1Pos = playLayer->m_player1->getPosition();
+                m_recordingMacro.syncCheckpointRelease(
+                    nextTick,
+                    static_cast<int>(PlayerButton::Jump),
+                    false,
+                    true,
+                    p1Pos.x,
+                    p1Pos.y,
+                    playLayer->m_player1->m_yVelocity
+                );
                 playLayer->m_player1->releaseAllButtons();
                 playLayer->m_player1->m_jumpBuffered = false;
                 playLayer->m_player1->m_isDashing = false;
+            } else {
+                m_recordingMacro.syncCheckpointRelease(nextTick, static_cast<int>(PlayerButton::Jump), false);
             }
+
             if (playLayer->m_gameState.m_isDualMode && playLayer->m_level && playLayer->m_level->m_twoPlayerMode) {
-                m_recordingMacro.syncCheckpointRelease(frame + 1, static_cast<int>(PlayerButton::Jump), true);
                 if (playLayer->m_player2) {
+                    cocos2d::CCPoint p2Pos = playLayer->m_player2->getPosition();
+                    m_recordingMacro.syncCheckpointRelease(
+                        nextTick,
+                        static_cast<int>(PlayerButton::Jump),
+                        true,
+                        true,
+                        p2Pos.x,
+                        p2Pos.y,
+                        playLayer->m_player2->m_yVelocity
+                    );
                     playLayer->m_player2->releaseAllButtons();
                     playLayer->m_player2->m_jumpBuffered = false;
                     playLayer->m_player2->m_isDashing = false;
+                } else {
+                    m_recordingMacro.syncCheckpointRelease(nextTick, static_cast<int>(PlayerButton::Jump), true);
                 }
             }
+            m_lastAnchorProgress = nextTick;
             m_solver.onRespawnAtCheckpoint(frame);
         }
     } else {
         m_currentProgress = 0;
+        m_lastAnchorProgress = 0;
         m_planStartProgress = 0;
         m_botUsedThisAttempt = m_config.enabled;
 
@@ -408,25 +444,9 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     }
 }
 
-void AutoPilotEngine::onPostUpdate(PlayLayer* playLayer) {
-    if (!playLayer || !m_wantPlaceCheckpointAfterStep) return;
-    m_wantPlaceCheckpointAfterStep = false;
-
-    if (!m_config.enabled || m_isPlatformer || !playLayer->m_isPracticeMode) return;
-    if (!playLayer->m_player1 || playLayer->m_playerDied || playLayer->m_player1->m_isDead) return;
-    if (playLayer->m_levelEndAnimationStarted || playLayer->m_hasCompletedLevel) return;
-
-    int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
-    if (auto* cp = playLayer->markCheckpoint()) {
-        onCheckpointStored(playLayer, cp);
-        m_solver.onCheckpointPlaced(
-            frame,
-            playLayer->m_player1->m_position.x,
-            playLayer->m_player1->m_position.y,
-            m_botHoldingP1
-        );
-        m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
-    }
+void AutoPilotEngine::onPostUpdate(PlayLayer* /*playLayer*/) {
+    // Substep-exact checkpoints are now placed via PlayLayer::m_tryPlaceCheckpoint inside
+    // PlayLayer::processCheckpoints() right at the end of the exact 240Hz physics substep.
 }
 
 void AutoPilotEngine::onLevelQuit() {
@@ -437,7 +457,7 @@ void AutoPilotEngine::onLevelQuit() {
     m_botHoldingP2 = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
-    m_wantPlaceCheckpointAfterStep = false;
+    m_pendingSolverCheckpoint = false;
     m_lastLoadedCheckpoint = nullptr;
     m_checkpointFixes.clear();
     m_scanner.clear();
@@ -449,12 +469,23 @@ void AutoPilotEngine::onLevelQuit() {
 
 void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp) {
     if (!playLayer || !cp) return;
+    int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+
     CheckpointFixData fix{};
-    fix.progressFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    fix.progressFrame = frame;
     fix.randomSeed = playLayer->m_randomSeed;
     fix.p1 = capturePlayerFix(playLayer->m_player1);
     fix.p2 = capturePlayerFix(playLayer->m_player2);
     m_checkpointFixes[cp] = fix;
+
+    if (m_pendingSolverCheckpoint) {
+        m_pendingSolverCheckpoint = false;
+        cocos2d::CCPoint pos = playLayer->m_player1
+            ? playLayer->m_player1->getPosition()
+            : cocos2d::CCPoint{ 0.f, kGroundFloorY + 15.f };
+        m_solver.onCheckpointPlaced(frame, pos.x, pos.y, m_botHoldingP1);
+        m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
+    }
 }
 
 void AutoPilotEngine::onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp) {
@@ -480,25 +511,44 @@ void AutoPilotEngine::ensurePracticeModeIfNeeded(PlayLayer* playLayer) {
 
 void AutoPilotEngine::applyButtonP1(PlayLayer* playLayer, bool hold, int frame) {
     if (!playLayer || hold == m_botHoldingP1) return;
+
+    // Capture exact pre-input player physics state BEFORE handleButton runs (since ringJump,
+    // Ball flip, or Spider teleport can mutate velocity/position inside pushButton!).
+    bool hasState = (playLayer->m_player1 != nullptr);
+    cocos2d::CCPoint prePos = hasState ? playLayer->m_player1->getPosition() : cocos2d::CCPoint{ 0.f, 0.f };
+    double preYVel = hasState ? playLayer->m_player1->m_yVelocity : 0.0;
+
     m_botHoldingP1 = hold;
     m_injectingInput = true;
     playLayer->handleButton(hold, static_cast<int>(PlayerButton::Jump), true);
     m_injectingInput = false;
 
     if (m_config.mode != BotMode::Replay) {
-        m_recordingMacro.recordInput(frame, hold, static_cast<int>(PlayerButton::Jump), false);
+        m_recordingMacro.recordInput(
+            frame, hold, static_cast<int>(PlayerButton::Jump), false,
+            hasState, prePos.x, prePos.y, preYVel
+        );
+        m_lastAnchorProgress = frame;
     }
 }
 
 void AutoPilotEngine::applyButtonP2(PlayLayer* playLayer, bool hold, int frame) {
     if (!playLayer || hold == m_botHoldingP2) return;
+
+    bool hasState = (playLayer->m_player2 != nullptr);
+    cocos2d::CCPoint prePos = hasState ? playLayer->m_player2->getPosition() : cocos2d::CCPoint{ 0.f, 0.f };
+    double preYVel = hasState ? playLayer->m_player2->m_yVelocity : 0.0;
+
     m_botHoldingP2 = hold;
     m_injectingInput = true;
     playLayer->handleButton(hold, static_cast<int>(PlayerButton::Jump), false);
     m_injectingInput = false;
 
     if (m_config.mode != BotMode::Replay) {
-        m_recordingMacro.recordInput(frame, hold, static_cast<int>(PlayerButton::Jump), true);
+        m_recordingMacro.recordInput(
+            frame, hold, static_cast<int>(PlayerButton::Jump), true,
+            hasState, prePos.x, prePos.y, preYVel
+        );
     }
 }
 
@@ -545,7 +595,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
     }
 
-    // ---- Mode 4: Frame-Exact Deterministic Macro Replay ----
+    // ---- Mode 4: Frame-Exact State-Anchored Macro Replay ----
     if (m_config.mode == BotMode::Replay) {
         if (!m_savedMacro.hasAnyEvents()) {
             m_statusNote = "No saved macro - solve in Hybrid first";
@@ -553,6 +603,24 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
         m_savedMacro.consumeEventsUpTo(frame, m_replayEventsScratch);
         for (auto const& ev : m_replayEventsScratch) {
+            PlayerObject* tp = ev.player2 ? playLayer->m_player2 : playLayer->m_player1;
+
+            // Frame-Fix Accuracy Anchor: lock player pre-step (x, y, yVelocity) to recorded trajectory
+            // so FPS jitter, TPS hooks, or checkpoint boundaries can never accumulate drift!
+            if (m_config.replayAccuracyFix && ev.hasState && tp && !tp->m_isDead
+                && std::abs(frame - ev.tick) <= 2) {
+                cocos2d::CCPoint cur = tp->getPosition();
+                if (std::abs(cur.x - ev.x) < 48.f && std::abs(cur.y - ev.y) < 72.f) {
+                    tp->setPosition({ ev.x, ev.y });
+                    tp->m_position = { ev.x, ev.y };
+                    tp->m_yVelocity = ev.yVel;
+                }
+            }
+
+            if (ev.button <= 0) {
+                continue; // Periodic trajectory state anchor (no button transition)
+            }
+
             if (ev.player2) {
                 if (ev.down != m_botHoldingP2) {
                     m_botHoldingP2 = ev.down;
@@ -640,7 +708,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     m_prevOnGround = p1State.onGround;
     m_prevPlayerMode = p1State.mode;
 
+    cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();
+    double const preYVelP1 = playLayer->m_player1->m_yVelocity;
+
     applyButtonP1(playLayer, desiredHoldP1, frame);
+
+    // Emit periodic trajectory state anchors every 0.25s (120 progress units) so even long
+    // Ship/Wave glides or flat runs stay 100% immune to floating-point drift during Replay!
+    if (!isHalfTick && frame > 0 && frame - m_lastAnchorProgress >= 120) {
+        m_recordingMacro.recordStateAnchor(frame, false, prePosP1.x, prePosP1.y, preYVelP1);
+        m_lastAnchorProgress = frame;
+    }
 
     // Handle 2-player Dual Mode if active.
     if (playLayer->m_gameState.m_isDualMode
@@ -672,10 +750,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 6.f))
             && (p1State.onGround || isSafeAir);
 
-        if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, isStable, m_botHoldingP1, m_config)) {
-            // Defer markCheckpoint() until PlayLayer::postUpdate AFTER the full physics
-            // step finishes so m_gameState.m_currentProgress stays 100% aligned with Normal Mode!
-            m_wantPlaceCheckpointAfterStep = true;
+        if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, p1State.mode, isStable, m_botHoldingP1, m_config)) {
+            // Schedule GD's native PlayLayer::processCheckpoints() to call markCheckpoint()
+            // at the exact end of THIS 240Hz substep!
+            playLayer->m_tryPlaceCheckpoint = true;
+            m_pendingSolverCheckpoint = true;
         }
     }
 }
@@ -683,9 +762,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* player) {
     if (!m_config.enabled || !playLayer || !player || m_deathHandledThisAttempt) return;
     m_deathHandledThisAttempt = true;
-    m_wantPlaceCheckpointAfterStep = false;
+    m_pendingSolverCheckpoint = false;
+    playLayer->m_tryPlaceCheckpoint = false;
 
     int deathFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    cocos2d::CCPoint deathPos = player->getPosition();
     releaseBotButtons(playLayer);
 
     if (m_config.mode == BotMode::Replay) {
@@ -695,8 +776,8 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
     SolverAction action = m_solver.onPlayerDeath(
         deathFrame,
-        player->m_position.x,
-        player->m_position.y,
+        deathPos.x,
+        deathPos.y,
         m_lastPlayerMode,
         m_config
     );
@@ -750,7 +831,9 @@ void AutoPilotEngine::startPracticeSolveNow() {
             pl->togglePracticeMode(true);
         }
         m_solver.reset();
+        m_lastAnchorProgress = 0;
         m_recordingMacro.startRecording(m_levelId, m_levelName);
+        pl->resetLevelFromStart();
         Notification::create("AutoPilot: Solving in Practice Mode!", NotificationIcon::Info, 2.0f)->show();
     }
 }

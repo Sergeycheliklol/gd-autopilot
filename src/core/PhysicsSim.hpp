@@ -42,6 +42,7 @@ struct StepMetrics {
     bool hitPortal = false;
     bool hitOrbOrPad = false;
     bool landed = false;
+    bool jumped = false;
 };
 
 class PhysicsSim {

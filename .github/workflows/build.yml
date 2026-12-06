@@ -7,6 +7,22 @@ on:
       - "**"
 
 jobs:
+  unit-tests:
+    name: Core AI & Macro Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile and run core tests
+        run: |
+          g++ -std=c++23 -O2 -Wall -Wextra -Isrc \
+            src/core/PhysicsSim.cpp \
+            src/core/LivePlanner.cpp \
+            src/core/PracticeSolver.cpp \
+            src/core/MacroManager.cpp \
+            tests/test_core.cpp \
+            -o test_core
+          ./test_core
+
   build:
     strategy:
       fail-fast: false
@@ -40,7 +56,7 @@ jobs:
   package:
     name: Package Combined .geode
     runs-on: ubuntu-latest
-    needs: [build]
+    needs: [unit-tests, build]
 
     steps:
       - uses: geode-sdk/build-geode-mod/combine@main

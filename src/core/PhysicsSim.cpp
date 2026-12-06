@@ -239,6 +239,7 @@ StepMetrics PhysicsSim::step(
                     state.vy = (state.mini ? kCubeJumpMini : kCubeJumpNormal) * gravSign;
                     state.onGround = false;
                     state.jumpBuffered = false;
+                    metrics.jumped = true;
                 }
                 float grav = (state.mini ? kCubeGravityMini : kCubeGravityNormal) * gMod;
                 state.vy -= grav * gravSign * dt;
@@ -267,6 +268,7 @@ StepMetrics PhysicsSim::step(
                     state.vy = -125.f * newGravSign;
                     state.onGround = false;
                     state.jumpBuffered = false;
+                    metrics.jumped = true;
                 }
                 float curGrav = state.upsideDown ? -1.f : 1.f;
                 float grav = (state.mini ? kBallGravityMini : kBallGravityNormal) * gMod;
@@ -281,6 +283,7 @@ StepMetrics PhysicsSim::step(
                     state.vy = (state.mini ? kUfoJumpMini : kUfoJumpNormal) * gravSign;
                     state.onGround = false;
                     state.jumpBuffered = false;
+                    metrics.jumped = true;
                 }
                 float grav = (state.mini ? kUfoGravityMini : kUfoGravityNormal) * gMod;
                 state.vy -= grav * gravSign * dt;
@@ -301,6 +304,7 @@ StepMetrics PhysicsSim::step(
                     state.robotBoostTimer = kRobotMaxBoostTime;
                     state.onGround = false;
                     state.jumpBuffered = false;
+                    metrics.jumped = true;
                 } else if (holdButton && state.robotBoostTimer > 0.f) {
                     float boostDt = std::min(dt, state.robotBoostTimer);
                     state.vy += kRobotBoostAccel * gravSign * boostDt;
@@ -318,6 +322,7 @@ StepMetrics PhysicsSim::step(
             case PlayerMode::Spider: {
                 if (state.onGround && (risingEdge || state.jumpBuffered)) {
                     state.jumpBuffered = false;
+                    metrics.jumped = true;
                     performSpiderTeleport(state, objects, hazardPadding);
                     if (!state.alive) {
                         state.holding = holdButton;
@@ -429,8 +434,12 @@ StepMetrics PhysicsSim::step(
                 }
 
                 if (!pOuter.intersects(obj.hitbox)) {
-                    // Check near-front wall distance for corridor guidance.
-                    if (obj.hitbox.minY < pOuter.maxY && obj.hitbox.maxY > pOuter.minY) {
+                    // In flying modes (Ship/UFO/Swing), track clearance to solid pillars/walls
+                    // so the planner naturally centers inside gaps instead of skimming block corners.
+                    bool flyingMode = (state.mode == PlayerMode::Ship
+                        || state.mode == PlayerMode::UFO
+                        || state.mode == PlayerMode::Swing);
+                    if (flyingMode) {
                         float dist = rectDistance(pOuter, obj.hitbox);
                         if (dist < metrics.nearestHazardDist) {
                             metrics.nearestHazardDist = dist;
@@ -445,14 +454,21 @@ StepMetrics PhysicsSim::step(
 
                 bool fromTop = (prevBottom >= obj.hitbox.maxY - kSnapTolerance) && (state.vy <= 65.f);
                 bool fromBottom = (prevTop <= obj.hitbox.minY + kSnapTolerance) && (state.vy >= -65.f);
+                bool trailingSafe = (dirX > 0.f)
+                    ? (pOuter.minX <= obj.hitbox.maxX - 2.5f)
+                    : (pOuter.maxX >= obj.hitbox.minX + 2.5f);
 
                 if (fromTop) {
                     if (!state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
                         state.y = obj.hitbox.maxY + half;
                         if (state.vy < 0.f) state.vy = 0.f;
                         if (!state.upsideDown) {
-                            landedThisStep = true;
-                            state.robotBoostTimer = 0.f;
+                            if (trailingSafe) {
+                                landedThisStep = true;
+                                state.robotBoostTimer = 0.f;
+                            } else {
+                                state.onGround = false;
+                            }
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
@@ -466,8 +482,12 @@ StepMetrics PhysicsSim::step(
                         state.y = obj.hitbox.minY - half;
                         if (state.vy > 0.f) state.vy = 0.f;
                         if (state.upsideDown) {
-                            landedThisStep = true;
-                            state.robotBoostTimer = 0.f;
+                            if (trailingSafe) {
+                                landedThisStep = true;
+                                state.robotBoostTimer = 0.f;
+                            } else {
+                                state.onGround = false;
+                            }
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);

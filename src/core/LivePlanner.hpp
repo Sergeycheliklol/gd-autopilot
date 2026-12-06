@@ -9,8 +9,8 @@
 namespace autopilot {
 
 // Brain 1: Real-time receding-horizon beam-search trajectory planner.
-// Uses calibrated GD 2.2 physics, smooth hazard proximity repulsion,
-// orb-aware tap/release-tap branching, and state-bucketed beam search.
+// Calm pro-human style: stays grounded when safe, executes crisp single jumps over
+// spikes and onto platforms, nails mid-air orbs, and centers smoothly in flight corridors.
 class LivePlanner {
 public:
     LivePlanner() = default;
@@ -37,6 +37,9 @@ private:
         float dangerExposure = 0.f;
         float score = 0.f;
         int switches = 0;
+        int jumpCount = 0;
+        int holdSteps = 0;
+        int elevatedGroundSteps = 0;
         std::vector<bool> actions;
         std::vector<Vec2> path;
     };

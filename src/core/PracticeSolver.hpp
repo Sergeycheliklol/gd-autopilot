@@ -46,6 +46,7 @@ public:
     [[nodiscard]] bool shouldPlaceCheckpoint(
         int currentProgress,
         float playerX,
+        PlayerMode mode,
         bool isStable,
         bool isHolding,
         BotConfig const& config
