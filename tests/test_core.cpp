@@ -89,19 +89,19 @@ void testCubeUsesOrbsPadsAndDash() {
     // 1. Back On Track Yellow Pad over a wide 5-spike pit + Polargeist Yellow Orb over a second pit!
     {
         std::vector<WorldObject> objs;
-        // Yellow Pad at x=150..178 on floor
+        // Yellow Pad at x=150..178 on floor (triggers at x=135, lands at x=332)
         objs.push_back(WorldObject{ 201, ObjectKind::YellowPad, { 150.f, kGroundFloorY, 178.f, kGroundFloorY + 6.f } });
-        // 5 spikes right after the pad (x=190..340) — impossible with normal jump, requires riding Yellow Pad!
-        for (int i = 0; i < 5; ++i) {
-            float sx = 202.f + i * 30.f;
+        // 4 spikes right after the pad (x=192..288) — requires riding the Yellow Pad!
+        for (int i = 0; i < 4; ++i) {
+            float sx = 192.f + i * 30.f;
             objs.push_back(WorldObject{ 210 + i, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
         }
-        // Wide pit (spikes from x=460..700) with a Yellow Orb suspended mid-air at (560, 155)!
-        for (int i = 0; i < 8; ++i) {
+        // 6-spike pit (x=472..628) with a Polargeist-style Yellow Orb suspended mid-air at (540, 160)!
+        for (int i = 0; i < 6; ++i) {
             float sx = 472.f + i * 30.f;
             objs.push_back(WorldObject{ 230 + i, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
         }
-        objs.push_back(WorldObject{ 250, ObjectKind::YellowOrb, { 542.f, kGroundFloorY + 52.f, 578.f, kGroundFloorY + 88.f } });
+        objs.push_back(WorldObject{ 250, ObjectKind::YellowOrb, { 522.f, kGroundFloorY + 52.f, 558.f, kGroundFloorY + 88.f } });
 
         SimState state{};
         state.x = 0.f;
