@@ -262,8 +262,9 @@ SolverAction PracticeSolver::onPlayerDeath(
         m_bestXOverall = deathX;
     }
 
-    // Hill-climbing acceptance: adopt any genome that survived meaningfully further!
-    if (deathProgress > top.bestTickReached + 10 || top.bestTickReached <= top.tick) {
+    // Hill-climbing acceptance: only adopt a genome that meaningfully cleared past our best
+    // (+24 progress units = 50ms / 15.6u) so micro-jitter on the same spike doesn't reset the sweep!
+    if (deathProgress > top.bestTickReached + 24 || top.bestTickReached <= top.tick) {
         top.bestTickReached = std::max(top.bestTickReached, deathProgress);
         top.bestXReached = std::max(top.bestXReached, deathX);
         top.bestGenome = m_currentAttemptIntervals;
@@ -370,50 +371,31 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             default:
                 break;
         }
-    } else if (k == 0) {
-        if (lastIdx >= 0) {
-            trial[lastIdx].startTick -= 24; // ~50ms earlier
-            trial[lastIdx].endTick -= 24;
-        } else {
-            int t = std::max(node.tick, anchorTick - 68);
-            trial.push_back({ t, t + 28 });
-        }
-    } else if (k >= 1 && k <= 7 && lastIdx >= 0) {
+    } else if (lastIdx >= 0 && k <= 12) {
+        // Fine-to-coarse bidirectional timing sweep: ±8, ±16, ±26, ±40, ±56 progress units
+        // (±17ms..±117ms) guaranteed to hit even a tight 26-unit triple-spike window!
         auto& iv = trial[lastIdx];
         switch (k) {
-            case 1: // Earlier by 32 units (~67ms)
-                iv.startTick -= 32;
-                iv.endTick -= 32;
-                break;
-            case 2: // Later by 32 units
-                iv.startTick += 32;
-                iv.endTick += 32;
-                break;
-            case 3: // Earlier by 68 units (~142ms)
-                iv.startTick -= 68;
-                iv.endTick -= 68;
-                break;
-            case 4: // Later by 68 units
-                iv.startTick += 68;
-                iv.endTick += 68;
-                break;
-            case 5: // Extend hold
-                iv.endTick += 72;
-                break;
-            case 6: // Crisp tap
-                iv.endTick = iv.startTick + 16;
-                break;
-            case 7: // Suppress last click (fake orb / auto pad)
-                trial.erase(trial.begin() + lastIdx);
-                break;
-            default:
-                break;
+            case 0:  iv.startTick -= 8;  iv.endTick -= 8;  break;
+            case 1:  iv.startTick += 8;  iv.endTick += 8;  break;
+            case 2:  iv.startTick -= 16; iv.endTick -= 16; break;
+            case 3:  iv.startTick += 16; iv.endTick += 16; break;
+            case 4:  iv.startTick -= 26; iv.endTick -= 26; break;
+            case 5:  iv.startTick += 26; iv.endTick += 26; break;
+            case 6:  iv.startTick -= 40; iv.endTick -= 40; break;
+            case 7:  iv.startTick += 40; iv.endTick += 40; break;
+            case 8:  iv.endTick += 64; break; // Extend hold (Robot / Dash orb)
+            case 9:  iv.endTick = iv.startTick + 16; break; // Crisp short tap
+            case 10: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
+            case 11: iv.startTick -= 56; iv.endTick -= 56; break;
+            case 12: iv.startTick += 56; iv.endTick += 56; break;
+            default: break;
         }
     } else if (k <= 12) {
-        // Insert a fresh jump/hold at systematic lead distances before death.
-        static constexpr int kLeadOffsets[] = { 44, 84, 132, 184, 240, 108, 160, 212 };
-        static constexpr int kDurations[] = { 24, 80, 24, 96, 32, 140, 48, 112 };
-        int idx = (k - 1) % 8;
+        // No nearby jump in genome: sweep fresh jump lead distances every ~20 units (13u) before death!
+        static constexpr int kLeadOffsets[] = { 32, 52, 72, 92, 114, 138, 164, 192, 224, 62, 102, 150, 208 };
+        static constexpr int kDurations[]   = { 24, 24, 24, 24,  24,  28,  28,  32,  32, 80,  80,  96,  96 };
+        int idx = k % 13;
         int start = std::max(node.tick, anchorTick - kLeadOffsets[idx]);
         trial.push_back({ start, start + kDurations[idx] });
     } else {

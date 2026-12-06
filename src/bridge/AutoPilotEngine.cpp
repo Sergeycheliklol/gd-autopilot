@@ -665,6 +665,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     if (solverOverride.has_value()) {
         desiredHoldP1 = *solverOverride;
+        m_ticksSinceReplan = 0; // Immediately replan on handoff back to Live AI
         m_statusNote = "Solver exploring timing variation";
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
@@ -748,7 +749,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || p1State.mode == PlayerMode::Swing;
 
         bool isStable = !p1State.isDashing
-            && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 6.f))
+            && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 2.5f))
             && (p1State.onGround || isSafeAir);
 
         if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, p1State.mode, isStable, m_botHoldingP1, m_config)) {

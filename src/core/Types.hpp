@@ -165,7 +165,7 @@ struct BotConfig {
     int replanIntervalTicks = 2;
 
     float checkpointIntervalSec = 0.70f;
-    int maxAttemptsPerCheckpoint = 14;
+    int maxAttemptsPerCheckpoint = 18;
 
     bool showHud = true;
     bool drawTrajectory = true;

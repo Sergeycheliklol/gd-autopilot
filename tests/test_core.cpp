@@ -47,6 +47,44 @@ void testCubeJumpsOverStereoMadnessSpikes() {
     std::cout << "[PASS] testCubeJumpsOverStereoMadnessSpikes (reached x=" << state.x << ")\n";
 }
 
+void testCubeClearsStereoMadnessTripleSpike() {
+    std::vector<WorldObject> objs;
+    // Exact Stereo Madness triple spike (3 consecutive 30u tiles -> 6x12 inner hazard hitboxes at x+12..x+18).
+    objs.push_back(WorldObject{ 10, ObjectKind::Hazard, { 312.f, kGroundFloorY + 6.f, 318.f, kGroundFloorY + 18.f } });
+    objs.push_back(WorldObject{ 11, ObjectKind::Hazard, { 342.f, kGroundFloorY + 6.f, 348.f, kGroundFloorY + 18.f } });
+    objs.push_back(WorldObject{ 12, ObjectKind::Hazard, { 372.f, kGroundFloorY + 6.f, 378.f, kGroundFloorY + 18.f } });
+
+    // Followed by a 2-block tall platform (60u tall) to verify real 2.2 jump height (~65u)!
+    objs.push_back(WorldObject{ 13, ObjectKind::Solid, { 540.f, kGroundFloorY, 630.f, kGroundFloorY + 60.f } });
+
+    SimState state{};
+    state.x = 0.f;
+    state.y = kGroundFloorY + 15.f;
+    state.mode = PlayerMode::Cube;
+    state.floorY = kGroundFloorY;
+    state.onGround = true;
+
+    LivePlanner planner;
+    BotConfig cfg{};
+    cfg.lookaheadSeconds = 1.35f;
+    cfg.beamWidth = 28;
+
+    ActivatedSet act{};
+    constexpr float dt = 1.f / 60.f;
+    bool landedOnHighPlatform = false;
+    for (int step = 0; step < 190; ++step) {
+        auto plan = planner.plan(state, objs, {}, cfg);
+        PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+        assert(state.alive && "Cube AI must cleanly clear Stereo Madness triple spike and 2-block wall!");
+        if (state.onGround && state.y > kGroundFloorY + 60.f) {
+            landedOnHighPlatform = true;
+        }
+    }
+    assert(state.x > 650.f);
+    assert(landedOnHighPlatform && "Cube AI should jump onto the 2-block high platform!");
+    std::cout << "[PASS] testCubeClearsStereoMadnessTripleSpike (reached x=" << state.x << ")\n";
+}
+
 void testShipFliesThroughCorridor() {
     std::vector<WorldObject> objs;
     int id = 10;
@@ -169,10 +207,11 @@ void testMacroCheckpointReleaseSync() {
 
 int main() {
     testCubeJumpsOverStereoMadnessSpikes();
+    testCubeClearsStereoMadnessTripleSpike();
     testShipFliesThroughCorridor();
     testWaveNavigatesTunnel();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.3.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.4.0 core tests passed!\n";
     return 0;
 }

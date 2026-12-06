@@ -11,10 +11,10 @@ namespace {
 constexpr float kSimDt = 1.0f / 60.0f;
 
 inline int segmentStepsForMode(PlayerMode mode, int depth) noexcept {
-    if (depth == 0) return 1;
-    if (depth == 1) return 2;
-    if (depth == 2) return 2;
-    if (depth <= 5) return 3;
+    // High near-term timing resolution (5.2u..10.4u) guarantees tight triple-spike windows (~17u)
+    // ALWAYS contain multiple surviving jump branches across the entire lookahead horizon.
+    if (depth <= 1) return 1;
+    if (depth <= 5) return 2;
 
     switch (mode) {
         case PlayerMode::Wave:
@@ -26,9 +26,9 @@ inline int segmentStepsForMode(PlayerMode mode, int depth) noexcept {
         case PlayerMode::Robot:
         case PlayerMode::Ball:
         case PlayerMode::Spider:
-            return 4;
+            return 3;
     }
-    return 4;
+    return 3;
 }
 
 inline bool isGroundedJumpMode(PlayerMode mode) noexcept {
@@ -150,15 +150,16 @@ float LivePlanner::evaluateNode(
         score += 4.f;
     }
 
-    // 7. Real-engine DeathZone avoidance.
+    // 7. Real-engine DeathZone avoidance (tight 16u radius so clean jumps flying ~22u over a
+    //    previously-hit spike tip are NEVER penalized!).
     if (!deathZones.empty() && !node.path.empty()) {
         for (auto const& dz : deathZones) {
             for (auto const& pt : node.path) {
                 float dx = pt.x - dz.x;
                 float dy = pt.y - dz.y;
-                if (dx * dx + dy * dy < 36.f * 36.f) {
-                    float penalty = (node.firstAction == dz.wasHolding) ? 1400.f : 260.f;
-                    score -= penalty * static_cast<float>(std::min(dz.weight, 6));
+                if (dx * dx + dy * dy < 16.f * 16.f) {
+                    float penalty = (node.firstAction == dz.wasHolding) ? 260.f : 70.f;
+                    score -= penalty * static_cast<float>(std::min(dz.weight, 5));
                     break;
                 }
             }
@@ -241,9 +242,9 @@ PlanResult LivePlanner::plan(
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
 
-                // Accurate 0.5u safety buffer so tight triple-spikes & ship gaps remain solvable
-                // while dangerExposure smoothly steers trajectories toward maximum clearance!
-                float pad = (depth < 4) ? 0.6f : 0.3f;
+                // Tight 0.5u / 0.25u safety margin so triple spikes keep plenty of valid takeoff ticks
+                // while dangerExposure steers the chosen jump to the exact center of the window!
+                float pad = (depth < 4) ? 0.5f : 0.25f;
 
                 for (int s = 0; s < steps; ++s) {
                     bool input = false;

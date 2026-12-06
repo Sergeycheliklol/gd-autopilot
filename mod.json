@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v1.3.0",
+	"version": "v1.4.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -130,7 +130,7 @@
 			"type": "int",
 			"name": "Max Attempts Before Backtrack",
 			"description": "If the solver dies this many times from a checkpoint without making new progress, it deletes that checkpoint and backtracks.",
-			"default": 14,
+			"default": 18,
 			"min": 6,
 			"max": 120,
 			"control": {
