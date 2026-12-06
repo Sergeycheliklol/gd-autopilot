@@ -491,6 +491,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     bool const isFlipMode = (mode == PlayerMode::Ball || mode == PlayerMode::Spider);
     bool const isRobotMode = (mode == PlayerMode::Robot);
     node.lastShiftDelta = 0;
+    int customTrialEnd = -1;
 
     auto clearWindow = [](std::vector<HoldInterval>& ivs, int ws, int we) {
         if (we <= ws) return;
@@ -714,10 +715,18 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             static constexpr int kFlipLeads[] = { 36, 64, 96, 132, 172, 216, 48, 80, 116, 152, 196 };
             insertFlip(kFlipLeads[sk % 11]);
         }
-    } else if (isRobotMode && sk <= 11) {
+    } else if (isRobotMode && sk <= 13) {
         node.strategyName = "Robot boost";
         if (lastIdx >= 0) {
             auto& iv = trial[lastIdx];
+            auto addRobotOrbTap = [&](int boostDur, int orbLead) {
+                iv.endTick = std::min(iv.endTick, iv.startTick + boostDur);
+                int orbStart = std::max(iv.endTick + 14, anchorTick - orbLead);
+                int orbEnd = orbStart + 24;
+                trial.push_back({ orbStart, orbEnd });
+                customTrialEnd = std::min(anchorTick + 48, orbEnd + 16);
+                node.strategyName = "Robot orb tap";
+            };
             // Diagnose whether we over-boosted (holding at death) vs under-boosted!
             if (sk == 0) {
                 iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 20 : 140);
@@ -729,56 +738,135 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                     case 3:  iv.startTick += 10; iv.endTick += 10; node.lastShiftDelta = +10; break;
                     case 4:  iv.startTick -= 16; iv.endTick = iv.startTick + 140; node.lastShiftDelta = -16; break;
                     case 5:  iv.startTick -= 12; iv.endTick = iv.startTick + 20;  node.lastShiftDelta = -12; break;
-                    case 6:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
-                    case 7:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
-                    case 8:  trial.erase(trial.begin() + lastIdx); break;
-                    case 9:  iv.startTick -= 40; iv.endTick = iv.startTick + 136; node.lastShiftDelta = -40; break;
-                    case 10: iv.startTick += 40; iv.endTick = iv.startTick + 72;  node.lastShiftDelta = +40; break;
-                    case 11: iv.endTick = iv.startTick + 104; break;
+                    case 6:  addRobotOrbTap(56, 96); break;
+                    case 7:  addRobotOrbTap(36, 132); break;
+                    case 8:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
+                    case 9:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
+                    case 10: trial.erase(trial.begin() + lastIdx); break;
+                    case 11: iv.startTick -= 40; iv.endTick = iv.startTick + 136; node.lastShiftDelta = -40; break;
+                    case 12: iv.startTick += 40; iv.endTick = iv.startTick + 72;  node.lastShiftDelta = +40; break;
+                    case 13: iv.endTick = iv.startTick + 104; break;
                     default: break;
                 }
             }
         } else {
-            static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168 };
-            static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 20, 104, 136, 64, 136 };
-            int start = std::max(node.tick, anchorTick - kLeadRob[sk % 12]);
+            static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168, 92, 152 };
+            static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 20, 104, 136, 64, 136, 48, 48 };
+            int idx = sk % 14;
+            int start = std::max(node.tick, anchorTick - kLeadRob[idx]);
             // Ensure a clean >= 8 tick release gap before a new Robot jump so it never merges
             // with an earlier boost hold into an un-jumping continuous hold!
             clearWindow(trial, std::max(node.tick, start - 10), start);
-            trial.push_back({ start, start + kDurRob[sk % 12] });
+            trial.push_back({ start, start + kDurRob[idx] });
+            if (sk >= 12) {
+                int orbStart = std::max(start + kDurRob[idx] + 14, anchorTick - 56);
+                trial.push_back({ orbStart, orbStart + 24 });
+                customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
+                node.strategyName = "Robot orb tap";
+            }
         }
-    } else if (lastIdx >= 0 && sk <= 12) {
+    } else if (lastIdx >= 0 && sk <= 15) {
         node.strategyName = "Cube sweep";
-        // Fine-to-coarse bidirectional timing sweep: ±6, ±12, ±22, ±34, ±50 progress units,
-        // diagnosis-ordered when player died while holding (fake orb / early hold!).
+        // Fine-to-coarse timing sweep INTERLEAVED with dedicated Orb-Tap / Double-Orb Chain
+        // insertions (essential for Deadlocked 3% jump -> YellowOrb -> BlueOrb chains!).
         auto& iv = trial[lastIdx];
+        auto addOrbTapAfterJump = [&](int orbLead, int shiftJump = 0) {
+            if (shiftJump != 0) {
+                iv.startTick = std::max(node.tick, iv.startTick + shiftJump);
+            }
+            // Cap initial jump hold to a crisp 18-tick tap so holding releases cleanly in mid-air
+            // BEFORE the orb click (in GD, holding continuously from a ground jump NEVER clicks orbs!).
+            iv.endTick = std::min(iv.endTick, iv.startTick + 18);
+            if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
+            int orbStart = std::max(iv.endTick + 14, anchorTick - orbLead);
+            int orbEnd = orbStart + 24;
+            trial.push_back({ orbStart, orbEnd });
+            // Hand back to Live AI shortly after the orb click so it seamlessly hits subsequent orbs!
+            customTrialEnd = std::min(anchorTick + 48, orbEnd + 16);
+            node.strategyName = "Orb tap";
+        };
         if (node.lastWasHoldingAtDeath && sk == 2) {
             trial.erase(trial.begin() + lastIdx); // Prioritize suppressing fake-orb / ceiling hold!
         } else {
             switch (sk) {
                 case 0:  iv.startTick -= 6;  iv.endTick -= 6;  node.lastShiftDelta = -6;  break;
                 case 1:  iv.startTick += 6;  iv.endTick += 6;  node.lastShiftDelta = +6;  break;
-                case 2:  iv.startTick -= 14; iv.endTick -= 14; node.lastShiftDelta = -14; break;
-                case 3:  iv.startTick += 14; iv.endTick += 14; node.lastShiftDelta = +14; break;
-                case 4:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
-                case 5:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
-                case 6:  iv.startTick -= 36; iv.endTick -= 36; node.lastShiftDelta = -36; break;
-                case 7:  iv.startTick += 36; iv.endTick += 36; node.lastShiftDelta = +36; break;
-                case 8:  iv.endTick += 64; break; // Extend hold (Dash orb / continuous jump)
-                case 9:  iv.endTick = iv.startTick + 16; break; // Crisp short tap
-                case 10: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
-                case 11: iv.startTick -= 52; iv.endTick -= 52; node.lastShiftDelta = -52; break;
-                case 12: iv.startTick += 52; iv.endTick += 52; node.lastShiftDelta = +52; break;
+                case 2:  addOrbTapAfterJump(96); break;   // Crisp jump + mid orb click
+                case 3:  addOrbTapAfterJump(132); break;  // Crisp jump + early orb click
+                case 4:  addOrbTapAfterJump(62); break;   // Crisp jump + late orb click
+                case 5:  iv.startTick -= 16; iv.endTick -= 16; node.lastShiftDelta = -16; break;
+                case 6:  iv.startTick += 16; iv.endTick += 16; node.lastShiftDelta = +16; break;
+                case 7:  addOrbTapAfterJump(168); break;  // Crisp jump + very early orb click
+                case 8: { // Double-orb chain after jump!
+                    iv.endTick = std::min(iv.endTick, iv.startTick + 18);
+                    if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
+                    int orb1 = std::max(iv.endTick + 14, anchorTick - 144);
+                    int orb2 = std::max(orb1 + 36, anchorTick - 64);
+                    trial.push_back({ orb1, orb1 + 20 });
+                    trial.push_back({ orb2, orb2 + 20 });
+                    customTrialEnd = std::min(anchorTick + 48, orb2 + 36);
+                    node.strategyName = "Double-orb chain";
+                    break;
+                }
+                case 9:  iv.startTick -= 30; iv.endTick -= 30; node.lastShiftDelta = -30; break;
+                case 10: iv.startTick += 30; iv.endTick += 30; node.lastShiftDelta = +30; break;
+                case 11: iv.endTick += 72; break; // Extend hold (Dash orb / continuous jump)
+                case 12: iv.endTick = iv.startTick + 16; break; // Crisp short tap
+                case 13: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
+                case 14: addOrbTapAfterJump(104, -16); break; // Earlier jump + orb click!
+                case 15: { // Immediate tick-0 ledge jump + orb click (for tight edge checkpoints!)
+                    clearWindow(trial, node.tick, anchorTick + 16);
+                    int jEnd = node.tick + 18;
+                    int orbStart = std::max(jEnd + 16, anchorTick - 96);
+                    trial.push_back({ node.tick, jEnd });
+                    trial.push_back({ orbStart, orbStart + 24 });
+                    customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
+                    node.strategyName = "Ledge+orb tap";
+                    break;
+                }
                 default: break;
             }
         }
-    } else if (sk <= 12) {
+    } else if (sk <= 15) {
         node.strategyName = "Jump probe";
-        static constexpr int kLeadOffsets[]   = { 28, 48, 68, 88, 110, 134, 160, 188, 220, 58, 98, 146, 204 };
-        static constexpr int kDurationsCube[] = { 22, 22, 22, 22,  24,  26,  28,  30,  32, 76, 80,  96,  96 };
-        int idx = sk % 13;
-        int start = std::max(node.tick, anchorTick - kLeadOffsets[idx]);
-        trial.push_back({ start, start + kDurationsCube[idx] });
+        if (sk >= 9 && sk <= 13) {
+            // Jump + Orb-Tap pairs when previous attempt walked off without jumping at all!
+            node.strategyName = "Jump+orb probe";
+            int jStart = node.tick;
+            int orbStart = node.tick + 64;
+            if (sk == 9) {
+                jStart = std::max(node.tick, anchorTick - 148);
+                orbStart = std::max(jStart + 34, anchorTick - 64);
+            } else if (sk == 10) {
+                jStart = std::max(node.tick, anchorTick - 116);
+                orbStart = std::max(jStart + 34, anchorTick - 44);
+            } else if (sk == 11) {
+                jStart = node.tick;
+                orbStart = std::max(node.tick + 36, anchorTick - 76);
+            } else if (sk == 12) {
+                jStart = node.tick + 12;
+                orbStart = std::max(jStart + 36, anchorTick - 56);
+            } else {
+                // sk == 13: Immediate jump + double orb tap!
+                jStart = node.tick;
+                int orb1 = node.tick + 56;
+                int orb2 = node.tick + 120;
+                trial.push_back({ jStart, jStart + 18 });
+                trial.push_back({ orb1, orb1 + 20 });
+                trial.push_back({ orb2, orb2 + 20 });
+                customTrialEnd = std::min(anchorTick + 48, orb2 + 36);
+            }
+            if (sk != 13) {
+                trial.push_back({ jStart, jStart + 18 });
+                trial.push_back({ orbStart, orbStart + 24 });
+                customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
+            }
+        } else {
+            static constexpr int kLeadOffsets[]   = { 28, 48, 68, 88, 110, 134, 160, 188, 220, 0, 0, 0, 0, 0, 76, 146 };
+            static constexpr int kDurationsCube[] = { 20, 20, 20, 20,  20,  22,  24,  26,  28, 0, 0, 0, 0, 0, 84, 104 };
+            int start = std::max(node.tick, anchorTick - kLeadOffsets[sk]);
+            trial.push_back({ start, start + kDurationsCube[sk] });
+        }
     } else {
         // Phase B: Multi-Elite Crossover + Guided Evolutionary Mutation
         node.strategyName = "Elite evo";
@@ -875,7 +963,9 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
 
     normalizeIntervals(trial, node.tick);
     node.activeTrial = std::move(trial);
-    node.trialEndTick = anchorTick + 48; // Hand back to Live AI 0.10s past the cleared obstacle.
+    node.trialEndTick = (customTrialEnd >= node.tick)
+        ? customTrialEnd
+        : (anchorTick + 48); // Hand back to Live AI promptly after orb clicks or 0.10s past obstacle.
 }
 
 int PracticeSolver::activeCheckpointTick() const noexcept {

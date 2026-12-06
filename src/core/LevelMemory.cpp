@@ -227,7 +227,7 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
-    oss << "{\"format\":\"gd-autopilot-mem-v2\",\"danger\":[";
+    oss << "{\"format\":\"gd-autopilot-mem-v3\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
         if (i > 0) oss << ',';
@@ -289,8 +289,8 @@ void parseNestedTuples(
 } // namespace
 
 bool LevelMemory::deserializeJson(std::string const& json) {
-    // Only load v2 self-healing memory format (automatically discards legacy poisoned v1 files!).
-    if (json.find("gd-autopilot-mem-v2") == std::string::npos) {
+    // Only load v3 self-healing memory format (automatically discards stale v1/v2 memory files!).
+    if (json.find("gd-autopilot-mem-v3") == std::string::npos) {
         return false;
     }
     clear();

@@ -901,7 +901,17 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::TeleportOrb:
             case ObjectKind::TriggerOrb: {
                 if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
-                if (!pOuter.intersects(obj.hitbox.expanded(4.f))) break;
+                // Exact GD GJBaseGameLayer::collisionCheckObjects uses obj->getObjectRect() with ZERO
+                // outer inflation! Previously expanding by +4.f caused LivePlanner to fire crisp orb taps
+                // 4u BEFORE actually touching the orb in GD (missing Deadlocked 3% YellowOrb!).
+                // During lookahead planning (hazardPadding > 0), slightly INSET normal-sized orb hitboxes
+                // so the planner only triggers orbs when solidly inside GD's real 36x36 hitbox!
+                float const orbInset = (hazardPadding > 0.f
+                    && obj.hitbox.width() > 10.f
+                    && obj.hitbox.height() > 10.f)
+                    ? std::min(hazardPadding * 2.0f, 1.5f)
+                    : 0.f;
+                if (!pOuter.intersects(obj.hitbox.expanded(-orbInset))) break;
                 if (!(risingEdge || state.jumpBuffered)) break;
 
                 if (!obj.isMultiActivate) {

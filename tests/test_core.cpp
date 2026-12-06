@@ -1317,12 +1317,217 @@ void testAntiPortalSkipAndRobotGauntletV22() {
         mem.exonerateTrapOrbsNear(480.f, 120.f);
         assert(mem.trapOrbCount() == 0 && "Dying right past a skipped trap orb must auto-exonerate it!");
 
-        // Legacy poisoned v1 memory files must be rejected cleanly on load!
+        // Legacy poisoned v1/v2 memory files must be rejected cleanly on load!
         LevelMemory legacyCheck;
         assert(!legacyCheck.deserializeJson("{\"format\":\"gd-autopilot-mem-v1\",\"danger\":[[6336,331,48,11,1]]}"));
+        assert(!legacyCheck.deserializeJson("{\"format\":\"gd-autopilot-mem-v2\",\"danger\":[[1211,150,42,4,1]]}"));
     }
 
     std::cout << "[PASS] testAntiPortalSkipAndRobotGauntletV22\n";
+}
+
+void testDeadlocked3OrbChainAnd95LowerRouteV23() {
+    // 1. Exact Deadlocked 3% Mini-Cube Orb Chain (starting from the exact edge checkpoint X=1211.3):
+    //    Short platform 1140..1240 -> YellowOrb (1291, 183) -> SKIP FAKE BlueOrb (1321, 259) ->
+    //    REAL BlueOrb (1395, 225) -> upside-down ceiling platform 1403..1473 ->
+    //    REAL BlueOrb (1569, 317) -> landing platform 1559..1630!
+    //    Previously failed 100% of the time because PhysicsSim expanded orb hitboxes by +4u!
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 4001, ObjectKind::Solid,     { 1140.f, 120.f, 1240.f, 141.f } });
+        objs.push_back(WorldObject{ 4002, ObjectKind::Hazard,    { 1245.f, 90.f,  1350.f, 114.f } });
+        int const yellowOrbId = 4101;
+        int const fakeBlueId  = 4102;
+        int const realBlue1Id = 4103;
+        int const realBlue2Id = 4104;
+        objs.push_back(WorldObject{ yellowOrbId, ObjectKind::YellowOrb, { 1291.f - 18.f, 183.f - 18.f, 1291.f + 18.f, 183.f + 18.f } });
+        objs.push_back(WorldObject{ fakeBlueId,  ObjectKind::BlueOrb,   { 1321.f - 18.f, 259.f - 18.f, 1321.f + 18.f, 259.f + 18.f } });
+        objs.push_back(WorldObject{ realBlue1Id, ObjectKind::BlueOrb,   { 1395.f - 18.f, 225.f - 18.f, 1395.f + 18.f, 225.f + 18.f } });
+        objs.push_back(WorldObject{ realBlue2Id, ObjectKind::BlueOrb,   { 1569.f - 18.f, 317.f - 18.f, 1569.f + 18.f, 317.f + 18.f } });
+
+        WorldObject ceilSaw1{ 4201, ObjectKind::Hazard, { 1294.8f - 18.f, 335.8f - 18.f, 1294.8f + 18.f, 335.8f + 18.f } };
+        ceilSaw1.isCircle = true;
+        objs.push_back(ceilSaw1);
+        objs.push_back(WorldObject{ 4202, ObjectKind::Solid, { 1306.f, 316.f, 1358.f, 415.f } });
+        WorldObject ceilSaw2{ 4203, ObjectKind::Hazard, { 1369.f - 18.f, 353.4f - 18.f, 1369.f + 18.f, 353.4f + 18.f } };
+        ceilSaw2.isCircle = true;
+        objs.push_back(ceilSaw2);
+
+        objs.push_back(WorldObject{ 4204, ObjectKind::Solid,  { 1350.f, 90.f,  1380.f, 120.f } });
+        objs.push_back(WorldObject{ 4205, ObjectKind::Hazard, { 1358.f, 120.f, 1372.f, 148.f } });
+        objs.push_back(WorldObject{ 4206, ObjectKind::Solid,  { 1380.f, 120.f, 1440.f, 150.f } });
+        objs.push_back(WorldObject{ 4207, ObjectKind::Hazard, { 1388.f, 150.f, 1432.f, 178.f } });
+        objs.push_back(WorldObject{ 4208, ObjectKind::Solid,  { 1440.f, 90.f,  1470.f, 120.f } });
+        objs.push_back(WorldObject{ 4209, ObjectKind::Solid,  { 1403.f, 350.f, 1473.f, 366.f } });
+        objs.push_back(WorldObject{ 4210, ObjectKind::Solid,  { 1465.f, 448.f, 1476.f, 540.f } });
+        WorldObject highSaw{ 4211, ObjectKind::Hazard, { 1517.f - 26.f, 407.f - 26.f, 1517.f + 26.f, 407.f + 26.f } };
+        highSaw.isCircle = true;
+        objs.push_back(highSaw);
+        objs.push_back(WorldObject{ 4212, ObjectKind::Solid,  { 1538.f, 378.f, 1636.f, 410.f } });
+        WorldObject roofSaw{ 4213, ObjectKind::Hazard, { 1597.7f - 18.f, 403.5f - 18.f, 1597.7f + 18.f, 403.5f + 18.f } };
+        roofSaw.isCircle = true;
+        objs.push_back(roofSaw);
+        objs.push_back(WorldObject{ 4214, ObjectKind::Hazard, { 1614.f, 345.f, 1628.f, 375.f } });
+        objs.push_back(WorldObject{ 4215, ObjectKind::Solid,  { 1500.f, 180.f, 1560.f, 240.f } });
+        objs.push_back(WorldObject{ 4216, ObjectKind::Hazard, { 1475.f, 185.f, 1555.f, 265.f } });
+        objs.push_back(WorldObject{ 4217, ObjectKind::Solid,  { 1559.f, 225.f, 1630.f, 246.f } });
+        objs.push_back(WorldObject{ 4218, ObjectKind::Hazard, { 1630.f, 90.f,  1750.f, 175.f } });
+
+        SimState state{};
+        state.x = 1211.3f;
+        state.y = 150.0f;
+        state.mode = PlayerMode::Cube;
+        state.mini = true;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 90; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Deadlocked 3% Mini-Cube orb chain must survive without missing YellowOrb!");
+            if (state.x >= 1625.f) break;
+        }
+        assert(act.contains(yellowOrbId) && "Must click YellowOrb (1291, 183)!");
+        assert(!act.contains(fakeBlueId) && "Must SKIP fake BlueOrb (1321, 259)!");
+        assert(act.contains(realBlue1Id) && "Must click real BlueOrb (1395, 225)!");
+        assert(act.contains(realBlue2Id) && "Must click final BlueOrb (1569, 317)!");
+        assert(state.x >= 1620.f);
+    }
+
+    // 2. PracticeSolver Orb-Tap Insertion (Phase A):
+    //    Verify Solver inserts a second crisp orb-tap click (with a real release gap!) after a jump
+    //    instead of only shifting a single hold interval until backtracking!
+    {
+        PracticeSolver solver;
+        BotConfig cfg{};
+        cfg.mode = BotMode::PracticeSolver;
+        cfg.maxAttemptsPerCheckpoint = 18;
+        solver.onCheckpointPlaced(300, 1211.f, 150.f, false);
+
+        // Attempt 0: jumped at [320..368] (missed orb), died at tick 530.
+        solver.onRespawnAtCheckpoint(300);
+        solver.observeAppliedInput(320, true);
+        solver.observeAppliedInput(368, false);
+        solver.onPlayerDeath(530, 1365.f, 142.f, PlayerMode::Cube, cfg);
+
+        // Advance through sk=0, sk=1 to sk=2 ("Orb tap")!
+        for (int a = 0; a < 2; ++a) {
+            solver.onRespawnAtCheckpoint(300);
+            solver.observeAppliedInput(320, true);
+            solver.observeAppliedInput(368, false);
+            solver.onPlayerDeath(530, 1365.f, 142.f, PlayerMode::Cube, cfg);
+        }
+        assert(std::string(solver.activeStrategyName()) == "Orb tap");
+        // Verify the trial contains a jump click, a release gap (false), AND a 2nd orb click (true)!
+        bool sawJump = false, sawGapAfterJump = false, sawOrbClick = false;
+        for (int t = 300; t <= 530; t += 2) {
+            auto h = solver.decideInput(t);
+            if (!h.has_value()) break;
+            if (*h && !sawJump) sawJump = true;
+            else if (!*h && sawJump && !sawGapAfterJump) sawGapAfterJump = true;
+            else if (*h && sawGapAfterJump) { sawOrbClick = true; break; }
+        }
+        assert(sawJump && sawGapAfterJump && sawOrbClick
+            && "PracticeSolver Phase A MUST insert a released 2nd orb-tap click after the jump!");
+    }
+
+    // 3. Exact Deadlocked 95% Upper-Roof Trap vs Lower-Tunnel Sawblade Route (X = 33495..34365):
+    //    Previously, 32 upper-roof clones on the thin 2u ceiling slab (wy=300.8) monopolized the
+    //    entire Cube beam and evicted the lower tunnel, causing the bot to go UP into the sawblades!
+    //    With unified corridor-stratified pruning, AI MUST take the lower tunnel cleanly to 34360!
+    {
+        std::vector<WorldObject> objs;
+        int id = 4500;
+        auto addSlab468 = [&](float x, float wy, int rot = 0) {
+            constexpr float h = 2.0f;
+            if (rot == -90) {
+                objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x - 1.f, wy - 15.f, x + 1.f, wy + 15.f } });
+            } else if (rot == -180) {
+                float bot = wy - 0.8f;
+                objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x - 15.f, bot, x + 15.f, bot + h } });
+            } else {
+                float top = wy + 0.8f;
+                objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x - 15.f, top - h, x + 15.f, top } });
+            }
+        };
+        auto addSaw = [&](float x, float wy, float r) {
+            WorldObject s{ id++, ObjectKind::Hazard, { x - r, wy - r, x + r, wy + r } };
+            s.isCircle = true;
+            objs.push_back(s);
+        };
+
+        addSlab468(33495.f, 179.2f);
+        addSlab468(33525.f, 179.2f);
+        addSlab468(33645.f, 209.2f);
+        addSlab468(33765.f, 239.2f);
+        addSlab468(33795.f, 239.2f);
+        addSlab468(33870.8f, 105.f, -90);
+        addSlab468(33870.8f, 135.f, -90);
+        addSlab468(33870.8f, 165.f, -90);
+        for (float x = 33885.f; x <= 34035.f; x += 30.f) {
+            addSlab468(x, 179.2f, 0);
+            addSlab468(x, 300.8f, -180); // Upper trap roof!
+        }
+        addSlab468(34155.f, 209.2f, 0);
+        for (float x = 34185.f; x <= 34245.f; x += 30.f) {
+            addSlab468(x, 284.8f, -180);
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x - 3.f, 272.f, x + 3.f, 284.f } });
+        }
+        addSlab468(34245.f, 179.2f, 0);
+        addSlab468(34335.f, 239.2f, 0);
+        addSlab468(34365.f, 239.2f, 0);
+
+        float const floorSpikes[] = {
+            33465.f, 33551.5f, 33583.5f, 33616.5f, 33671.5f, 33703.5f, 33736.5f, 33823.5f, 33856.5f,
+            34063.5f, 34093.5f, 34126.5f, 34183.5f, 34213.5f, 34273.5f, 34303.5f, 34393.5f
+        };
+        for (float sx : floorSpikes) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { sx - 15.f, 90.f, sx + 15.f, 103.f } });
+        }
+        addSaw(33585.0f, 142.8f, 33.0f);
+        addSaw(33705.0f, 163.0f, 19.0f);
+        addSaw(33961.2f, 177.0f, 33.0f); // Sawblade inside lower tunnel!
+        addSaw(34105.2f, 375.0f, 33.0f); // Killer upper-roof sawblade #1!
+        addSaw(34131.2f, 305.0f, 19.0f); // Killer upper-roof sawblade #2!
+        addSaw(34321.2f, 361.4f, 33.0f);
+
+        SimState state{};
+        state.x = 33495.f;
+        state.y = 195.f;
+        state.mode = PlayerMode::Cube;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        float maxTunnelY = 0.f;
+        for (int step = 0; step < 180; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Deadlocked 95% Cube AI MUST take the lower tunnel and survive!");
+            if (state.x >= 33880.f && state.x <= 34050.f) {
+                maxTunnelY = std::max(maxTunnelY, state.y);
+            }
+            if (state.x >= 34360.f) break;
+        }
+        assert(maxTunnelY > 0.f && maxTunnelY < 280.f
+            && "Deadlocked 95% AI must stay in the LOWER tunnel and never jump onto the wy=300.8 trap roof!");
+        assert(state.x >= 34355.f);
+    }
+
+    std::cout << "[PASS] testDeadlocked3OrbChainAnd95LowerRouteV23\n";
 }
 
 } // namespace
@@ -1342,6 +1547,7 @@ int main() {
     testMemoryBrainAndMechanicsV2();
     testDeadlockedMiniWaveCubePortalAndSmartSolverV21();
     testAntiPortalSkipAndRobotGauntletV22();
-    std::cout << "All GD AutoPilot v2.2.0 core tests passed!\n";
+    testDeadlocked3OrbChainAnd95LowerRouteV23();
+    std::cout << "All GD AutoPilot v2.3.0 core tests passed!\n";
     return 0;
 }

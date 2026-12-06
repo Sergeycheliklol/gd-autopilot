@@ -486,7 +486,7 @@ PlanResult LivePlanner::plan(
         }
 
         m_nextFrontier.clear();
-        m_nextFrontier.reserve(m_frontier.size() * 4);
+        m_nextFrontier.reserve(m_frontier.size() * 5);
 
         for (auto const& parent : m_frontier) {
             bool const parentWave = (parent.state.mode == PlayerMode::Wave)
@@ -505,21 +505,26 @@ PlanResult LivePlanner::plan(
             bool allowTap4 = parentUfoOrSwing && (steps >= 2);
             bool allowRobotBoost4 = parentRobot && parent.state.robotBoosting
                 && parent.lastAction && (steps >= 3);
-            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && (steps >= 3)
+            bool allowOrbChain = !allowPulse4 && !allowTap4 && !allowRobotBoost4
+                && orbNear && (steps >= 2);
+            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
+                && (steps >= 3)
                 && !parent.lastAction
                 && !parentRobot
                 && isGroundedJumpMode(parent.state.mode)
-                && (parent.state.onGround || orbNear);
-            bool allowTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowGroundedDelayedTap && (steps >= 2)
+                && parent.state.onGround;
+            bool allowTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain && !allowGroundedDelayedTap
+                && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
-                    || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
-                    || orbNear);
+                    || (parentRobot && (parent.state.holding || parent.state.robotBoosting)));
 
             int const numActions = (allowPulse4 || allowRobotBoost4)
                 ? 4
                 : (allowTap4
                     ? ((steps == 2 && parent.lastAction) ? 3 : 4)
-                    : (allowGroundedDelayedTap ? 4 : (allowTap ? 3 : 2)));
+                    : (allowOrbChain
+                        ? (parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 5 : 4))
+                        : (allowGroundedDelayedTap ? 4 : (allowTap ? 3 : 2))));
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
@@ -562,9 +567,24 @@ PlanResult LivePlanner::plan(
                         else if (actionIdx == 1) input = true;
                         else if (actionIdx == 2) input = (s == 0);
                         else                     input = (s <= 1);
+                    } else if (allowOrbChain) {
+                        // Dedicated orb-chain action matrix: handles tight jump->orb and orb->orb
+                        // timings (Deadlocked 3%!) including rapid release-and-reclick and double-tap!
+                        if (!parent.lastAction) {
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s == 0);
+                            else if (actionIdx == 3) input = (s == 1);
+                            else                     input = (s == 0 || s == 2);
+                        } else {
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s == 1);
+                            else                     input = (s == 2);
+                        }
                     } else if (allowGroundedDelayedTap) {
-                        // Grounded/orb Cube/Robot/Ball/Spider 4-action set:
-                        // 0: F..F, 1: T..T (hold/boost), 2: T,F.. (immediate tap), 3: F,T,F (delayed tap!)
+                        // Grounded Cube/Ball/Spider 4-action set:
+                        // 0: F..F, 1: T..T (hold), 2: T,F.. (immediate tap), 3: F,T,F (delayed tap!)
                         if (actionIdx == 0)      input = false;
                         else if (actionIdx == 1) input = true;
                         else if (actionIdx == 2) input = (s == 0);
@@ -711,90 +731,131 @@ PlanResult LivePlanner::plan(
         m_pruned.clear();
         m_pruned.reserve(static_cast<size_t>(beamWidth));
 
-        bool const useEnvelopePruning = !m_nextFrontier.empty()
-            && (m_nextFrontier.front().state.mode == PlayerMode::Ship
-                || m_nextFrontier.front().state.mode == PlayerMode::Robot
-                || m_nextFrontier.front().state.mode == PlayerMode::UFO
-                || m_nextFrontier.front().state.mode == PlayerMode::Swing);
-
+        // Unified All-Mode Corridor-Stratified + Envelope Pruning (zero heap allocations):
+        // 1. Deduplicate 1 node per kinematic stateBucketKey across ALL modes so duplicate clones
+        //    on a trap roof (e.g. Deadlocked 95% upper roof) can NEVER crowd out the real lower route!
+        // 2. Keep top `coreCount` nodes by score.
+        // 3. Protect opposite `firstAction` (so neither hold=false nor hold=true is prematurely lost),
+        //    protect the highest-scoring representative of EVERY distinct 56u (altitude, gravity, mode)
+        //    corridor, and protect kinematic envelope extremes (min/max Y, min/max Vy, dive/climb)!
         BucketTable buckets{};
+        m_deduped.clear();
+        m_leftover.clear();
 
-        if (useEnvelopePruning) {
-            m_deduped.clear();
-            m_leftover.clear();
-
-            for (auto const& candidate : m_nextFrontier) {
-                int key = stateBucketKey(candidate);
-                if (buckets.incrementAndGet(key) == 1) {
-                    m_deduped.push_back(candidate);
-                } else {
-                    m_leftover.push_back(candidate);
-                }
-            }
-
-            if (static_cast<int>(m_deduped.size()) <= beamWidth) {
-                m_pruned.assign(m_deduped.begin(), m_deduped.end());
-                for (auto const& extra : m_leftover) {
-                    if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
-                    m_pruned.push_back(extra);
-                }
+        for (auto const& candidate : m_nextFrontier) {
+            int key = stateBucketKey(candidate);
+            if (buckets.incrementAndGet(key) == 1) {
+                m_deduped.push_back(candidate);
             } else {
-                int const reserveSlots = std::min(8, std::max(2, beamWidth / 3));
-                int const coreCount = std::max(1, beamWidth - reserveSlots);
-
-                for (int i = 0; i < coreCount; ++i) {
-                    m_pruned.push_back(m_deduped[static_cast<size_t>(i)]);
-                }
-
-                m_pickedScratch.assign(m_deduped.size(), 0);
-                auto pickExtreme = [&](auto&& scoreFn) {
-                    if (static_cast<int>(m_pruned.size()) >= beamWidth) return;
-                    size_t bestIdx = m_deduped.size();
-                    float bestVal = -1e30f;
-                    for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
-                        if (m_pickedScratch[i]) continue;
-                        float v = scoreFn(m_deduped[i]);
-                        if (v > bestVal) {
-                            bestVal = v;
-                            bestIdx = i;
-                        }
-                    }
-                    if (bestIdx < m_deduped.size()) {
-                        m_pickedScratch[bestIdx] = 1;
-                        m_pruned.push_back(m_deduped[bestIdx]);
-                    }
-                };
-
-                pickExtreme([](BeamNode const& n) { return -n.state.y; });
-                pickExtreme([](BeamNode const& n) { return n.state.y; });
-                pickExtreme([](BeamNode const& n) { return -n.state.vy; });
-                pickExtreme([](BeamNode const& n) { return n.state.vy; });
-                pickExtreme([](BeamNode const& n) { return -n.state.y - 0.15f * n.state.vy; });
-                pickExtreme([](BeamNode const& n) { return n.state.y + 0.15f * n.state.vy; });
-                pickExtreme([](BeamNode const& n) { return n.state.y - 0.15f * n.state.vy; });
-                pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; });
-
-                for (size_t i = static_cast<size_t>(coreCount);
-                     i < m_deduped.size() && static_cast<int>(m_pruned.size()) < beamWidth; ++i) {
-                    if (!m_pickedScratch[i]) {
-                        m_pruned.push_back(m_deduped[i]);
-                    }
-                }
+                m_leftover.push_back(candidate);
             }
-        } else {
-            m_leftover.clear();
-            for (auto const& candidate : m_nextFrontier) {
-                if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
-                int key = stateBucketKey(candidate);
-                if (buckets.incrementAndGet(key) <= 2) {
-                    m_pruned.push_back(candidate);
-                } else {
-                    m_leftover.push_back(candidate);
-                }
-            }
+        }
+
+        if (static_cast<int>(m_deduped.size()) <= beamWidth) {
+            m_pruned.assign(m_deduped.begin(), m_deduped.end());
             for (auto const& extra : m_leftover) {
                 if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
                 m_pruned.push_back(extra);
+            }
+        } else {
+            int const reserveSlots = std::min(12, std::max(4, (beamWidth * 3) / 8));
+            int const coreCount = std::max(1, beamWidth - reserveSlots);
+
+            m_pickedScratch.assign(m_deduped.size(), 0);
+            std::array<int, 64> seenBands{};
+            int seenBandCount = 0;
+
+            auto corridorBandKey = [](BeamNode const& n) noexcept -> int {
+                int yBand = static_cast<int>(std::floor(n.state.y / 56.f));
+                return (yBand << 4)
+                    | (n.state.upsideDown ? 8 : 0)
+                    | (static_cast<int>(n.state.mode) & 7);
+            };
+            auto hasSeenBand = [&](int bk) noexcept -> bool {
+                for (int b = 0; b < seenBandCount; ++b) {
+                    if (seenBands[static_cast<size_t>(b)] == bk) return true;
+                }
+                return false;
+            };
+            auto addSeenBand = [&](int bk) noexcept {
+                if (seenBandCount < 64 && !hasSeenBand(bk)) {
+                    seenBands[static_cast<size_t>(seenBandCount++)] = bk;
+                }
+            };
+
+            bool hasFirstFalse = false;
+            bool hasFirstTrue = false;
+            for (int i = 0; i < coreCount; ++i) {
+                m_pickedScratch[static_cast<size_t>(i)] = 1;
+                m_pruned.push_back(m_deduped[static_cast<size_t>(i)]);
+                addSeenBand(corridorBandKey(m_deduped[static_cast<size_t>(i)]));
+                if (m_deduped[static_cast<size_t>(i)].firstAction) hasFirstTrue = true;
+                else hasFirstFalse = true;
+            }
+
+            // Guarantee both firstAction decisions survive if viable paths exist for both.
+            if ((!hasFirstFalse || !hasFirstTrue) && static_cast<int>(m_pruned.size()) < beamWidth) {
+                bool const wantAction = !hasFirstTrue;
+                for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
+                    if (!m_pickedScratch[i] && m_deduped[i].firstAction == wantAction) {
+                        m_pickedScratch[i] = 1;
+                        m_pruned.push_back(m_deduped[i]);
+                        addSeenBand(corridorBandKey(m_deduped[i]));
+                        break;
+                    }
+                }
+            }
+
+            // Rescue best surviving path in every distinct 56u (altitude, gravity, mode) corridor!
+            int const maxCorridorRescues = std::min(6, std::max(2, reserveSlots / 2));
+            int corridorRescued = 0;
+            for (size_t i = static_cast<size_t>(coreCount);
+                 i < m_deduped.size()
+                 && corridorRescued < maxCorridorRescues
+                 && static_cast<int>(m_pruned.size()) < beamWidth;
+                 ++i) {
+                if (m_pickedScratch[i]) continue;
+                int bk = corridorBandKey(m_deduped[i]);
+                if (!hasSeenBand(bk)) {
+                    addSeenBand(bk);
+                    m_pickedScratch[i] = 1;
+                    m_pruned.push_back(m_deduped[i]);
+                    ++corridorRescued;
+                }
+            }
+
+            auto pickExtreme = [&](auto&& scoreFn) {
+                if (static_cast<int>(m_pruned.size()) >= beamWidth) return;
+                size_t bestIdx = m_deduped.size();
+                float bestVal = -1e30f;
+                for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
+                    if (m_pickedScratch[i]) continue;
+                    float v = scoreFn(m_deduped[i]);
+                    if (v > bestVal) {
+                        bestVal = v;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < m_deduped.size()) {
+                    m_pickedScratch[bestIdx] = 1;
+                    m_pruned.push_back(m_deduped[bestIdx]);
+                }
+            };
+
+            pickExtreme([](BeamNode const& n) { return -n.state.y; });
+            pickExtreme([](BeamNode const& n) { return n.state.y; });
+            pickExtreme([](BeamNode const& n) { return -n.state.vy; });
+            pickExtreme([](BeamNode const& n) { return n.state.vy; });
+            pickExtreme([](BeamNode const& n) { return -n.state.y - 0.15f * n.state.vy; });
+            pickExtreme([](BeamNode const& n) { return n.state.y + 0.15f * n.state.vy; });
+            pickExtreme([](BeamNode const& n) { return n.state.y - 0.15f * n.state.vy; });
+            pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; });
+
+            for (size_t i = static_cast<size_t>(coreCount);
+                 i < m_deduped.size() && static_cast<int>(m_pruned.size()) < beamWidth; ++i) {
+                if (!m_pickedScratch[i]) {
+                    m_pruned.push_back(m_deduped[i]);
+                }
             }
         }
 
