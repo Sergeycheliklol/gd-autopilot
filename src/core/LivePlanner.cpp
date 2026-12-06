@@ -46,13 +46,24 @@ struct BucketTable {
     }
 };
 
-inline int segmentStepsForMode(int depth, bool waveHighRate) noexcept {
+inline int segmentStepsForMode(int depth, bool waveHighRate, bool tightWaveOrShip) noexcept {
     if (waveHighRate) {
-        // 120Hz Wave planning (8.33ms/step = 3.9u at 3x normal, 7.8u at 3x mini):
-        // ultra-crisp near-term pivots + tight 2-step & 3-step zig-zag corridor tracking.
+        // 120Hz Wave planning: for 3x/4x or Mini Wave (Slaughterhouse, GRIEF, Tidal Wave, Sonic Wave,
+        // Cataclysm), cap at 2 steps (never 3 steps = 28.8u vertical leap at 4x Mini Wave!).
+        if (tightWaveOrShip) {
+            if (depth <= 4) return 1;
+            return 2;
+        }
         if (depth <= 3) return 1;
         if (depth <= 9) return 2;
         return 3;
+    }
+
+    // For Ship (Bloodbath, Cataclysm, Slaughterhouse, GRIEF, Acheron), cap at 2 steps so EVERY
+    // depth >= 2 retains exact 50% duty-cycle (T,F)/(F,T) straight-fly instead of skewed 67%/33%!
+    if (tightWaveOrShip) {
+        if (depth <= 1) return 1;
+        return 2;
     }
 
     // High near-term timing resolution (5.2u..10.4u) guarantees tight triple-spike windows (~17u)
@@ -162,8 +173,10 @@ bool LivePlanner::hasNearbyOrb(
     SimState const& state,
     std::span<WorldObject const> objects
 ) noexcept {
-    float minX = state.goingLeft ? (state.x - 115.f) : (state.x - 25.f);
-    float maxX = state.goingLeft ? (state.x + 25.f) : (state.x + 115.f);
+    // Dynamic speed-scaled orb window (~0.32s ahead -> 184u at 4x speed for Acu / LIMBO / Zodiac chains!).
+    float const ahead = std::max(115.f, PhysicsSim::horizontalSpeed(state) * 0.32f);
+    float minX = state.goingLeft ? (state.x - ahead) : (state.x - 25.f);
+    float maxX = state.goingLeft ? (state.x + 25.f) : (state.x + ahead);
     for (auto const& obj : objects) {
         if (!isOrbKind(obj.kind)) continue;
         if (obj.hitbox.maxX >= minX && obj.hitbox.minX <= maxX) {
@@ -361,7 +374,7 @@ float LivePlanner::evaluateNode(
     //    - Strongly avoid clicking proven fake/trap orbs!
     if (memory && !memory->empty()) {
         if (node.pathCount > 0) {
-            float backtrackPenaltyTotal = 0.f;
+            float maxBacktrackPenalty = 0.f;
             for (auto const& dz : memory->dangerZones) {
                 float const r2 = dz.radius * dz.radius;
                 for (uint8_t i = 0; i < node.pathCount; ++i) {
@@ -369,7 +382,13 @@ float LivePlanner::evaluateNode(
                     float dy = node.path[i].y - dz.y;
                     if (dx * dx + dy * dy < r2) {
                         if (dz.fromBacktrack) {
-                            backtrackPenaltyTotal += 4200.f + 450.f * static_cast<float>(std::min(dz.weight, 8));
+                            // Flat max penalty per path (NOT stacking across consecutive breadcrumbs):
+                            // - Real memory forks (LIMBO / Deadlocked 95% / Sonic Wave): clean alternate fork
+                            //   wins decisively by 4,600..6,700 pts!
+                            // - Single-corridor tunnels (Bloodbath / Slaughterhouse straight-fly): every path
+                            //   through the tunnel pays the same flat cost -> ZERO incentive to hug wall spikes!
+                            float p = 4600.f + 350.f * static_cast<float>(std::min(dz.weight, 6));
+                            if (p > maxBacktrackPenalty) maxBacktrackPenalty = p;
                         } else {
                             score -= 180.f * static_cast<float>(std::min(dz.weight, 8));
                         }
@@ -377,10 +396,7 @@ float LivePlanner::evaluateNode(
                     }
                 }
             }
-            // Cap backtrack corridor penalty below survival delta (20000) so an alive path still
-            // beats frame-1 suicide if all visible options are penalized, while any clean fork
-            // corridor wins effortlessly by >6000 pts!
-            score -= std::min(backtrackPenaltyTotal, 14000.f);
+            score -= maxBacktrackPenalty;
 
             float safeBonusTotal = 0.f;
             constexpr float kSafeWpRadius2 = 44.f * 44.f;
@@ -557,6 +573,11 @@ PlanResult LivePlanner::runBeamPass(
         || (hasDual && dualPartner->mode == PlayerMode::Wave)
         || band.hasWavePortalSoon
     );
+    bool const isShipMode = (currentState.mode == PlayerMode::Ship)
+        || (hasDual && dualPartner->mode == PlayerMode::Ship);
+    bool const tightWaveOrShip = waveHighRate
+        ? (currentState.mini || currentState.playerSpeed >= 1.25f || (hasDual && dualPartner->mini))
+        : isShipMode;
     float const baseSimDt = precision240Hz
         ? kFramePerfectDt
         : (waveHighRate ? kWaveSimDt : kSimDt);
@@ -608,7 +629,7 @@ PlanResult LivePlanner::runBeamPass(
             stepDt = spec.subDt;
             ticksPerSubstep = spec.ticksPerSubstep;
         } else {
-            steps = segmentStepsForMode(depth, waveHighRate);
+            steps = segmentStepsForMode(depth, waveHighRate, tightWaveOrShip);
             stepDt = baseSimDt;
             ticksPerSubstep = 1;
         }
@@ -700,12 +721,16 @@ PlanResult LivePlanner::runBeamPass(
             bool orbNear = hasNearbyOrb(parent.state, stepObjects)
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
 
-            // In 240Hz Precision mode at `steps == 4` (240Hz substeps depth 6..17 AND 120Hz depth 18..23),
-            // expose ALL 4 exact single-substep edge offsets so EVERY 240Hz/120Hz frame-perfect takeoff,
-            // orb click, Robot micro-hop release, and Wave pivot is sampled with ZERO blind spots!
+            // In 240Hz Precision mode at `steps == 4` (240Hz substeps depth 6..17 AND 120Hz depth 18..23):
+            // - For Ship & Wave: expose 120-CPS (T,F,T,F)/(F,T,F,T) laser straight-fly & 4x Mini-Wave
+            //   micro-spam alongside climbs, dives, half-pivots, and 1-tick edges!
+            // - For Cube/Robot/Ball/UFO/Spider: expose ALL 4 exact single-substep edge offsets!
             bool const useExact4TickEdges = precision240Hz && (steps == 4);
-            bool const allowRobotMicroHop = useExact4TickEdges && parentRobot && !parent.lastAction && parent.state.onGround;
-            bool const allowOrbReclick4 = useExact4TickEdges && parent.lastAction && orbNear;
+            bool const useExact4StraightFlySpam = useExact4TickEdges && (parentWave || parentShip);
+            bool const allowRobotMicroHop = useExact4TickEdges && !useExact4StraightFlySpam
+                && parentRobot && !parent.lastAction && parent.state.onGround;
+            bool const allowOrbReclick4 = useExact4TickEdges && !useExact4StraightFlySpam
+                && parent.lastAction && orbNear;
 
             bool allowPulse4 = !useExact4TickEdges && (parentWave || parentShip) && (steps >= 2);
             bool allowTap4 = !useExact4TickEdges && parentUfoOrSwing && (steps >= 2);
@@ -725,7 +750,9 @@ PlanResult LivePlanner::runBeamPass(
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting)));
 
             int numActions = 2;
-            if (useExact4TickEdges) {
+            if (useExact4StraightFlySpam) {
+                numActions = 6;
+            } else if (useExact4TickEdges) {
                 numActions = (allowRobotMicroHop || allowOrbReclick4) ? 6 : 5;
             } else if (allowPulse4 || allowRobotBoost4) {
                 numActions = 4;
@@ -744,7 +771,17 @@ PlanResult LivePlanner::runBeamPass(
 
                 for (int s = 0; s < steps; ++s) {
                     bool input = false;
-                    if (useExact4TickEdges) {
+                    if (useExact4StraightFlySpam) {
+                        // Extreme-Demon 240Hz straight-fly & 4x Mini-Wave micro-spam matrix:
+                        // 0: FFFF, 1: TTTT, 2: TFTF (120 CPS straight-fly/spam), 3: FTFT (opposite phase),
+                        // 4: smooth 2-tick half-pivot, 5: razor 1-tick edge!
+                        if (actionIdx == 0)      input = false;
+                        else if (actionIdx == 1) input = true;
+                        else if (actionIdx == 2) input = ((s % 2) == 0);
+                        else if (actionIdx == 3) input = ((s % 2) == 1);
+                        else if (actionIdx == 4) input = parent.lastAction ? (s < 2) : (s >= 2);
+                        else                     input = parent.lastAction ? (s < 1) : (s >= 1);
+                    } else if (useExact4TickEdges) {
                         if (!parent.lastAction) {
                             // Exact 1-tick rising-edge matrix across 4 consecutive 240Hz ticks:
                             // 0: FFFF, 1: TTTT (tick 0), 2: FTTT (tick 1), 3: FFTT (tick 2), 4: FFFT (tick 3)
@@ -886,6 +923,21 @@ PlanResult LivePlanner::runBeamPass(
                         }
                         if (!child.dualState.alive) {
                             child.state.alive = false;
+                        } else if (child.state.alive && child.state.mode == child.dualState.mode) {
+                            // Exact GD 2.2 GJBaseGameLayer::flipGravity symmetric-dual coupling:
+                            // when both Dual players share the same gamemode (Cataclysm Dual Ship,
+                            // Bloodbath, Zodiac, LIMBO), flipping one mirrors the partner to !flip!
+                            if (m.flippedGravity && !m2.flippedGravity
+                                && child.dualState.upsideDown == child.state.upsideDown) {
+                                child.dualState.upsideDown = !child.state.upsideDown;
+                                child.dualState.vy *= 0.5f;
+                                child.dualState.onGround = false;
+                            } else if (m2.flippedGravity && !m.flippedGravity
+                                && child.state.upsideDown == child.dualState.upsideDown) {
+                                child.state.upsideDown = !child.dualState.upsideDown;
+                                child.state.vy *= 0.5f;
+                                child.state.onGround = false;
+                            }
                         }
                     }
 
@@ -1314,13 +1366,15 @@ PlanResult LivePlanner::plan(
         band, useSpatialSlice, false
     );
 
-    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect Rescue):
-    // Runs ONLY when Pass 1 couldn't survive cleanly (e.g. a 200/240 FPS 1-tick frame-perfect fell
-    // between 60Hz steps or was squeezed shut by 0.5u padding), saw a fatal pit-fall, or hit razor-thin
-    // (< 1.2u) clearance. Zero overhead during normal gameplay!
+    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect & Straight-Fly/Spam Rescue):
+    // Runs ONLY when Pass 1 couldn't survive cleanly, saw a fatal pit-fall, or hit tight clearance
+    // (< 3.5u in Ship/Wave for Bloodbath/Slaughterhouse/GRIEF/Tidal Wave, < 1.2u in other modes).
+    bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
+        || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
+    float const tightClrThresh = isShipOrWave ? 3.5f : 1.2f;
     bool const needPrecision240Hz = !pass1.survivedHorizon
         || pass1.fallDoomed
-        || (pass1.minClearance < 1.2f);
+        || (pass1.minClearance < tightClrThresh);
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
@@ -1335,11 +1389,14 @@ PlanResult LivePlanner::plan(
         if (p2Clean && !p1Clean) {
             pickPass2 = true;
         } else if (p2Clean && p1Clean) {
-            // Only replace an already clean, padded full-horizon Pass 1 if Pass 2 matched its
-            // horizon coverage AND achieved a genuinely higher score (never let a shorter horizon
-            // trade a real route for an empty-sky shortcut!).
+            // Only replace an already clean, padded Pass 1 if Pass 2 matched its horizon and beat
+            // its score, OR opened substantially cleaner straight-fly/mini-wave clearance!
             if (pass2.survivedSeconds >= pass1.survivedSeconds - 0.05f
                 && pass2.score > pass1.score + 25.f) {
+                pickPass2 = true;
+            } else if (isShipOrWave
+                && pass2.survivedSeconds >= pass1.survivedSeconds - 0.15f
+                && pass2.minClearance > pass1.minClearance + 0.8f) {
                 pickPass2 = true;
             }
         } else if (!p2Clean && !p1Clean) {

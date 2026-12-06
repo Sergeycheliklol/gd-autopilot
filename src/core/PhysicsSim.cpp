@@ -981,6 +981,7 @@ StepMetrics PhysicsSim::step(
                     // Propel in OLD gravity direction FIRST (launches toward opposite surface!), THEN flip!
                     state.vy = 0.8f * kPadBaseVel * vehicleScale * padModeScale * gSign;
                     state.upsideDown = !state.upsideDown;
+                    metrics.flippedGravity = true;
                 } else if (obj.kind == ObjectKind::SpiderPad) {
                     if (state.upsideDown != obj.facingDown) {
                         state.upsideDown = !state.upsideDown;
@@ -1063,14 +1064,18 @@ StepMetrics PhysicsSim::step(
                         break;
                     }
                     case ObjectKind::BlueOrb: {
-                        // Exact GD 2.2: set vy in OLD gravity direction FIRST (launches toward ceiling!), THEN flip!
-                        state.vy = yJump * 0.8f * orbModeScale * gSign;
+                        // Exact GD 2.2 PlayerObject::ringJump + flipGravity:
+                        // Sets vy = 0.8 * yJump * oldGravSign, THEN calls flipGravity(!upsideDown)
+                        // which halves m_yVelocity *= 0.5 -> exact net launch = 0.4 * yJump * oldGravSign!
+                        state.vy = yJump * 0.4f * orbModeScale * gSign;
                         state.upsideDown = !state.upsideDown;
+                        metrics.flippedGravity = true;
                         break;
                     }
                     case ObjectKind::GreenOrb: {
-                        // Exact GD 2.2: flip gravity FIRST, THEN jump in NEW gravity direction!
+                        // Exact GD 2.2: calls flipGravity FIRST, THEN sets vy in NEW gravity direction!
                         state.upsideDown = !state.upsideDown;
+                        metrics.flippedGravity = true;
                         float const ng = state.upsideDown ? -1.f : 1.f;
                         float mod = (state.mode == PlayerMode::Ship) ? 0.7f : 1.0f;
                         state.vy = yJump * mod * orbModeScale * ng;
@@ -1103,6 +1108,7 @@ StepMetrics PhysicsSim::step(
                     }
                     case ObjectKind::GravityDashOrb: {
                         state.upsideDown = !state.upsideDown;
+                        metrics.flippedGravity = true;
                         state.isDashing = true;
                         state.dashAngleRad = -obj.rotationDeg * kDegToRad;
                         state.dashSpeed = vx;
@@ -1250,13 +1256,30 @@ StepMetrics PhysicsSim::step(
                         setBoundedMode(PlayerMode::Swing, 300.f);
                         break;
                     case ObjectKind::PortalGravityNormal:
-                        state.upsideDown = false;
+                        if (state.upsideDown) {
+                            // Exact GD 2.2 PlayerObject::flipGravity: halves m_yVelocity and clears onGround!
+                            state.upsideDown = false;
+                            state.vy *= 0.5f;
+                            state.onGround = false;
+                            landedThisStep = false;
+                            metrics.flippedGravity = true;
+                        }
                         break;
                     case ObjectKind::PortalGravityInverse:
-                        state.upsideDown = true;
+                        if (!state.upsideDown) {
+                            state.upsideDown = true;
+                            state.vy *= 0.5f;
+                            state.onGround = false;
+                            landedThisStep = false;
+                            metrics.flippedGravity = true;
+                        }
                         break;
                     case ObjectKind::PortalGravityToggle:
                         state.upsideDown = !state.upsideDown;
+                        state.vy *= 0.5f;
+                        state.onGround = false;
+                        landedThisStep = false;
+                        metrics.flippedGravity = true;
                         break;
                     case ObjectKind::PortalMini:
                         state.mini = true;

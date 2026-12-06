@@ -142,7 +142,8 @@ void testCubeUsesOrbsPadsAndDash() {
         st.upsideDown = false;
         ActivatedSet act{};
         PhysicsSim::step(st, true, 1.f / 60.f, objs, act, 0.f);
-        assert(act.contains(301) && st.upsideDown && st.vy > 300.f && "Blue Orb must launch UPWARD into inverted gravity!");
+        assert(act.contains(301) && st.upsideDown && st.vy > 190.f && st.vy < 300.f
+            && "Blue Orb must launch UPWARD into inverted gravity with exact GD 0.4x (0.8 * 0.5) flipGravity velocity!");
 
         std::vector<WorldObject> padObjs;
         WorldObject gpad{ 302, ObjectKind::GravityPad, { 90.f, kGroundFloorY, 120.f, kGroundFloorY + 8.f } };
@@ -1957,6 +1958,267 @@ void testFramePerfect240HzAndFallVisionV25() {
     std::cout << "[PASS] testFramePerfect240HzAndFallVisionV25\n";
 }
 
+void testExtremeDemonsV26() {
+    // 1. Bloodbath / Cataclysm / Acheron: Exact GD flipGravity (vy *= 0.5f) + 3x Ship 1.25-Block
+    //    Straight-Fly with Dual Gravity-Portal Flips (simulated at exact 240Hz)!
+    {
+        // 1a. Verify exact GD 2.2 PlayerObject::flipGravity halves vy and clears onGround!
+        std::vector<WorldObject> gpObjs;
+        gpObjs.push_back(WorldObject{ 7001, ObjectKind::PortalGravityInverse, { 100.f, 150.f, 130.f, 250.f } });
+        SimState gp{};
+        gp.x = 110.f;
+        gp.y = 200.f;
+        gp.vy = 400.f;
+        gp.mode = PlayerMode::Ship;
+        gp.upsideDown = false;
+        gp.onGround = true;
+        ActivatedSet gpAct{};
+        StepMetrics gm = PhysicsSim::step(gp, false, 1.f / 240.f, gpObjs, gpAct, 0.f);
+        assert(gm.flippedGravity && gp.upsideDown && !gp.onGround
+            && gp.vy > 170.f && gp.vy < 225.f
+            && "Gravity Portal MUST halve vertical velocity (exact GD flipGravity)!");
+
+        // 1b. Bloodbath / Slaughterhouse 3x Ship ultra-tight 38u straight-fly + 2 gravity flips!
+        std::vector<WorldObject> objs;
+        int id = 7100;
+        for (float x = 140.f; x < 760.f; x += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, kGroundFloorY, x + 30.f, 206.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, 244.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        int const invId = id++;
+        int const normId = id++;
+        objs.push_back(WorldObject{ invId, ObjectKind::PortalGravityInverse, { 340.f, 190.f, 368.f, 260.f } });
+        objs.push_back(WorldObject{ normId, ObjectKind::PortalGravityNormal, { 550.f, 190.f, 578.f, 260.f } });
+
+        SimState ship{};
+        ship.x = 40.f;
+        ship.y = 225.f;
+        ship.mode = PlayerMode::Ship;
+        ship.playerSpeed = 1.3f; // 3x Bloodbath speed (468 u/s)!
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.25f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt240 = 1.f / 240.f;
+        for (int tick = 0; tick < 420; ++tick) {
+            auto plan = planner.plan(ship, objs, {}, cfg);
+            PhysicsSim::step(ship, plan.holdButton, dt240, objs, act, 0.f);
+            assert(ship.alive && "3x Ship AI must laser straight-fly Bloodbath-tight 38u gap through gravity portals!");
+            if (ship.x > 760.f) break;
+        }
+        assert(act.contains(invId) && act.contains(normId) && !ship.upsideDown && ship.x > 755.f);
+    }
+
+    // 2. Slaughterhouse / GRIEF / Tidal Wave / Sonic Wave:
+    //    4x Ultra-Tight Mini-Wave (24u spam gap at +-1152 u/s!) -> Size Portal (Regular Wave)!
+    {
+        std::vector<WorldObject> objs;
+        int id = 7200;
+        for (float x = 140.f; x < 440.f; x += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, 213.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 237.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        int const regPortalId = id++;
+        objs.push_back(WorldObject{ regPortalId, ObjectKind::PortalRegular, { 445.f, 185.f, 475.f, 265.f } });
+        // Post-size-portal wider 54u 4x Regular Wave corridor
+        for (float x = 480.f; x < 720.f; x += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, 198.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 252.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+
+        SimState wave{};
+        wave.x = 60.f;
+        wave.y = 225.f;
+        wave.mode = PlayerMode::Wave;
+        wave.mini = true;
+        wave.playerSpeed = 1.6f; // 4x Tidal Wave / GRIEF speed (576 u/s, +-1152 u/s vertical)!
+        wave.hasCeiling = true;
+        wave.floorY = kGroundFloorY;
+        wave.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 0.85f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt240 = 1.f / 240.f;
+        for (int tick = 0; tick < 320; ++tick) {
+            auto plan = planner.plan(wave, objs, {}, cfg);
+            PhysicsSim::step(wave, plan.holdButton, dt240, objs, act, 0.f);
+            assert(wave.alive && "4x Mini-Wave AI MUST thread 24u Slaughterhouse/Tidal Wave spam corridor!");
+            if (wave.x > 720.f) break;
+        }
+        assert(act.contains(regPortalId) && !wave.mini && wave.x > 715.f);
+    }
+
+    // 3. Acu / Zodiac / Acheron: 3x High-Speed Rapid Orb Chain (Yellow -> Blue -> Green -> Dash)!
+    {
+        std::vector<WorldObject> objs;
+        int id = 7300;
+        // Entry platform [0..140, top=120]
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 0.f, kGroundFloorY, 140.f, 120.f } });
+        // Huge floor spike pit [140..790]
+        for (float sx = 140.f; sx < 790.f; sx += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { sx + 2.f, kGroundFloorY, sx + 28.f, kGroundFloorY + 20.f } });
+        }
+        int const yOrbId = id++;
+        int const gOrbId = id++;
+        int const dOrbId = id++;
+        objs.push_back(WorldObject{ yOrbId, ObjectKind::YellowOrb, { 205.f - 20.f, 165.f - 20.f, 205.f + 20.f, 165.f + 20.f } });
+        objs.push_back(WorldObject{ gOrbId, ObjectKind::PinkOrb,   { 395.f - 20.f, 175.f - 20.f, 395.f + 20.f, 175.f + 20.f } });
+        objs.push_back(WorldObject{ dOrbId, ObjectKind::DashOrb,   { 545.f - 22.f, 215.f - 22.f, 545.f + 22.f, 215.f + 22.f } });
+        // Safe exit landing platform [795..1050, top=180]
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 795.f, kGroundFloorY, 1050.f, 180.f } });
+
+        SimState cube{};
+        cube.x = 30.f;
+        cube.y = 135.f;
+        cube.mode = PlayerMode::Cube;
+        cube.playerSpeed = 1.3f; // 3x Acu / Zodiac flow speed (468 u/s)!
+        cube.floorY = kGroundFloorY;
+        cube.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 140; ++step) {
+            auto plan = planner.plan(cube, objs, {}, cfg);
+            PhysicsSim::step(cube, plan.holdButton, dt, objs, act, 0.f);
+            assert(cube.alive && "3x Cube AI must cleanly execute Acu/Zodiac-style rapid orb+dash chain!");
+            if (cube.x > 880.f) break;
+        }
+        assert(act.contains(yOrbId) && act.contains(gOrbId) && act.contains(dOrbId) && cube.x > 870.f);
+    }
+
+    // 4. LIMBO 3-Way Memory Fork + Bloodbath Single-Corridor Anti-Wall-Hugging:
+    {
+        // 4a. LIMBO 3-Way Memory Fork: Upper & Middle are memorized dead-ends -> AI takes Lower!
+        std::vector<WorldObject> forkObjs;
+        int id = 7400;
+        for (float x = 180.f; x < 780.f; x += 30.f) {
+            forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 370.f, x + 30.f, 390.f } });
+            forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 275.f, x + 30.f, 295.f } });
+            forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 180.f, x + 30.f, 200.f } });
+            forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 90.f,  x + 30.f, 105.f } });
+        }
+        forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { 750.f, 295.f, 780.f, 370.f } });
+        forkObjs.push_back(WorldObject{ id++, ObjectKind::Solid, { 750.f, 200.f, 780.f, 275.f } });
+
+        LevelMemory limboMem;
+        std::vector<Vec2> upperDead = { { 120.f, 330.f }, { 220.f, 330.f }, { 340.f, 330.f }, { 460.f, 330.f } };
+        std::vector<Vec2> midDead = { { 120.f, 238.f }, { 220.f, 238.f }, { 340.f, 238.f }, { 460.f, 238.f } };
+        limboMem.recordDoomedPath(upperDead, 30.f, 520.f, 330.f);
+        limboMem.recordDoomedPath(midDead, 30.f, 520.f, 238.f);
+
+        SimState ship{};
+        ship.x = 0.f;
+        ship.y = 240.f;
+        ship.mode = PlayerMode::Ship;
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.0f;
+        cfg.beamWidth = 32;
+        ActivatedSet act{};
+        MemorySlice slice;
+        for (int step = 0; step < 165; ++step) {
+            limboMem.queryWindow(ship.x - 100.f, ship.x + 420.f, slice);
+            auto plan = planner.plan(ship, forkObjs, {}, cfg, nullptr, &slice);
+            PhysicsSim::step(ship, plan.holdButton, 1.f / 60.f, forkObjs, act, 0.f);
+            assert(ship.alive && "LIMBO 3-way memory Ship must dive into the 3rd unblocked corridor!");
+            if (ship.x > 790.f) break;
+        }
+        assert(ship.x > 785.f && ship.y < 185.f && "LIMBO AI must take the 3rd secret corridor!");
+
+        // 4b. Bloodbath Single-Corridor Anti-Poisoning:
+        //     Tight 44u single corridor poisoned down its centerline by backtrack breadcrumbs!
+        //     Flat non-stacking backtrack penalty must keep Ship centered instead of hugging wall spikes!
+        std::vector<WorldObject> bbObjs;
+        for (float x = 120.f; x < 720.f; x += 30.f) {
+            bbObjs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, kGroundFloorY, x + 30.f, 203.f } });
+            bbObjs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, 247.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        LevelMemory bbMem;
+        std::vector<Vec2> bbCrumbs;
+        for (float cx = 180.f; cx <= 640.f; cx += 65.f) bbCrumbs.push_back({ cx, 225.f });
+        bbMem.recordDoomedPath(bbCrumbs, 100.f, 650.f, 225.f);
+
+        SimState bbShip{};
+        bbShip.x = 40.f;
+        bbShip.y = 225.f;
+        bbShip.mode = PlayerMode::Ship;
+        bbShip.playerSpeed = 1.3f;
+        bbShip.hasCeiling = true;
+        bbShip.floorY = kGroundFloorY;
+        bbShip.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner bbPlanner;
+        ActivatedSet bbAct{};
+        for (int tick = 0; tick < 360; ++tick) {
+            bbMem.queryWindow(bbShip.x - 100.f, bbShip.x + 500.f, slice);
+            auto plan = bbPlanner.plan(bbShip, bbObjs, {}, cfg, nullptr, &slice);
+            PhysicsSim::step(bbShip, plan.holdButton, 1.f / 240.f, bbObjs, bbAct, 0.f);
+            assert(bbShip.alive && "Bloodbath single-corridor Ship must NOT swerve into walls due to backtrack memory!");
+            if (bbShip.x > 720.f) break;
+        }
+        assert(bbShip.x > 715.f);
+    }
+
+    // 5. Cataclysm / Zodiac / Tidal Wave: Symmetric Dual Ship Gravity-Portal Coupling!
+    {
+        std::vector<WorldObject> objs;
+        int id = 7500;
+        for (float x = 150.f; x < 600.f; x += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, kGroundFloorY, x + 30.f, 130.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, 350.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        // P1 hits Inverse Gravity Portal at (240, 190) -> exact GD coupling mirrors P2 to Normal Gravity!
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalGravityInverse, { 240.f, 160.f, 268.f, 220.f } });
+
+        SimState p1{};
+        p1.x = 60.f; p1.y = 190.f; p1.mode = PlayerMode::Ship; p1.upsideDown = false;
+        p1.hasCeiling = true; p1.floorY = kGroundFloorY; p1.ceilingY = kGroundFloorY + 300.f;
+
+        SimState p2{};
+        p2.x = 60.f; p2.y = 290.f; p2.mode = PlayerMode::Ship; p2.upsideDown = true;
+        p2.hasCeiling = true; p2.floorY = kGroundFloorY; p2.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.2f;
+        cfg.beamWidth = 32;
+        ActivatedSet a1{}, a2{};
+        for (int step = 0; step < 105; ++step) {
+            auto plan = planner.plan(p1, objs, {}, cfg, &p2);
+            StepMetrics m1 = PhysicsSim::step(p1, plan.holdButton, 1.f / 60.f, objs, a1, 0.f);
+            StepMetrics m2 = PhysicsSim::step(p2, plan.holdButton, 1.f / 60.f, objs, a2, 0.f);
+            if (m1.flippedGravity && !m2.flippedGravity && p2.upsideDown == p1.upsideDown) {
+                p2.upsideDown = !p1.upsideDown;
+                p2.vy *= 0.5f;
+            }
+            assert(p1.alive && p2.alive && "Symmetric Dual Ship AI must stay alive through coupled gravity flip!");
+            if (p1.x > 580.f) break;
+        }
+        assert(p1.upsideDown && !p2.upsideDown && p1.x > 575.f);
+    }
+
+    std::cout << "[PASS] testExtremeDemonsV26\n";
+}
+
 } // namespace
 
 int main() {
@@ -1977,6 +2239,7 @@ int main() {
     testDeadlocked3OrbChainAnd95LowerRouteV23();
     testToE277AndCustomLevelMechanicsV24();
     testFramePerfect240HzAndFallVisionV25();
-    std::cout << "All GD AutoPilot v2.5.0 core tests passed!\n";
+    testExtremeDemonsV26();
+    std::cout << "All GD AutoPilot v2.6.0 core tests passed!\n";
     return 0;
 }

@@ -99,16 +99,18 @@ void LevelMemory::recordDoomedPath(
     float doomedX,
     float doomedY
 ) {
-    // Stamp the doomed checkpoint with corridor-covering radius (auto-healed if later conquered!).
-    upsertDangerZone(doomedX, doomedY, 42.f, 4, true);
+    // Stamp the doomed checkpoint with lane-accurate radius (28-30u covers the bad fork without
+    // poisoning adjacent tight corridors in Extreme Demons like Bloodbath / Slaughterhouse!).
+    upsertDangerZone(doomedX, doomedY, 30.f, 4, true);
 
-    // Backpropagate along breadcrumbs from parent fork -> doomed CP, leaving 60u buffer past forkX.
-    float const startMarkX = forkX + 60.f;
+    // Backpropagate up to 520u before doomedX (still reaches the fork in LIMBO/Deadlocked without
+    // poisoning 1000u+ of an earlier single-corridor straight-fly tunnel!).
+    float const startMarkX = std::max(forkX + 60.f, doomedX - 520.f);
     float lastMarkedX = -1e9f;
     for (auto const& pt : breadcrumbs) {
         if (pt.x < startMarkX || pt.x > doomedX + 30.f) continue;
-        if (pt.x - lastMarkedX < 60.f) continue;
-        upsertDangerZone(pt.x, pt.y, 40.f, 4, true);
+        if (pt.x - lastMarkedX < 65.f) continue;
+        upsertDangerZone(pt.x, pt.y, 28.f, 4, true);
         lastMarkedX = pt.x;
     }
 
@@ -119,7 +121,7 @@ void LevelMemory::recordDoomedPath(
             if (!dz.fromBacktrack) continue;
             float dx = wp.x - dz.x;
             float dy = wp.y - dz.y;
-            if (dx * dx + dy * dy < 30.f * 30.f) return true;
+            if (dx * dx + dy * dy < 28.f * 28.f) return true;
         }
         return false;
     });
@@ -197,7 +199,7 @@ void LevelMemory::exonerateTrapOrbsNear(float deathX, float deathY) {
         float dx = deathX - t.x;
         float dy = std::abs(deathY - t.y);
         // Died shortly AFTER passing a suspected trap orb without clicking it -> orb was required!
-        return (dx >= -25.f && dx <= 190.f && dy <= 160.f);
+        return (dx >= -35.f && dx <= 240.f && dy <= 190.f);
     });
     if (m_trapOrbs.size() != before) {
         m_dirty = true;

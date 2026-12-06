@@ -173,18 +173,22 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     int baseInterval = std::max(120, static_cast<int>(config.checkpointIntervalSec * kProgressPerSecond));
     float minDist = 130.f;
 
-    // Fast 3x Wave sections cover huge ground quickly; lock in safe checkpoints more frequently.
+    // Fast 3x/4x Wave and steady Ship sections cover huge ground quickly; lock in safe checkpoints
+    // more frequently (crucial for Zodiac, Tidal Wave, Bloodbath, Slaughterhouse, Sonic Wave!).
     if (mode == PlayerMode::Wave) {
+        baseInterval = std::min(baseInterval, static_cast<int>(0.45f * kProgressPerSecond));
+        minDist = 100.f;
+    } else if (mode == PlayerMode::Ship) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
-        minDist = 110.f;
+        minDist = 105.f;
     }
 
     // Smart adaptive micro-checkpoint: if we just pushed past our previous hardest spot
     // (after dying earlier), lock in progress much sooner so we don't lose hard-won gains!
-    bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 40.f);
+    bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 35.f);
     if (clearedHardSection) {
-        baseInterval = std::min(baseInterval, static_cast<int>(0.36f * kProgressPerSecond));
-        minDist = 75.f;
+        baseInterval = std::min(baseInterval, static_cast<int>(0.32f * kProgressPerSecond));
+        minDist = 70.f;
     }
 
     int elapsed = currentProgress - top.tick;
@@ -192,12 +196,10 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     if (std::abs(playerX - top.x) < minDist) return false;
 
     // Never place checkpoints mid-hold in grounded/tap modes (prevents cutting Robot/Cube/UFO jumps).
-    // Wave has zero vertical inertia, so placing a checkpoint while climbing is safe when stable.
-    if (isHolding && mode != PlayerMode::Wave) {
-        bool continuousHoldMode = (mode == PlayerMode::Ship);
-        if (!continuousHoldMode || elapsed < static_cast<int>(baseInterval * 3.0f)) {
-            return false;
-        }
+    // Wave has zero vertical inertia, and Ship straight-fly pulses continuously at 50% duty cycle,
+    // so both can safely place checkpoints while holding once stable!
+    if (isHolding && mode != PlayerMode::Wave && mode != PlayerMode::Ship) {
+        return false;
     }
 
     // Do not drop a checkpoint while still inside an active exploratory trial window.
@@ -603,8 +605,8 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     // Offset k relative to when Solver actually started so Phase A covers all cases cleanly!
     int const sk = std::max(0, k - node.liveRecoveryUsed);
 
-    // Gamemode-aware Phase A sweeps (true 240Hz ±2/±4/±6/±8 micro-precision FIRST in EVERY mode!).
-    if (isWaveMode && sk <= 15) {
+    // Gamemode-aware Phase A sweeps (true 240Hz ±2/±4/±6/±8 micro-precision + 120-CPS straight-fly/spam!).
+    if (isWaveMode && sk <= 17) {
         node.strategyName = "Wave 240Hz";
         auto applyZigZag = [&](int ws, int we, int period, int phase) {
             clearWindow(trial, ws, we);
@@ -614,7 +616,8 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             }
         };
         if (lastIdx >= 0 && sk <= 7) {
-            // Exact 240Hz single-tick release/press edge refinement for Wave frame-perfects (Ashley Wave Trials!)
+            // Exact 240Hz single-tick release/press edge refinement for Wave frame-perfects
+            // (Slaughterhouse, GRIEF, Tidal Wave, Sonic Wave, Cataclysm!)
             auto& iv = trial[lastIdx];
             switch (sk) {
                 case 0: applyDeltaToTarget(iv, -2, 1); node.lastShiftDelta = -2; node.lastShiftTarget = 1; break;
@@ -628,48 +631,50 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 default: break;
             }
         } else {
-            node.strategyName = "Wave sweep";
+            node.strategyName = "Wave spam";
             int const wsk = (lastIdx >= 0) ? (sk - 8) : sk;
             switch (wsk) {
                 case 0:
                     invertWindow(trial, std::max(node.tick, anchorTick - 24), anchorTick + 8);
                     break;
                 case 1:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 52), anchorTick + 10);
+                    // 120-CPS ultra-tight 240Hz Mini-Wave spam (Slaughterhouse / GRIEF / Tidal Wave!)
+                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, 4, 0);
                     break;
                 case 2:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 96), std::max(node.tick, anchorTick - 20));
+                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, 4, 2);
                     break;
                 case 3:
-                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 0);
+                    // 80-CPS & 60-CPS crisp Mini-Wave spam
+                    applyZigZag(std::max(node.tick, anchorTick - 128), anchorTick + 8, 6, 0);
                     break;
                 case 4:
-                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 8);
+                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 8, 0);
                     break;
                 case 5:
-                    applyZigZag(std::max(node.tick, anchorTick - 120), anchorTick + 8, 12, 0);
+                    invertWindow(trial, std::max(node.tick, anchorTick - 52), anchorTick + 10);
                     break;
                 case 6:
-                    applyZigZag(std::max(node.tick, anchorTick - 168), anchorTick + 8, 24, 0);
+                    invertWindow(trial, std::max(node.tick, anchorTick - 96), std::max(node.tick, anchorTick - 20));
                     break;
                 case 7:
-                    trial.push_back({ std::max(node.tick, anchorTick - 108), anchorTick + 14 });
+                    applyZigZag(std::max(node.tick, anchorTick - 144), anchorTick + 8, 12, 0);
                     break;
                 case 8:
-                    clearWindow(trial, std::max(node.tick, anchorTick - 108), anchorTick + 14);
+                    applyZigZag(std::max(node.tick, anchorTick - 152), anchorTick + 8, 16, 0);
                     break;
                 case 9:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 10);
+                    trial.push_back({ std::max(node.tick, anchorTick - 108), anchorTick + 14 });
                     break;
                 case 10:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 220), std::max(node.tick, anchorTick - 56));
+                    clearWindow(trial, std::max(node.tick, anchorTick - 108), anchorTick + 14);
                     break;
                 default:
-                    applyZigZag(std::max(node.tick, anchorTick - 200), anchorTick + 8, 32, 0);
+                    invertWindow(trial, std::max(node.tick, anchorTick - 180), anchorTick + 10);
                     break;
             }
         }
-    } else if ((isShipMode || isSwingMode) && sk <= 13) {
+    } else if ((isShipMode || isSwingMode) && sk <= 15) {
         if (lastIdx >= 0 && sk <= 3) {
             // Exact 240Hz micro-edge trim for Ship straight-fly & Swing frame-perfect flips!
             node.strategyName = isSwingMode ? "Swing 240Hz" : "Ship 240Hz";
@@ -687,8 +692,14 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 node.lastShiftTarget = tgt;
             }
         } else {
-            node.strategyName = isSwingMode ? "Swing sweep" : "Ship sweep";
+            node.strategyName = isSwingMode ? "Swing sweep" : "Ship straight-fly";
             int const ssk = (lastIdx >= 0) ? (sk - 4) : sk;
+            auto applyDutyPulse = [&](int ws, int we, int period, int onTicks, int phase) {
+                clearWindow(trial, ws, we);
+                for (int t = ws + phase; t < we; t += period) {
+                    trial.push_back({ t, std::min(we, t + onTicks) });
+                }
+            };
             if (isSwingMode && ssk >= 3 && ssk <= 6) {
                 int lead = (ssk == 3) ? 44 : ((ssk == 4) ? 88 : ((ssk == 5) ? 136 : 168));
                 int s = std::max(node.tick, anchorTick - lead);
@@ -701,39 +712,40 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             } else {
                 switch (ssk) {
                     case 0:
-                        invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
+                        // Laser-flat 120-CPS 240Hz straight-fly (Bloodbath / Slaughterhouse / GRIEF!)
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 4, 2, 0);
                         break;
                     case 1:
-                        invertWindow(trial, std::max(node.tick, anchorTick - 148), anchorTick + 14);
+                        // Gentle climb 67% duty micro-pulse
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 6, 4, 0);
                         break;
                     case 2:
-                        invertWindow(trial, std::max(node.tick, anchorTick - 228), std::max(node.tick, anchorTick - 56));
+                        // Gentle dive 33% duty micro-pulse
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 6, 2, 0);
                         break;
                     case 3:
-                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                        for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 24) {
-                            trial.push_back({ t, t + 12 });
-                        }
+                        // 80-CPS straight-fly (period=6, hold=3)
+                        applyDutyPulse(std::max(node.tick, anchorTick - 184), anchorTick + 12, 6, 3, 0);
                         break;
                     case 4:
-                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                        for (int t = std::max(node.tick, anchorTick - 180); t < anchorTick; t += 24) {
-                            trial.push_back({ t, t + 12 });
-                        }
+                        invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
                         break;
                     case 5:
-                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                        for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 40) {
-                            trial.push_back({ t, t + 20 });
-                        }
+                        invertWindow(trial, std::max(node.tick, anchorTick - 148), anchorTick + 14);
                         break;
                     case 6:
-                        trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 20 });
+                        invertWindow(trial, std::max(node.tick, anchorTick - 228), std::max(node.tick, anchorTick - 56));
                         break;
                     case 7:
-                        clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 20);
+                        applyDutyPulse(std::max(node.tick, anchorTick - 192), anchorTick + 12, 12, 6, 0);
                         break;
                     case 8:
+                        trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 20 });
+                        break;
+                    case 9:
+                        clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 20);
+                        break;
+                    case 10:
                         invertWindow(trial, std::max(node.tick, anchorTick - 310), std::max(node.tick, anchorTick - 110));
                         break;
                     default:

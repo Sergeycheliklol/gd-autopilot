@@ -46,6 +46,7 @@ struct StepMetrics {
     bool hitOrbOrPad = false;
     bool landed = false;
     bool jumped = false;
+    bool flippedGravity = false;
     bool enteredDualPortal = false;
     bool exitedDualPortal = false;
 };

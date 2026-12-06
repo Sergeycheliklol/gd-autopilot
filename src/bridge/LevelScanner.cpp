@@ -439,11 +439,12 @@ void LevelScanner::appendDynamicIfLive(
         return;
     }
 
-    // Ultra-fast direct-field pre-rejection (avoids virtual getObjectRect on 95%+ of dynamic objects!).
+    // Ultra-fast direct-field pre-rejection (avoids virtual getObjectRect on 95%+ of dynamic objects;
+    // 360u margin safely retains huge scaled sawblades/lasers in Extreme Demons like Zodiac & Tidal Wave!).
     if (!entry.isLineTrigger) {
         float const px = static_cast<float>(obj->m_positionX);
         float const py = static_cast<float>(obj->m_positionY);
-        if (px < minX - 240.f || px > maxX + 240.f || py < minY - 240.f || py > maxY + 240.f) {
+        if (px < minX - 360.f || px > maxX + 360.f || py < minY - 360.f || py > maxY + 360.f) {
             return;
         }
     }

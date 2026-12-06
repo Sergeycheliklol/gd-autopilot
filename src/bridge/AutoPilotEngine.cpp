@@ -1067,11 +1067,11 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
-    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.27s ago
-    // (prevents falsely blaming required orbs when dying on the NEXT obstacle!).
+    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.20s ago
+    // (prevents falsely blaming required orbs in Silent Clubstep / Acu / Acheron when dying on the NEXT timing!).
     // If no orb was clicked recently, auto-exonerate any suspected trap orb we just skipped!
     m_memory.recordDeath(deathPos.x, deathPos.y);
-    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 130) {
+    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 96) {
         m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
     } else {
         m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
