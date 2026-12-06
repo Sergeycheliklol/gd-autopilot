@@ -586,7 +586,7 @@ PlanResult LivePlanner::runBeamPass(
     result.precision240Hz = precision240Hz;
 
     float baseHorizon = precision240Hz
-        ? std::clamp(config.lookaheadSeconds, 0.70f, 1.35f)
+        ? std::clamp(config.lookaheadSeconds, 0.70f, 1.55f)
         : (waveHighRate
             ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
             : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f));
@@ -1391,14 +1391,23 @@ PlanResult LivePlanner::plan(
         if (p2Clean && !p1Clean) {
             pickPass2 = true;
         } else if ((p2Clean && p1Clean) || (pass2.survivedHorizon && pass1.survivedHorizon && pass2.fallDoomed == pass1.fallDoomed)) {
-            // Pass 2 is true 240Hz physics (capped at 1.35s vs Pass 1's 1.55s, so NEVER reject Pass 2
-            // merely for having a shorter cap — even when both passes see a downstream fallDoomed edge!).
-            // When Pass 1 only scraped through (< 2.2u — where 60Hz coarse steps easily corner-tunnel or
-            // fire 3 ticks early on Silent Clubstep!), ALWAYS trust Pass 2's 240Hz solution!
-            if (pass1.minClearance < 2.2f
-                || pass2.minClearance > pass1.minClearance + 0.25f
-                || pass2.score > pass1.score + 15.f) {
-                pickPass2 = true;
+            if (isShipOrWave) {
+                // For Ship & Wave, Pass 1 already has wider beamWidth (32 vs 24) and capped steps<=2;
+                // only replace a clean Pass 1 with Pass 2 when Pass 2 actually opens cleaner clearance
+                // or clearly outscores Pass 1 over the same horizon (never replace with a 0u solid-slide Pass 2!).
+                if (pass2.minClearance > pass1.minClearance + 0.8f
+                    || (pass2.minClearance >= pass1.minClearance - 0.1f && pass2.score > pass1.score + 25.f)) {
+                    pickPass2 = true;
+                }
+            } else {
+                // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can corner-tunnel on 6u spikes or jump
+                // 3 ticks early on tight 4-spike / 0.5x jumps (Silent Clubstep!), so trust clean 240Hz
+                // Pass 2 whenever Pass 1 scraped tightly (< 2.2u) or Pass 2 improves clearance / score!
+                if (pass1.minClearance < 2.2f
+                    || pass2.minClearance > pass1.minClearance + 0.25f
+                    || pass2.score > pass1.score + 15.f) {
+                    pickPass2 = true;
+                }
             }
         } else if (!p2Clean && !p1Clean) {
             if (pass2.survivedHorizon && !pass1.survivedHorizon) {
