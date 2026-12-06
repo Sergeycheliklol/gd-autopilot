@@ -710,34 +710,61 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = "Solver exploring timing variation";
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
+        bool isOnePlayerDual = playLayer->m_gameState.m_isDualMode
+            && playLayer->m_player2
+            && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
         bool stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown);
         bool touchingOrb = (playLayer->m_player1->m_touchingRings
-            && playLayer->m_player1->m_touchingRings->count() > 0);
+            && playLayer->m_player1->m_touchingRings->count() > 0)
+            || (isOnePlayerDual && playLayer->m_player2->m_touchingRings
+                && playLayer->m_player2->m_touchingRings->count() > 0);
+        bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
+            && (m_ticksSinceReplan >= 2
+                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 12.f)));
         bool forceReplan = (m_ticksSinceReplan == 0)
             || stateTransition
             || touchingOrb
-            || (p1State.mode == PlayerMode::Wave && m_ticksSinceReplan >= 1);
+            || waveUrgentReplan;
 
         if (forceReplan || m_ticksSinceReplan >= interval) {
+            float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
+                ? std::min(m_config.lookaheadSeconds, 0.90f)
+                : m_config.lookaheadSeconds;
             float lookaheadDist = std::max(
                 320.f,
-                PhysicsSim::horizontalSpeed(p1State) * (m_config.lookaheadSeconds + 0.18f)
+                PhysicsSim::horizontalSpeed(p1State) * (effLookaheadSec + 0.18f)
             );
-            m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch);
-            m_lastPlan = m_planner.plan(
-                p1State,
-                m_nearbyScratch,
-                m_solver.deathZones(),
-                m_config
-            );
+            if (isOnePlayerDual) {
+                SimState p2State = LevelScanner::extractPlayerState(
+                    playLayer, playLayer->m_player2, m_botHoldingP1
+                );
+                m_scanner.queryLookaheadDual(p1State, p2State, lookaheadDist, m_nearbyScratch);
+                m_lastPlan = m_planner.plan(
+                    p1State,
+                    m_nearbyScratch,
+                    m_solver.deathZones(),
+                    m_config,
+                    &p2State
+                );
+            } else {
+                m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch);
+                m_lastPlan = m_planner.plan(
+                    p1State,
+                    m_nearbyScratch,
+                    m_solver.deathZones(),
+                    m_config
+                );
+            }
             m_planStartProgress = frame;
             m_ticksSinceReplan = 0;
         }
 
-        // Follow planned 60Hz action schedule cleanly between replans (8 progress units = 1/60s).
-        size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / 8));
+        // Follow planned action schedule cleanly between replans
+        // (stepProgressUnits = 4 for 120Hz Wave, 8 for 60Hz other modes).
+        int stepUnits = std::max(1, m_lastPlan.stepProgressUnits);
+        size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / stepUnits));
         if (schedIdx < m_lastPlan.actionSchedule.size()) {
             desiredHoldP1 = m_lastPlan.actionSchedule[schedIdx];
         } else {

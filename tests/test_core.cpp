@@ -257,6 +257,189 @@ void testWaveNavigatesTunnel() {
     std::cout << "[PASS] testWaveNavigatesTunnel (reached x=" << state.x << ")\n";
 }
 
+void testDeadlocked3xWaveAndMiniWave() {
+    // 1. Exact right-triangle Slope collision (all orientations), D-block Wave slide, & circular sawblade.
+    {
+        // Floor / (dir = 0) at [100..130] x [100..130]: solid below (100,100)->(130,130).
+        WorldObject floorSlash{ 500, ObjectKind::Slope, { 100.f, 100.f, 130.f, 130.f } };
+        floorSlash.slopeDirection = 0;
+
+        SimState safeWave{};
+        safeWave.mode = PlayerMode::Wave;
+        safeWave.x = 104.f;
+        safeWave.y = 122.f;
+        safeWave.playerSpeed = 1.3f;
+        safeWave.floorY = 0.f;
+        safeWave.ceilingY = 500.f;
+        safeWave.hasCeiling = true;
+        ActivatedSet act{};
+        std::vector<WorldObject> s1{ floorSlash };
+        PhysicsSim::step(safeWave, true, 1.f / 120.f, s1, act, 0.f);
+        assert(safeWave.alive && "Wave flying on empty-air side of Floor / slope must survive!");
+
+        SimState hitWave = safeWave;
+        hitWave.x = 118.f;
+        hitWave.y = 106.f;
+        PhysicsSim::step(hitWave, false, 1.f / 120.f, s1, act, 0.f);
+        assert(!hitWave.alive && "Wave flying into solid side of Floor / slope MUST die!");
+
+        // Same impact WITH a D-block covering the slope: Wave must survive (slide)!
+        WorldObject dBlock{ 501, ObjectKind::BlockD, { 95.f, 95.f, 135.f, 135.f } };
+        SimState dSlideWave = safeWave;
+        dSlideWave.x = 115.f;
+        dSlideWave.y = 120.f;
+        std::vector<WorldObject> s1d{ floorSlash, dBlock };
+        PhysicsSim::step(dSlideWave, false, 1.f / 120.f, s1d, act, 0.f);
+        assert(dSlideWave.alive && "Wave inside a D-block must slide safely on slopes!");
+
+        // Ceiling \ (dir = 1) at [100..130] x [100..130]: solid ABOVE (100,130)->(130,100).
+        WorldObject ceilBackslash{ 502, ObjectKind::Slope, { 100.f, 100.f, 130.f, 130.f } };
+        ceilBackslash.slopeDirection = 1;
+        std::vector<WorldObject> s2{ ceilBackslash };
+        SimState ceilSafe = safeWave;
+        ceilSafe.x = 104.f;
+        ceilSafe.y = 108.f;
+        PhysicsSim::step(ceilSafe, false, 1.f / 120.f, s2, act, 0.f);
+        assert(ceilSafe.alive && "Wave on empty-air bottom-left side of Ceiling \\ slope must survive!");
+
+        SimState ceilHit = safeWave;
+        ceilHit.x = 120.f;
+        ceilHit.y = 122.f;
+        PhysicsSim::step(ceilHit, true, 1.f / 120.f, s2, act, 0.f);
+        assert(!ceilHit.alive && "Wave hitting solid top-right side of Ceiling \\ slope MUST die!");
+
+        // Circular sawblade: corner outside radius must survive even inside AABB square!
+        WorldObject saw{ 503, ObjectKind::Hazard, { 70.f, 70.f, 130.f, 130.f } };
+        saw.isCircle = true;
+        std::vector<WorldObject> s3{ saw };
+        SimState sawCorner = safeWave;
+        sawCorner.x = 124.f;
+        sawCorner.y = 124.f;
+        PhysicsSim::step(sawCorner, true, 1.f / 120.f, s3, act, 0.f);
+        assert(sawCorner.alive && "Wave flying past circular sawblade corner outside radius must survive!");
+    }
+
+    // 2. Deadlocked 13% 3x Speed Wave: 45-deg Slope Climb -> Tight 48u Spam Tunnel -> 45-deg Slope Drop!
+    {
+        std::vector<WorldObject> objs;
+        int id = 600;
+        // Segment A (x = 120..300): 45-deg UP-RIGHT diagonal Slope tunnel (gap = 60u vertical = 42.4u perp)
+        for (int i = 0; i < 6; ++i) {
+            float x = 120.f + i * 30.f;
+            float fy = 110.f + i * 30.f;
+            float cy = 170.f + i * 30.f;
+            WorldObject fs{ id++, ObjectKind::Slope, { x, fy, x + 30.f, fy + 30.f } };
+            fs.slopeDirection = 0; // Floor /
+            objs.push_back(fs);
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, fy } });
+
+            WorldObject cs{ id++, ObjectKind::Slope, { x, cy, x + 30.f, cy + 30.f } };
+            cs.slopeDirection = 3; // Ceiling /
+            objs.push_back(cs);
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, cy + 30.f, x + 30.f, kGroundFloorY + 420.f } });
+        }
+        // Segment B (x = 300..540): Tight 48u horizontal 3x spam corridor!
+        for (int i = 0; i < 8; ++i) {
+            float x = 300.f + i * 30.f;
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, 296.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 344.f, x + 30.f, kGroundFloorY + 420.f } });
+        }
+        // Segment C (x = 540..720): 45-deg DOWN-RIGHT diagonal Slope tunnel!
+        for (int j = 0; j < 6; ++j) {
+            float x = 540.f + j * 30.f;
+            float fy = 266.f - j * 30.f;
+            float cy = 326.f - j * 30.f;
+            WorldObject fs{ id++, ObjectKind::Slope, { x, fy, x + 30.f, fy + 30.f } };
+            fs.slopeDirection = 2; // Floor \ (dir 2)
+            objs.push_back(fs);
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, fy } });
+
+            WorldObject cs{ id++, ObjectKind::Slope, { x, cy, x + 30.f, cy + 30.f } };
+            cs.slopeDirection = 1; // Ceiling \ (dir 1)
+            objs.push_back(cs);
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, cy + 30.f, x + 30.f, kGroundFloorY + 420.f } });
+        }
+
+        SimState state{};
+        state.x = 60.f;
+        state.y = 140.f;
+        state.playerSpeed = 1.3f; // 3x speed (468 u/s)!
+        state.mode = PlayerMode::Wave;
+        state.hasCeiling = true;
+        state.floorY = kGroundFloorY;
+        state.ceilingY = kGroundFloorY + 420.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 120.f;
+        for (int step = 0; step < 210; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            assert(plan.stepProgressUnits == 4 && "Wave planner must run at 120Hz (4 progress units/step)!");
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "3x Wave AI must clear Deadlocked-style 45-deg Slope + 48u Spam corridor!");
+        }
+        assert(state.x > 800.f);
+        std::cout << "[PASS] Deadlocked 13% 3x Slope+Spam Wave (reached x=" << state.x << ")\n";
+    }
+
+    // 3. Deadlocked 73% 3x Dual Mini Wave (1-player Dual Mode, +/-936 u/s vertical speed)!
+    {
+        std::vector<WorldObject> objs;
+        int id = 800;
+        // Mirror corridors around yMid = 240: when P1 holds, P1 goes UP & P2 (upsideDown) goes DOWN!
+        float const offsets[] = {
+            0.f, 0.f, 0.f, 0.f,
+            15.f, 30.f, 30.f, 15.f,
+            0.f, 0.f, -15.f, -15.f,
+            0.f, 0.f
+        };
+        for (int i = 0; i < 14; ++i) {
+            float x = 120.f + i * 30.f;
+            float p1c = 165.f + offsets[i];
+            float p2c = 315.f - offsets[i];
+            float halfGap = 28.f; // 56u tall corridor at 3x Mini Wave (936 u/s vertical!)
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, p1c - halfGap } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, p1c + halfGap, x + 30.f, p2c - halfGap } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, p2c + halfGap, x + 30.f, kGroundFloorY + 330.f } });
+        }
+
+        SimState p1{};
+        p1.x = 60.f;
+        p1.y = 165.f;
+        p1.playerSpeed = 1.3f;
+        p1.mode = PlayerMode::Wave;
+        p1.mini = true;
+        p1.upsideDown = false;
+        p1.hasCeiling = true;
+        p1.floorY = kGroundFloorY;
+        p1.ceilingY = kGroundFloorY + 330.f;
+
+        SimState p2 = p1;
+        p2.y = 315.f;
+        p2.upsideDown = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act1{}, act2{};
+        constexpr float dt = 1.f / 120.f;
+        for (int step = 0; step < 155; ++step) {
+            auto plan = planner.plan(p1, objs, {}, cfg, &p2);
+            PhysicsSim::step(p1, plan.holdButton, dt, objs, act1, 0.f);
+            PhysicsSim::step(p2, plan.holdButton, dt, objs, act2, 0.f);
+            assert(p1.alive && p2.alive && "Dual 3x Mini Wave AI must keep BOTH P1 and P2 alive!");
+        }
+        assert(p1.x > 600.f);
+        std::cout << "[PASS] Deadlocked 73% 3x Dual Mini Wave (reached x=" << p1.x << ")\n";
+    }
+}
+
 void testPracticeSolverBacktracks() {
     PracticeSolver solver;
     BotConfig cfg{};
@@ -317,8 +500,9 @@ int main() {
     testCubeUsesOrbsPadsAndDash();
     testShipFliesThroughCorridor();
     testWaveNavigatesTunnel();
+    testDeadlocked3xWaveAndMiniWave();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.6.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.7.0 core tests passed!\n";
     return 0;
 }

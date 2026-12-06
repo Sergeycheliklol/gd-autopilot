@@ -57,6 +57,11 @@ enum class ObjectKind : uint8_t {
     Slope,
     HazardSlope,
 
+    // Special gameplay modifier blocks (D / H / S blocks)
+    BlockD, // ID 1755: allows Wave to slide safely on solids/slopes
+    BlockH, // ID 1859: allows Cube/Robot to survive ceiling headbonks
+    BlockS, // ID 1829: stops active Dash orb immediately
+
     // Jump pads (automatic)
     YellowPad,
     PinkPad,
@@ -106,7 +111,8 @@ struct WorldObject {
     ObjectKind kind = ObjectKind::None;
     Rect hitbox{};
     float rotationDeg = 0.f;
-    int slopeDirection = 0; // GD m_slopeDirection: 0=/ (up-right), 1=\ (down-right), 2=ceiling \, 3=ceiling /
+    int slopeDirection = 0; // Exact GD m_slopeDirection (0..7): floor / (0,7), floor \ (2,4), ceil \ (1,5), ceil / (3,6)
+    bool isCircle = false;  // True for circular sawblades/hazards (m_objectRadius > 0)
     bool passable = false;
     bool alreadyActivated = false;
     bool isMultiActivate = false;
@@ -147,6 +153,10 @@ struct SimState {
     bool isDashing = false;
     float dashAngleRad = 0.f;
     float dashSpeed = 576.f;
+
+    // Special block state flags (D-block Wave slide, H-block safe headbonk)
+    bool dartSlide = false;
+    bool hitHeadSafe = false;
 
     // Vertical gameplay boundaries (GD floor is at Y = 90.0)
     float floorY = kGroundFloorY;
@@ -190,7 +200,9 @@ struct PlanResult {
     float minClearance = 999.f;
     float score = 0.f;
 
-    // Planned 60Hz action sequence so the engine executes crisp timings between replans.
+    // Planned action sequence so the engine executes crisp timings between replans.
+    // stepProgressUnits = 4 (120Hz) for Wave, 8 (60Hz) for other modes.
+    int stepProgressUnits = 8;
     std::vector<bool> actionSchedule;
     std::vector<Vec2> bestPath;
     std::vector<std::vector<Vec2>> rejectedPaths;

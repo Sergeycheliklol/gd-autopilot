@@ -9,25 +9,21 @@ namespace autopilot {
 namespace {
 
 constexpr float kSimDt = 1.0f / 60.0f;
+constexpr float kWaveSimDt = 1.0f / 120.0f;
 
-inline int segmentStepsForMode(PlayerMode mode, int depth) noexcept {
+inline int segmentStepsForMode(PlayerMode /*mode*/, int depth, bool waveHighRate) noexcept {
+    if (waveHighRate) {
+        // 120Hz Wave planning (8.33ms/step = 3.9u at 3x normal, 7.8u at 3x mini):
+        // ultra-crisp near-term pivots + tight 2-step & 3-step zig-zag corridor tracking.
+        if (depth <= 3) return 1;
+        if (depth <= 9) return 2;
+        return 3;
+    }
+
     // High near-term timing resolution (5.2u..10.4u) guarantees tight triple-spike windows (~17u)
     // ALWAYS contain multiple surviving jump branches across the entire lookahead horizon.
     if (depth <= 1) return 1;
     if (depth <= 5) return 2;
-
-    switch (mode) {
-        case PlayerMode::Wave:
-        case PlayerMode::Ship:
-        case PlayerMode::Swing:
-        case PlayerMode::UFO:
-            return 3;
-        case PlayerMode::Cube:
-        case PlayerMode::Robot:
-        case PlayerMode::Ball:
-        case PlayerMode::Spider:
-            return 3;
-    }
     return 3;
 }
 
@@ -85,9 +81,12 @@ bool LivePlanner::hasNearbyOrb(
     return false;
 }
 
-int LivePlanner::stateBucketKey(SimState const& state) noexcept {
-    int yBucket = static_cast<int>(std::floor(state.y / 11.f));
-    int vyBucket = static_cast<int>(std::floor(state.vy / 90.f));
+int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
+    SimState const& state = node.state;
+    bool const isWave = (state.mode == PlayerMode::Wave);
+    float const yStep = isWave ? 6.f : 11.f;
+    int yBucket = static_cast<int>(std::floor(state.y / yStep));
+    int vyBucket = isWave ? (state.holding ? 1 : 0) : static_cast<int>(std::floor(state.vy / 90.f));
     int flags = (static_cast<int>(state.mode) & 7)
         | (state.upsideDown ? 8 : 0)
         | (state.holding ? 16 : 0)
@@ -95,7 +94,13 @@ int LivePlanner::stateBucketKey(SimState const& state) noexcept {
         | (state.isDashing ? 64 : 0)
         | (state.jumpBuffered ? 128 : 0)
         | (state.goingLeft ? 256 : 0);
-    return (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
+    int key = (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
+    if (node.hasDual) {
+        int dualYBucket = static_cast<int>(std::floor(node.dualState.y / (isWave ? 8.f : 14.f)));
+        uint32_t dualHash = static_cast<uint32_t>(dualYBucket) * 2654435761u;
+        key ^= static_cast<int>(dualHash) ^ (node.dualState.upsideDown ? 0x5A5A : 0);
+    }
+    return key;
 }
 
 float LivePlanner::evaluateNode(
@@ -106,6 +111,8 @@ float LivePlanner::evaluateNode(
     std::span<DeathZone const> deathZones
 ) noexcept {
     float score = 0.f;
+    bool const isWave = (node.state.mode == PlayerMode::Wave)
+        || (node.hasDual && node.dualState.mode == PlayerMode::Wave);
 
     // 1. Survival is the #1 invariant.
     if (node.state.alive) {
@@ -114,11 +121,14 @@ float LivePlanner::evaluateNode(
         score += node.survivedSec * 2000.f - (horizonSec - node.survivedSec) * 3800.f;
     }
 
-    // 2. Local hazard margin: ONLY care about clearance within 18 units (~0.6 blocks) of actual hazards!
-    //    Never reward jumping 65u into the sky just to maximize distance from harmless ground features.
-    float tightMargin = std::min(node.minClearance, 18.f);
-    score += tightMargin * 8.0f;
-    score -= node.dangerExposure * 65.f;
+    // 2. Local hazard margin: center tightly between real slopes/walls/hazards.
+    //    Wave strongly rewards staying centered inside diagonal & horizontal corridors!
+    float const marginCap = isWave ? 22.f : 18.f;
+    float const marginWeight = isWave ? 12.0f : 8.0f;
+    float const dangerWeight = isWave ? 95.0f : 65.0f;
+    float tightMargin = std::min(node.minClearance, marginCap);
+    score += tightMargin * marginWeight;
+    score -= node.dangerExposure * dangerWeight;
 
     // 3. Calm, deliberate play in Cube / Robot / Ball / Spider:
     //    - Penalize unnecessary jumps and held frames so the bot never pogo-spams on flat ground!
@@ -134,23 +144,24 @@ float LivePlanner::evaluateNode(
     }
 
     // 4. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
+    //    In Wave, keep portal-span pull very mild so it never fights diagonal slope tunnels!
     if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
         float halfSpan = std::max(0.5f * (node.state.ceilingY - node.state.floorY), 30.f);
         float normDist = std::abs(node.state.y - midY) / halfSpan;
-        score -= normDist * 52.f;
+        score -= normDist * (isWave ? 8.f : 52.f);
 
         if (node.state.mode == PlayerMode::Ship || node.state.mode == PlayerMode::Swing) {
             score -= std::abs(node.state.vy) * 0.065f;
         }
     }
 
-    // 5. Mild switch penalty for smooth human-looking inputs.
-    score -= static_cast<float>(node.switches) * 2.2f;
+    // 5. Switch penalty: smooth in Ship/Cube, light in Wave so rapid spam tunnels stay crisp!
+    score -= static_cast<float>(node.switches) * (isWave ? 0.25f : 2.2f);
 
     // 6. Small plan continuity bonus prevents oscillation on equal-value frames.
     if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
-        score += 4.f;
+        score += isWave ? 1.0f : 4.0f;
     }
 
     // 7. Real-engine DeathZone avoidance (tight 16u radius so clean jumps flying ~22u over a
@@ -176,7 +187,8 @@ PlanResult LivePlanner::plan(
     SimState const& currentState,
     std::span<WorldObject const> nearbyObjects,
     std::span<DeathZone const> deathZones,
-    BotConfig const& config
+    BotConfig const& config,
+    SimState const* dualPartner
 ) {
     PlanResult result{};
     if (!currentState.alive) {
@@ -185,14 +197,23 @@ PlanResult LivePlanner::plan(
         return result;
     }
 
-    float const horizonSec = std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
+    bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
+    bool const waveHighRate = (currentState.mode == PlayerMode::Wave)
+        || (hasDual && dualPartner->mode == PlayerMode::Wave);
+    float const simDt = waveHighRate ? kWaveSimDt : kSimDt;
+    result.stepProgressUnits = waveHighRate ? 4 : 8;
+
+    float const horizonSec = waveHighRate
+        ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
+        : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
     int const beamWidth = std::clamp(config.beamWidth, 8, 64);
 
     bool needsHover = currentState.mode == PlayerMode::Ship
         || currentState.mode == PlayerMode::Wave
         || currentState.mode == PlayerMode::UFO
         || currentState.mode == PlayerMode::Swing
-        || currentState.isDashing;
+        || currentState.isDashing
+        || hasDual;
 
     if (nearbyObjects.empty() && !needsHover && currentState.onGround) {
         result.holdButton = false;
@@ -210,13 +231,17 @@ PlanResult LivePlanner::plan(
     }
 
     std::vector<BeamNode> frontier;
-    frontier.reserve(static_cast<size_t>(beamWidth) * 3);
+    frontier.reserve(static_cast<size_t>(beamWidth) * 4);
 
     BeamNode root{};
     root.state = currentState;
+    if (hasDual) {
+        root.hasDual = true;
+        root.dualState = *dualPartner;
+    }
     root.lastAction = currentState.holding;
-    root.path.reserve(32);
-    root.actions.reserve(100);
+    root.path.reserve(44);
+    root.actions.reserve(120);
     root.path.push_back({ currentState.x, currentState.y });
     frontier.push_back(std::move(root));
 
@@ -227,26 +252,35 @@ PlanResult LivePlanner::plan(
     int depth = 0;
 
     while (elapsed < horizonSec && !frontier.empty()) {
-        int steps = segmentStepsForMode(frontier.front().state.mode, depth);
-        float segDuration = static_cast<float>(steps) * kSimDt;
+        int steps = segmentStepsForMode(frontier.front().state.mode, depth, waveHighRate);
+        float segDuration = static_cast<float>(steps) * simDt;
         if (elapsed + segDuration > horizonSec) {
-            steps = std::max(1, static_cast<int>(std::ceil((horizonSec - elapsed) / kSimDt)));
+            steps = std::max(1, static_cast<int>(std::ceil((horizonSec - elapsed) / simDt)));
         }
 
         std::vector<BeamNode> nextFrontier;
-        nextFrontier.reserve(frontier.size() * 3);
+        nextFrontier.reserve(frontier.size() * 4);
 
         for (auto const& parent : frontier) {
-            bool orbNear = hasNearbyOrb(parent.state, nearbyObjects);
-            bool allowTap = (steps >= 2) && (isTapCapableMode(parent.state.mode, parent.state.onGround) || orbNear);
+            bool const parentWave = (parent.state.mode == PlayerMode::Wave)
+                || (parent.hasDual && parent.dualState.mode == PlayerMode::Wave);
+            bool orbNear = hasNearbyOrb(parent.state, nearbyObjects)
+                || (parent.hasDual && hasNearbyOrb(parent.dualState, nearbyObjects));
+            bool allowWaveZigZag = parentWave && (steps >= 2);
+            bool allowTap = !allowWaveZigZag && (steps >= 2)
+                && (isTapCapableMode(parent.state.mode, parent.state.onGround) || orbNear);
 
-            int const numActions = allowTap ? 3 : 2;
+            // Wave gets 4 branches on multi-step segments:
+            //   0: full dive (F..F), 1: full climb (T..T),
+            //   2: up-first zig-zag (T,F,T..), 3: down-first zig-zag (F,T,F..).
+            // This lets Normal & Mini Wave cleanly track 0-deg spam, 26.5-deg, and 45-deg corridors!
+            int const numActions = allowWaveZigZag ? 4 : (allowTap ? 3 : 2);
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
 
-                // Tight 0.5u / 0.25u safety margin so triple spikes keep plenty of valid takeoff ticks
-                // while dangerExposure steers the chosen jump to the exact center of the window!
+                // Tight 0.5u / 0.25u safety margin so triple spikes and tight 3x Wave tunnels
+                // keep valid branches while dangerExposure steers dead-center!
                 float pad = (depth < 4) ? 0.5f : 0.25f;
 
                 for (int s = 0; s < steps; ++s) {
@@ -255,6 +289,8 @@ PlanResult LivePlanner::plan(
                         input = false;
                     } else if (actionIdx == 1) {
                         input = true;
+                    } else if (allowWaveZigZag) {
+                        input = (actionIdx == 2) ? ((s % 2) == 0) : ((s % 2) == 1);
                     } else {
                         if (!parent.lastAction) {
                             input = (s == 0); // Crisp single tap
@@ -278,11 +314,27 @@ PlanResult LivePlanner::plan(
                     StepMetrics m = PhysicsSim::step(
                         child.state,
                         input,
-                        kSimDt,
+                        simDt,
                         nearbyObjects,
                         child.activated,
                         pad
                     );
+
+                    float stepClearance = m.nearestHazardDist;
+                    if (child.hasDual) {
+                        StepMetrics m2 = PhysicsSim::step(
+                            child.dualState,
+                            input,
+                            simDt,
+                            nearbyObjects,
+                            child.dualActivated,
+                            pad
+                        );
+                        stepClearance = std::min(stepClearance, m2.nearestHazardDist);
+                        if (!child.dualState.alive) {
+                            child.state.alive = false;
+                        }
+                    }
 
                     if (m.jumped) {
                         child.jumpCount++;
@@ -292,19 +344,20 @@ PlanResult LivePlanner::plan(
                         child.elevatedGroundSteps++;
                     }
 
-                    if (m.nearestHazardDist < child.minClearance) {
-                        child.minClearance = m.nearestHazardDist;
+                    if (stepClearance < child.minClearance) {
+                        child.minClearance = stepClearance;
                     }
-                    if (m.nearestHazardDist < 18.f) {
-                        float ratio = 1.f - (m.nearestHazardDist / 18.f);
-                        child.dangerExposure += ratio * ratio;
+                    float const dangerRange = parentWave ? 22.f : 18.f;
+                    if (stepClearance < dangerRange) {
+                        float ratio = 1.f - (stepClearance / dangerRange);
+                        child.dangerExposure += ratio * ratio * (waveHighRate ? 0.5f : 1.0f);
                     }
 
                     if (!child.state.alive) {
                         child.path.push_back({ child.state.x, child.state.y });
                         break;
                     }
-                    child.survivedSec += kSimDt;
+                    child.survivedSec += simDt;
                 }
 
                 child.score = evaluateNode(
@@ -341,7 +394,7 @@ PlanResult LivePlanner::plan(
 
         for (auto& candidate : nextFrontier) {
             if (static_cast<int>(pruned.size()) >= beamWidth) break;
-            int key = stateBucketKey(candidate.state);
+            int key = stateBucketKey(candidate);
             int& count = bucketCounts[key];
             if (count < 2) {
                 ++count;
@@ -359,7 +412,7 @@ PlanResult LivePlanner::plan(
         }
 
         frontier = std::move(pruned);
-        elapsed += static_cast<float>(steps) * kSimDt;
+        elapsed += static_cast<float>(steps) * simDt;
         ++depth;
     }
 

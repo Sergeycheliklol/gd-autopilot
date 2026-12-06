@@ -81,6 +81,8 @@ private:
     ) noexcept;
 
     static float evalSlopeSurfaceY(WorldObject const& slope, float x) noexcept;
+    static float slopeAirDistance(WorldObject const& slope, float cx, float cy) noexcept;
+    static float circleRectDistance(Rect const& box, Rect const& circleBounds) noexcept;
     static float rectDistance(Rect const& a, Rect const& b) noexcept;
 };
 

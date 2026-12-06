@@ -156,6 +156,12 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     int baseInterval = std::max(120, static_cast<int>(config.checkpointIntervalSec * kProgressPerSecond));
     float minDist = 130.f;
 
+    // Fast 3x Wave sections cover huge ground quickly; lock in safe checkpoints more frequently.
+    if (mode == PlayerMode::Wave) {
+        baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
+        minDist = 110.f;
+    }
+
     // Smart adaptive micro-checkpoint: if we just pushed past our previous hardest spot
     // (after dying earlier), lock in progress much sooner so we don't lose hard-won gains!
     bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 40.f);
@@ -169,9 +175,9 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     if (std::abs(playerX - top.x) < minDist) return false;
 
     // Never place checkpoints mid-hold in grounded/tap modes (prevents cutting Robot/Cube/UFO jumps).
-    // Even in continuous Ship/Wave climbs, wait unless held uninterrupted for >= 3.0x interval.
-    if (isHolding) {
-        bool continuousHoldMode = (mode == PlayerMode::Ship || mode == PlayerMode::Wave);
+    // Wave has zero vertical inertia, so placing a checkpoint while climbing is safe when stable.
+    if (isHolding && mode != PlayerMode::Wave) {
+        bool continuousHoldMode = (mode == PlayerMode::Ship);
         if (!continuousHoldMode || elapsed < static_cast<int>(baseInterval * 3.0f)) {
             return false;
         }
@@ -320,9 +326,24 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
 
     std::vector<HoldInterval> trial = node.bestGenome;
     int k = node.stagnantAttempts;
+    bool isWaveMode = (node.lastDeathMode == PlayerMode::Wave);
     bool isFlightMode = (node.lastDeathMode == PlayerMode::Ship
-        || node.lastDeathMode == PlayerMode::Wave
         || node.lastDeathMode == PlayerMode::Swing);
+
+    auto clearWindow = [](std::vector<HoldInterval>& ivs, int ws, int we) {
+        if (we <= ws) return;
+        std::vector<HoldInterval> out;
+        out.reserve(ivs.size() + 2);
+        for (auto const& iv : ivs) {
+            if (iv.endTick <= ws || iv.startTick >= we) {
+                out.push_back(iv);
+            } else {
+                if (iv.startTick < ws) out.push_back({ iv.startTick, ws });
+                if (iv.endTick > we) out.push_back({ we, iv.endTick });
+            }
+        }
+        ivs = std::move(out);
+    };
 
     // Find last hold interval near the death window (~0.9s = 432 progress units).
     int lastIdx = -1;
@@ -334,7 +355,53 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     }
 
     // Gamemode-aware Phase A sweeps (scaled to m_currentProgress: 480 units/sec).
-    if (isFlightMode && k <= 6) {
+    if (isWaveMode && k <= 10) {
+        // High-precision 3x Wave & Mini Wave sweeps (crisp 12..32 unit spam + tight bend pivots).
+        auto applyZigZag = [&](int ws, int we, int period, int phase) {
+            clearWindow(trial, ws, we);
+            int halfP = std::max(4, period / 2);
+            for (int t = ws + phase; t < we; t += period) {
+                trial.push_back({ t, std::min(we, t + halfP) });
+            }
+        };
+        switch (k) {
+            case 0:
+                invertWindow(trial, std::max(node.tick, anchorTick - 36), anchorTick + 12);
+                break;
+            case 1:
+                invertWindow(trial, std::max(node.tick, anchorTick - 64), anchorTick + 12);
+                break;
+            case 2:
+                invertWindow(trial, std::max(node.tick, anchorTick - 104), std::max(node.tick, anchorTick - 24));
+                break;
+            case 3:
+                applyZigZag(std::max(node.tick, anchorTick - 140), anchorTick + 8, 20, 0);
+                break;
+            case 4:
+                applyZigZag(std::max(node.tick, anchorTick - 140), anchorTick + 8, 20, 10);
+                break;
+            case 5:
+                applyZigZag(std::max(node.tick, anchorTick - 120), anchorTick + 8, 12, 0);
+                break;
+            case 6:
+                applyZigZag(std::max(node.tick, anchorTick - 180), anchorTick + 8, 32, 0);
+                break;
+            case 7:
+                trial.push_back({ std::max(node.tick, anchorTick - 112), anchorTick + 16 });
+                break;
+            case 8:
+                clearWindow(trial, std::max(node.tick, anchorTick - 112), anchorTick + 16);
+                break;
+            case 9:
+                invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 12);
+                break;
+            case 10:
+                invertWindow(trial, std::max(node.tick, anchorTick - 216), std::max(node.tick, anchorTick - 56));
+                break;
+            default:
+                break;
+        }
+    } else if (isFlightMode && k <= 6) {
         switch (k) {
             case 0:
                 invertWindow(trial, std::max(node.tick, anchorTick - 96), anchorTick + 16);
@@ -346,14 +413,15 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 invertWindow(trial, std::max(node.tick, anchorTick - 240), std::max(node.tick, anchorTick - 64));
                 break;
             case 3:
-                // Pulsed straight-fly / wave zig-zag before death
+                // Pulsed straight-fly before death
+                clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
                 for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 48) {
                     trial.push_back({ t, t + 24 });
                 }
                 break;
             case 4:
-                // Opposite-phase zig-zag
-                invertWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                // Opposite-phase straight-fly
+                clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
                 for (int t = std::max(node.tick, anchorTick - 168); t < anchorTick; t += 48) {
                     trial.push_back({ t, t + 24 });
                 }
@@ -364,9 +432,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 break;
             case 6:
                 // Full drop before death
-                std::erase_if(trial, [&](HoldInterval const& iv) {
-                    return iv.endTick >= anchorTick - 216;
-                });
+                clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 24);
                 break;
             default:
                 break;
@@ -399,8 +465,8 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         int start = std::max(node.tick, anchorTick - kLeadOffsets[idx]);
         trial.push_back({ start, start + kDurations[idx] });
     } else {
-        // Phase B: Guided evolutionary mutation inside the last ~1.0s before death.
-        int windowStart = std::max(node.tick, anchorTick - 480);
+        // Phase B: Guided evolutionary mutation inside the last window before death.
+        int windowStart = std::max(node.tick, anchorTick - (isWaveMode ? 280 : 480));
         int windowEnd = anchorTick + 24;
         int mutations = 1 + static_cast<int>(m_rng() % 3);
 
@@ -413,12 +479,16 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 }
                 if (!candidates.empty()) {
                     size_t pick = candidates[m_rng() % candidates.size()];
-                    int shift = static_cast<int>(m_rng() % 129) - 64;
-                    int deltaDur = static_cast<int>(m_rng() % 97) - 48;
+                    int shift = isWaveMode
+                        ? (static_cast<int>(m_rng() % 49) - 24)
+                        : (static_cast<int>(m_rng() % 129) - 64);
+                    int deltaDur = isWaveMode
+                        ? (static_cast<int>(m_rng() % 33) - 16)
+                        : (static_cast<int>(m_rng() % 97) - 48);
                     trial[pick].startTick += shift;
                     trial[pick].endTick += shift + deltaDur;
                     if (trial[pick].endTick <= trial[pick].startTick + 6) {
-                        trial[pick].endTick = trial[pick].startTick + 14;
+                        trial[pick].endTick = trial[pick].startTick + (isWaveMode ? 10 : 14);
                     }
                     continue;
                 }
@@ -437,15 +507,19 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             if (op == 2) {
                 int span = std::max(24, windowEnd - windowStart);
                 int a = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
-                int len = 24 + static_cast<int>(m_rng() % 120);
+                int len = isWaveMode
+                    ? (10 + static_cast<int>(m_rng() % 42))
+                    : (24 + static_cast<int>(m_rng() % 120));
                 invertWindow(trial, a, std::min(windowEnd, a + len));
                 continue;
             }
             int span = std::max(24, windowEnd - windowStart);
             int start = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
-            int dur = (m_rng() % 2 == 0)
-                ? (12 + static_cast<int>(m_rng() % 32))
-                : (48 + static_cast<int>(m_rng() % 140));
+            int dur = isWaveMode
+                ? (8 + static_cast<int>(m_rng() % 32))
+                : ((m_rng() % 2 == 0)
+                    ? (12 + static_cast<int>(m_rng() % 32))
+                    : (48 + static_cast<int>(m_rng() % 140)));
             trial.push_back({ start, start + dur });
         }
     }

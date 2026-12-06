@@ -21,7 +21,8 @@ public:
         SimState const& currentState,
         std::span<WorldObject const> nearbyObjects,
         std::span<DeathZone const> deathZones,
-        BotConfig const& config
+        BotConfig const& config,
+        SimState const* dualPartner = nullptr
     );
 
     [[nodiscard]] bool lastDecision() const noexcept { return m_lastDecision; }
@@ -30,6 +31,9 @@ private:
     struct BeamNode {
         SimState state{};
         ActivatedSet activated{};
+        bool hasDual = false;
+        SimState dualState{};
+        ActivatedSet dualActivated{};
         bool firstAction = false;
         bool lastAction = false;
         float survivedSec = 0.f;
@@ -57,7 +61,7 @@ private:
         std::span<WorldObject const> objects
     ) noexcept;
 
-    static int stateBucketKey(SimState const& state) noexcept;
+    static int stateBucketKey(BeamNode const& node) noexcept;
 
     bool m_lastDecision = false;
     bool m_hasCommittedAction = false;

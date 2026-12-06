@@ -31,6 +31,14 @@ public:
         bool isPlayer2 = false
     ) const;
 
+    // Populates `outObjects` covering BOTH Player 1 and Player 2 vertically (for 1-player Dual Mode).
+    void queryLookaheadDual(
+        SimState const& state1,
+        SimState const& state2,
+        float lookaheadDist,
+        std::vector<WorldObject>& outObjects
+    ) const;
+
     [[nodiscard]] size_t indexedStaticCount() const noexcept { return m_staticObjects.size(); }
     [[nodiscard]] size_t indexedDynamicCount() const noexcept { return m_dynamicObjects.size(); }
 

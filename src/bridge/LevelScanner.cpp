@@ -78,6 +78,15 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::RegularSizePortal:    return ObjectKind::PortalRegular;
         case GameObjectType::TeleportPortal:       return ObjectKind::PortalTeleport;
 
+        case GameObjectType::Special: {
+            switch (obj->m_objectID) {
+                case 1755: return ObjectKind::BlockD;
+                case 1859: return ObjectKind::BlockH;
+                case 1829: return ObjectKind::BlockS;
+                default:   return ObjectKind::None;
+            }
+        }
+
         case GameObjectType::Modifier: {
             switch (obj->m_objectID) {
                 case 200:  return ObjectKind::PortalSpeedSlow;
@@ -171,6 +180,8 @@ SimState LevelScanner::extractPlayerState(
     // PlayerObject::m_dashAngle is stored in DEGREES (converted via * 0.017453f in startDashing).
     s.dashAngleRad = static_cast<float>(player->m_dashAngle) * (3.14159265358979323846f / 180.f);
     s.dashSpeed = PhysicsSim::horizontalSpeed(s);
+    s.dartSlide = (player->m_stateDartSlide > 0);
+    s.hitHeadSafe = (player->m_stateHitHead > 0);
 
     s.alive = !player->m_isDead;
 
@@ -212,6 +223,7 @@ void LevelScanner::appendIfLiveInWindow(
     }
 
     float objMinX = 0.f, objMinY = 0.f, objMaxX = 0.f, objMaxY = 0.f;
+    bool isCircle = false;
 
     if (obj->m_objectRadius > 0.1f) {
         // Sawblades and circular hazards use circular radius collision in GD.
@@ -223,6 +235,7 @@ void LevelScanner::appendIfLiveInWindow(
         objMinY = center.y - r;
         objMaxX = center.x + r;
         objMaxY = center.y + r;
+        isCircle = true;
     } else {
         CCRect const& r = obj->getObjectRect();
         if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
@@ -257,6 +270,7 @@ void LevelScanner::appendIfLiveInWindow(
         wo.rotationDeg += 180.f;
     }
     wo.slopeDirection = obj->m_slopeDirection;
+    wo.isCircle = isCircle;
     wo.passable = obj->m_isPassable;
     wo.facingDown = obj->isFacingDown();
 
@@ -323,6 +337,36 @@ void LevelScanner::queryLookahead(
     // 2. Check grouped/dynamic objects (can move anywhere via Move triggers).
     for (auto const& entry : m_dynamicObjects) {
         appendIfLiveInWindow(entry, minX, maxX, minY, maxY, isPlayer2, outObjects);
+    }
+}
+
+void LevelScanner::queryLookaheadDual(
+    SimState const& state1,
+    SimState const& state2,
+    float lookaheadDist,
+    std::vector<WorldObject>& outObjects
+) const {
+    outObjects.clear();
+
+    float loX = std::min(state1.x, state2.x);
+    float hiX = std::max(state1.x, state2.x);
+    float minX = state1.goingLeft ? (loX - lookaheadDist) : (loX - 150.f);
+    float maxX = state1.goingLeft ? (hiX + 150.f) : (hiX + lookaheadDist);
+    float minY = std::min(state1.y, state2.y) - 750.f;
+    float maxY = std::max(state1.y, state2.y) + 750.f;
+
+    auto it = std::lower_bound(
+        m_staticObjects.begin(), m_staticObjects.end(),
+        minX - 90.f,
+        [](IndexedObj const& e, float val) { return e.sortX < val; }
+    );
+    for (; it != m_staticObjects.end(); ++it) {
+        if (it->sortX > maxX + 90.f) break;
+        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, false, outObjects);
+    }
+
+    for (auto const& entry : m_dynamicObjects) {
+        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, false, outObjects);
     }
 }
 

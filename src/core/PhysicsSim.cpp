@@ -12,8 +12,9 @@ constexpr float kDegToRad = kPi / 180.f;
 
 constexpr float kNormalSize = 30.f;
 constexpr float kMiniSize = 18.f;
-constexpr float kWaveHalfNormal = 4.5f;
-constexpr float kWaveHalfMini = 2.7f;
+// Exact GD PlayerObject::toggleDartMode: m_width = 10.0f, m_height = 10.0f (mini 0.6x = 6.0f).
+constexpr float kWaveHalfNormal = 5.0f;
+constexpr float kWaveHalfMini = 3.0f;
 
 // Exact Geometry Dash 2.2091 physics constants (units/sec and units/sec^2).
 // GD's internal physics tick is 1/54 s relative to world units (60Hz * 0.9x scaling):
@@ -97,6 +98,23 @@ inline bool isSafeCeilingSlideMode(PlayerMode m) noexcept {
         || m == PlayerMode::Swing;
 }
 
+// Exact GD GameObject::slopeFloorTop() & slopeWallLeft() verified against updateDebugDraw:
+//   dir 0, 7: floor /   (solid below ascending hypotenuse)
+//   dir 2, 4: floor \   (solid below descending hypotenuse)
+//   dir 1, 5: ceiling \ (solid above descending hypotenuse)
+//   dir 3, 6: ceiling / (solid above ascending hypotenuse)
+inline bool isSlopeCeiling(int dir) noexcept {
+    return (dir >= 5 && dir <= 6) || ((dir & ~2) == 1);
+}
+
+inline bool isSlopeWallLeft(int dir) noexcept {
+    return (dir >= 2 && dir <= 4) || dir == 6;
+}
+
+inline bool isSlopeAscending(int dir) noexcept {
+    return isSlopeCeiling(dir) == isSlopeWallLeft(dir);
+}
+
 } // namespace
 
 float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
@@ -161,13 +179,48 @@ float PhysicsSim::rectDistance(Rect const& a, Rect const& b) noexcept {
     return std::sqrt(dx * dx + dy * dy);
 }
 
+float PhysicsSim::circleRectDistance(Rect const& box, Rect const& circleBounds) noexcept {
+    float cx = circleBounds.centerX();
+    float cy = circleBounds.centerY();
+    float r = 0.5f * std::min(circleBounds.width(), circleBounds.height());
+    float closestX = std::clamp(cx, box.minX, box.maxX);
+    float closestY = std::clamp(cy, box.minY, box.maxY);
+    float dx = cx - closestX;
+    float dy = cy - closestY;
+    return std::sqrt(dx * dx + dy * dy) - r;
+}
+
+float PhysicsSim::slopeAirDistance(WorldObject const& slope, float cx, float cy) noexcept {
+    float x0 = slope.hitbox.minX;
+    float y0 = slope.hitbox.minY;
+    float y1 = slope.hitbox.maxY;
+    float w = std::max(slope.hitbox.width(), 1.f);
+    float h = std::max(slope.hitbox.height(), 1.f);
+    float invLen = 1.f / std::sqrt(w * w + h * h);
+
+    bool ceiling = isSlopeCeiling(slope.slopeDirection);
+    bool ascending = isSlopeAscending(slope.slopeDirection);
+
+    if (!ceiling && ascending) {
+        // Floor / : outward air normal = (-h, +w) / L through (x0, y0)
+        return (-h * (cx - x0) + w * (cy - y0)) * invLen;
+    }
+    if (!ceiling && !ascending) {
+        // Floor \ : outward air normal = (+h, +w) / L through (x0, y1)
+        return (h * (cx - x0) + w * (cy - y1)) * invLen;
+    }
+    if (ceiling && !ascending) {
+        // Ceiling \ : outward air normal = (-h, -w) / L through (x0, y1)
+        return (-h * (cx - x0) - w * (cy - y1)) * invLen;
+    }
+    // Ceiling / : outward air normal = (+h, -w) / L through (x0, y0)
+    return (h * (cx - x0) - w * (cy - y0)) * invLen;
+}
+
 float PhysicsSim::evalSlopeSurfaceY(WorldObject const& slope, float x) noexcept {
     float w = std::max(slope.hitbox.width(), 1.f);
     float t = std::clamp((x - slope.hitbox.minX) / w, 0.f, 1.f);
-    // Direction 0: ascending floor (/), 1: descending floor (\)
-    // Direction 2: descending ceiling (\), 3: ascending ceiling (/)
-    bool ascending = (slope.slopeDirection == 0 || slope.slopeDirection == 3);
-    if (ascending) {
+    if (isSlopeAscending(slope.slopeDirection)) {
         return slope.hitbox.minY + t * slope.hitbox.height();
     }
     return slope.hitbox.maxY - t * slope.hitbox.height();
@@ -432,6 +485,28 @@ StepMetrics PhysicsSim::step(
     Rect pInner = innerRect(state);
     constexpr float kSnapTolerance = 11.5f;
 
+    // Pre-pass: Special modifier blocks (D-block Wave slide, H-block safe headbonk, S-block dash stop)
+    // are processed before Solid/Slope collisions in GD's collisionCheckObjects.
+    bool touchedDBlock = false;
+    bool touchedHBlock = false;
+    for (auto const& obj : objects) {
+        if (obj.kind == ObjectKind::BlockD) {
+            if (pOuter.intersects(obj.hitbox)) {
+                touchedDBlock = true;
+                state.dartSlide = true;
+            }
+        } else if (obj.kind == ObjectKind::BlockH) {
+            if (pOuter.intersects(obj.hitbox)) {
+                touchedHBlock = true;
+                state.hitHeadSafe = true;
+            }
+        } else if (obj.kind == ObjectKind::BlockS) {
+            if (pOuter.intersects(obj.hitbox)) {
+                state.isDashing = false;
+            }
+        }
+    }
+
     for (auto const& obj : objects) {
         // Fast X-axis rejection.
         if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
@@ -440,15 +515,43 @@ StepMetrics PhysicsSim::step(
 
         switch (obj.kind) {
             case ObjectKind::None:
+            case ObjectKind::BlockD:
+            case ObjectKind::BlockH:
+            case ObjectKind::BlockS:
                 break;
 
-            case ObjectKind::Hazard:
+            case ObjectKind::Hazard: {
+                if (obj.isCircle) {
+                    float rawDist = circleRectDistance(pOuter, obj.hitbox);
+                    float dist = std::max(0.f, rawDist);
+                    if (dist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = dist;
+                    }
+                    if (rawDist <= hazardPadding * 0.75f) {
+                        state.alive = false;
+                        return metrics;
+                    }
+                } else {
+                    float dist = rectDistance(pOuter, obj.hitbox);
+                    if (dist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = dist;
+                    }
+                    if (pOuter.intersects(obj.hitbox.expanded(hazardPadding))) {
+                        state.alive = false;
+                        return metrics;
+                    }
+                }
+                break;
+            }
+
             case ObjectKind::HazardSlope: {
-                float dist = rectDistance(pOuter, obj.hitbox);
+                float dBox = rectDistance(pOuter, obj.hitbox);
+                float dPlane = slopeAirDistance(obj, state.x, state.y) - half;
+                float dist = std::max(dBox, std::max(0.f, dPlane));
                 if (dist < metrics.nearestHazardDist) {
                     metrics.nearestHazardDist = dist;
                 }
-                if (pOuter.intersects(obj.hitbox.expanded(hazardPadding))) {
+                if (pOuter.expanded(hazardPadding).intersects(obj.hitbox) && dPlane <= hazardPadding) {
                     state.alive = false;
                     return metrics;
                 }
@@ -459,8 +562,8 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::Breakable: {
                 if (obj.passable) break;
 
-                // Track clearance to solid front/wall surfaces for smooth corridor flying.
-                if (state.mode == PlayerMode::Wave) {
+                // Wave dies on touching any Solid block unless currently protected by a D-block!
+                if (state.mode == PlayerMode::Wave && !state.dartSlide) {
                     float dist = rectDistance(pOuter, obj.hitbox);
                     if (dist < metrics.nearestHazardDist) {
                         metrics.nearestHazardDist = dist;
@@ -496,9 +599,12 @@ StepMetrics PhysicsSim::step(
                 bool trailingSafe = (dirX > 0.f)
                     ? (pOuter.minX <= obj.hitbox.maxX - 2.5f)
                     : (pOuter.maxX >= obj.hitbox.minX + 2.5f);
+                bool canSlideCeiling = isSafeCeilingSlideMode(state.mode)
+                    || state.hitHeadSafe
+                    || (state.mode == PlayerMode::Wave && state.dartSlide);
 
                 if (fromTop) {
-                    if (!state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
+                    if (!state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.maxY + half;
                         if (state.vy < 0.f) state.vy = 0.f;
                         if (!state.upsideDown) {
@@ -517,7 +623,7 @@ StepMetrics PhysicsSim::step(
                         return metrics;
                     }
                 } else if (fromBottom) {
-                    if (state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
+                    if (state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.minY - half;
                         if (state.vy > 0.f) state.vy = 0.f;
                         if (state.upsideDown) {
@@ -547,11 +653,39 @@ StepMetrics PhysicsSim::step(
             }
 
             case ObjectKind::Slope: {
-                if (obj.passable || !pOuter.intersects(obj.hitbox)) break;
+                if (obj.passable) break;
+
+                float dBox = rectDistance(pOuter, obj.hitbox);
+                float dPlane = slopeAirDistance(obj, state.x, state.y) - half;
+                float triDist = std::max(dBox, std::max(0.f, dPlane));
+
+                // CRITICAL: In GD (PlayerObject::collidedWithSlopeInternal), touching ANY slope kills
+                // Wave unless protected by a D-block (m_stateDartSlide > 0)!
+                // Using exact right-triangle signed distance matches GD's slopeHeightOffset = half/cos(theta)
+                // and lets LivePlanner center dead-middle inside Deadlocked's 45-degree diagonal corridors!
+                if (state.mode == PlayerMode::Wave && !state.dartSlide) {
+                    if (triDist < metrics.nearestHazardDist) {
+                        metrics.nearestHazardDist = triDist;
+                    }
+                    float slopePad = hazardPadding * 0.6f;
+                    if (pOuter.expanded(slopePad).intersects(obj.hitbox) && dPlane <= slopePad) {
+                        state.alive = false;
+                        return metrics;
+                    }
+                    break;
+                }
+
+                if (!pOuter.intersects(obj.hitbox)) break;
+
                 float surfaceY = evalSlopeSurfaceY(obj, state.x);
-                bool isCeilingSlope = (obj.slopeDirection == 2 || obj.slopeDirection == 3);
-                if (!isCeilingSlope) {
-                    float minY = surfaceY + half;
+                bool ceilingSlope = isSlopeCeiling(obj.slopeDirection);
+                float w = std::max(obj.hitbox.width(), 1.f);
+                float h = std::max(obj.hitbox.height(), 1.f);
+                float cosAngle = w / std::sqrt(w * w + h * h);
+                float slopeOffset = half / std::max(0.25f, cosAngle);
+
+                if (!ceilingSlope) {
+                    float minY = std::min(surfaceY + slopeOffset, obj.hitbox.maxY + half);
                     if (state.y < minY && prevY >= surfaceY - kSnapTolerance) {
                         state.y = minY;
                         if (state.vy < 0.f) state.vy = 0.f;
@@ -560,7 +694,7 @@ StepMetrics PhysicsSim::step(
                         pInner = innerRect(state);
                     }
                 } else {
-                    float maxY = surfaceY - half;
+                    float maxY = std::max(surfaceY - slopeOffset, obj.hitbox.minY - half);
                     if (state.y > maxY && prevY <= surfaceY + kSnapTolerance) {
                         state.y = maxY;
                         if (state.vy > 0.f) state.vy = 0.f;
@@ -877,6 +1011,10 @@ StepMetrics PhysicsSim::step(
             }
         }
     }
+
+    // Refresh D-block / H-block temporary flags so they only persist while touching those blocks.
+    state.dartSlide = touchedDBlock;
+    state.hitHeadSafe = touchedHBlock;
 
     if (landedThisStep) {
         state.onGround = true;
