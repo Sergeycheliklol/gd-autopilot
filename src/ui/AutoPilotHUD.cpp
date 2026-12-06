@@ -70,8 +70,10 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
     auto const& cfg = engine.config();
     auto snap = engine.hudSnapshot();
 
-    // Update corner HUD badge.
-    bool showBadge = cfg.showHud && (snap.enabled || snap.hasSavedMacro);
+    // Update corner HUD badge (can be toggled live with F9 or auto-hidden in Replay).
+    bool showBadge = cfg.showHud
+        && !(cfg.hideHudInReplay && snap.mode == BotMode::Replay)
+        && (snap.enabled || snap.hasSavedMacro);
     if (m_bg) {
         m_bg->setVisible(showBadge);
     }
@@ -114,7 +116,7 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
             ));
         }
 
-        m_noteLabel->setText(snap.statusNote.empty() ? "F6: Toggle | F7: Mode | F8: Path" : snap.statusNote);
+        m_noteLabel->setText(snap.statusNote.empty() ? "F6:Bot | F7:Mode | F8:Path | F9:HUD" : snap.statusNote);
     }
 
     // Update world-space predicted trajectory drawing.

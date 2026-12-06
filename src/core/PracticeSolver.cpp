@@ -401,7 +401,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             default:
                 break;
         }
-    } else if (isFlightMode && k <= 6) {
+    } else if (isFlightMode && k <= 8) {
         switch (k) {
             case 0:
                 invertWindow(trial, std::max(node.tick, anchorTick - 96), anchorTick + 16);
@@ -413,26 +413,37 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 invertWindow(trial, std::max(node.tick, anchorTick - 240), std::max(node.tick, anchorTick - 64));
                 break;
             case 3:
-                // Pulsed straight-fly before death
+                // Tight straight-fly pulses (28 units = 58ms period) before death
+                clearWindow(trial, std::max(node.tick, anchorTick - 196), anchorTick);
+                for (int t = std::max(node.tick, anchorTick - 196); t < anchorTick; t += 28) {
+                    trial.push_back({ t, t + 14 });
+                }
+                break;
+            case 4:
+                // Opposite-phase tight straight-fly pulses
+                clearWindow(trial, std::max(node.tick, anchorTick - 196), anchorTick);
+                for (int t = std::max(node.tick, anchorTick - 182); t < anchorTick; t += 28) {
+                    trial.push_back({ t, t + 14 });
+                }
+                break;
+            case 5:
+                // Medium straight-fly pulses (48 units = 100ms period)
                 clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
                 for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 48) {
                     trial.push_back({ t, t + 24 });
                 }
                 break;
-            case 4:
-                // Opposite-phase straight-fly
-                clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                for (int t = std::max(node.tick, anchorTick - 168); t < anchorTick; t += 48) {
-                    trial.push_back({ t, t + 24 });
-                }
-                break;
-            case 5:
+            case 6:
                 // Hold full climb before death
                 trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 24 });
                 break;
-            case 6:
+            case 7:
                 // Full drop before death
                 clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 24);
+                break;
+            case 8:
+                // Early entry correction
+                invertWindow(trial, std::max(node.tick, anchorTick - 320), std::max(node.tick, anchorTick - 120));
                 break;
             default:
                 break;
@@ -459,11 +470,14 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     } else if (k <= 12) {
         // No nearby jump in genome: sweep fresh jump lead distances every ~20 units (13u) before death!
-        static constexpr int kLeadOffsets[] = { 32, 52, 72, 92, 114, 138, 164, 192, 224, 62, 102, 150, 208 };
-        static constexpr int kDurations[]   = { 24, 24, 24, 24,  24,  28,  28,  32,  32, 80,  80,  96,  96 };
+        // For Robot, mix short taps (24) and full-boost holds (136 = 0.28s) to clear tall pillars!
+        static constexpr int kLeadOffsets[]   = { 32, 52, 72, 92, 114, 138, 164, 192, 224, 62, 102, 150, 208 };
+        static constexpr int kDurationsCube[] = { 24, 24, 24, 24,  24,  28,  28,  32,  32, 80,  80,  96,  96 };
+        static constexpr int kDurationsRob[]  = { 132, 132, 72, 132, 24, 136, 72, 136, 24, 136, 100, 136, 136 };
         int idx = k % 13;
         int start = std::max(node.tick, anchorTick - kLeadOffsets[idx]);
-        trial.push_back({ start, start + kDurations[idx] });
+        int dur = (node.lastDeathMode == PlayerMode::Robot) ? kDurationsRob[idx] : kDurationsCube[idx];
+        trial.push_back({ start, start + dur });
     } else {
         // Phase B: Guided evolutionary mutation inside the last window before death.
         int windowStart = std::max(node.tick, anchorTick - (isWaveMode ? 280 : 480));

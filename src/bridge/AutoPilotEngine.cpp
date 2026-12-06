@@ -48,6 +48,8 @@ PlayerFixState AutoPilotEngine::capturePlayerFix(PlayerObject* p) {
     s.touchingGround = p->m_touchingGround;
     s.isRising = p->m_isRising;
     s.hasStartedFalling = p->m_hasStartedFalling;
+    s.touchedPad = p->m_touchedPad;
+    s.accelerationOrSpeed = p->m_accelerationOrSpeed;
     s.isDashing = p->m_isDashing;
     s.dashX = p->m_dashX;
     s.dashY = p->m_dashY;
@@ -91,6 +93,8 @@ void AutoPilotEngine::applyPlayerFix(PlayerObject* p, PlayerFixState const& s) {
     p->m_touchingGround = s.touchingGround;
     p->m_isRising = s.isRising;
     p->m_hasStartedFalling = s.hasStartedFalling;
+    p->m_touchedPad = s.touchedPad;
+    p->m_accelerationOrSpeed = s.accelerationOrSpeed;
     p->m_isDashing = s.isDashing;
     p->m_dashX = s.dashX;
     p->m_dashY = s.dashY;
@@ -129,6 +133,7 @@ void AutoPilotEngine::syncConfigFromSettings() {
     m_config.maxAttemptsPerCheckpoint = static_cast<int>(mod->getSettingValue<int64_t>("max-attempts-per-checkpoint"));
 
     m_config.showHud = mod->getSettingValue<bool>("show-hud");
+    m_config.hideHudInReplay = mod->getSettingValue<bool>("hide-hud-in-replay");
     m_config.drawTrajectory = mod->getSettingValue<bool>("draw-trajectory");
 }
 
@@ -198,6 +203,16 @@ void AutoPilotEngine::setSafeMode(bool safe) {
 void AutoPilotEngine::setDrawTrajectory(bool draw) {
     m_config.drawTrajectory = draw;
     Mod::get()->setSettingValue<bool>("draw-trajectory", draw);
+}
+
+void AutoPilotEngine::setShowHud(bool show) {
+    m_config.showHud = show;
+    Mod::get()->setSettingValue<bool>("show-hud", show);
+}
+
+void AutoPilotEngine::setHideHudInReplay(bool hide) {
+    m_config.hideHudInReplay = hide;
+    Mod::get()->setSettingValue<bool>("hide-hud-in-replay", hide);
 }
 
 void AutoPilotEngine::setAutoPractice(bool autoPractice) {
@@ -715,7 +730,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
         bool stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
-            || (p1State.upsideDown != m_prevUpsideDown);
+            || (p1State.upsideDown != m_prevUpsideDown)
+            || (p1State.mini != m_prevMini);
         bool touchingOrb = (playLayer->m_player1->m_touchingRings
             && playLayer->m_player1->m_touchingRings->count() > 0)
             || (isOnePlayerDual && playLayer->m_player2->m_touchingRings
@@ -723,10 +739,18 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
             && (m_ticksSinceReplan >= 2
                 || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 12.f)));
+        bool shipUrgentReplan = (p1State.mode == PlayerMode::Ship)
+            && (m_ticksSinceReplan >= 2
+                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f)));
+        bool robotActiveBoostReplan = (p1State.mode == PlayerMode::Robot)
+            && p1State.robotBoosting
+            && (m_ticksSinceReplan >= 2);
         bool forceReplan = (m_ticksSinceReplan == 0)
             || stateTransition
             || touchingOrb
-            || waveUrgentReplan;
+            || waveUrgentReplan
+            || shipUrgentReplan
+            || robotActiveBoostReplan;
 
         if (forceReplan || m_ticksSinceReplan >= interval) {
             float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
@@ -782,6 +806,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     m_prevOnGround = p1State.onGround;
     m_prevUpsideDown = p1State.upsideDown;
+    m_prevMini = p1State.mini;
     m_prevPlayerMode = p1State.mode;
 
     cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();

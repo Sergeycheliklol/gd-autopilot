@@ -19,7 +19,7 @@ AutoPilotPopup* AutoPilotPopup::create() {
 }
 
 bool AutoPilotPopup::init() {
-    if (!Popup::init(380.f, 275.f)) return false;
+    if (!Popup::init(380.f, 308.f)) return false;
 
     this->setTitle("GD AutoPilot");
     auto size = m_mainLayer->getContentSize();
@@ -41,28 +41,40 @@ bool AutoPilotPopup::init() {
         return toggler;
     };
 
-    m_enabledToggler = addToggleRow(216.f, "Enable AutoPilot (F6)", cfg.enabled,
+    m_enabledToggler = addToggleRow(250.f, "Enable AutoPilot (F6)", cfg.enabled,
         [this](Toggler*, bool toggled) {
             AutoPilotEngine::get().setEnabled(toggled, true);
             this->refreshStateLabels();
         }
     );
 
-    m_safeModeToggler = addToggleRow(186.f, "Safe Mode (Protect Account)", cfg.safeMode,
+    m_safeModeToggler = addToggleRow(224.f, "Safe Mode (Protect Account)", cfg.safeMode,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setSafeMode(toggled);
         }
     );
 
-    m_autoPracticeToggler = addToggleRow(156.f, "Auto-Enter Practice Mode", cfg.autoPractice,
+    m_autoPracticeToggler = addToggleRow(198.f, "Auto-Enter Practice Mode", cfg.autoPractice,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setAutoPractice(toggled);
         }
     );
 
-    m_drawPathToggler = addToggleRow(126.f, "Draw AI Predicted Path (F8)", cfg.drawTrajectory,
+    m_drawPathToggler = addToggleRow(172.f, "Draw AI Predicted Path (F8)", cfg.drawTrajectory,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setDrawTrajectory(toggled);
+        }
+    );
+
+    m_showHudToggler = addToggleRow(146.f, "Show Top-Left HUD (F9)", cfg.showHud,
+        [](Toggler*, bool toggled) {
+            AutoPilotEngine::get().setShowHud(toggled);
+        }
+    );
+
+    m_hideHudReplayToggler = addToggleRow(120.f, "Hide HUD During Replay", cfg.hideHudInReplay,
+        [](Toggler*, bool toggled) {
+            AutoPilotEngine::get().setHideHudInReplay(toggled);
         }
     );
 
@@ -137,6 +149,8 @@ void AutoPilotPopup::refreshStateLabels() {
     if (m_safeModeToggler) m_safeModeToggler->setToggled(cfg.safeMode, false);
     if (m_autoPracticeToggler) m_autoPracticeToggler->setToggled(cfg.autoPractice, false);
     if (m_drawPathToggler) m_drawPathToggler->setToggled(cfg.drawTrajectory, false);
+    if (m_showHudToggler) m_showHudToggler->setToggled(cfg.showHud, false);
+    if (m_hideHudReplayToggler) m_hideHudReplayToggler->setToggled(cfg.hideHudInReplay, false);
 
     if (m_modeValueLabel) {
         m_modeValueLabel->setText(botModeToDisplayName(cfg.mode));

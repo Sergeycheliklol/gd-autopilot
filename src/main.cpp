@@ -40,5 +40,27 @@ $on_mod(Loaded) {
         )->show();
     });
 
-    log::info("GD AutoPilot v1.7.0 loaded (Geode v6 / GD 2.2091)");
+    listenForKeybindSettingPresses("toggle-hud-key", [](Keybind const&, bool down, bool repeat, double) {
+        if (!down || repeat) return;
+        if (!PlayLayer::get()) return;
+        auto& engine = AutoPilotEngine::get();
+        auto const& cfg = engine.config();
+        bool currentlyHiddenByReplay = (cfg.mode == BotMode::Replay && cfg.hideHudInReplay);
+        if (currentlyHiddenByReplay) {
+            engine.setHideHudInReplay(false);
+            engine.setShowHud(true);
+            return;
+        }
+        bool next = !cfg.showHud;
+        engine.setShowHud(next);
+        if (cfg.mode != BotMode::Replay) {
+            Notification::create(
+                next ? "AutoPilot HUD: ON" : "AutoPilot HUD: OFF",
+                NotificationIcon::Info,
+                1.0f
+            )->show();
+        }
+    });
+
+    log::info("GD AutoPilot v1.8.0 loaded (Geode v6 / GD 2.2091)");
 }

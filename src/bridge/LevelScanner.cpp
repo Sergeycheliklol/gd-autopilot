@@ -172,9 +172,17 @@ SimState LevelScanner::extractPlayerState(
     s.goingLeft = player->m_isGoingLeft;
     s.onGround = player->m_isOnGround;
     s.holding = currentlyHolding;
-    // Match GD's PlayerObject::ringJump: an orb can ONLY trigger while BOTH jump is buffered
-    // AND m_stateRingJump is true (holding after a ground jump clears m_stateRingJump!).
+    // Match GD's PlayerObject::ringJump & Robot updateJump: both orbs and Robot takeoffs
+    // require BOTH m_jumpBuffered AND m_stateRingJump to be true!
     s.jumpBuffered = player->m_jumpBuffered && player->m_stateRingJump;
+
+    // Exact GD 2.2 Robot variable-jump boost state (PlayerObject::updateJump).
+    s.robotBoosting = player->m_isRobot
+        && player->m_isRising
+        && !player->m_touchedPad
+        && (player->m_accelerationOrSpeed < 1.5);
+    s.robotBoostProgress = static_cast<float>(std::clamp(player->m_accelerationOrSpeed, 0.0, 1.5));
+    s.fixGravityBug = player->m_fixGravityBug;
 
     s.isDashing = player->m_isDashing;
     // PlayerObject::m_dashAngle is stored in DEGREES (converted via * 0.017453f in startDashing).

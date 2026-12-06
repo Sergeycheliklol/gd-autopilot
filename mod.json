@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v1.7.0",
+	"version": "v1.8.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -147,8 +147,14 @@
 		"show-hud": {
 			"type": "bool",
 			"name": "Show Status HUD",
-			"description": "Displays current AutoPilot mode, input state, and solver progress in the corner of the screen.",
+			"description": "Displays current AutoPilot mode, input state, and solver progress in the top-left corner of the screen.",
 			"default": true
+		},
+		"hide-hud-in-replay": {
+			"type": "bool",
+			"name": "Hide HUD During Replay",
+			"description": "Automatically hides the top-left AutoPilot badge during Macro Replay for clean playback/recordings.",
+			"default": false
 		},
 		"draw-trajectory": {
 			"type": "bool",
@@ -179,6 +185,13 @@
 			"name": "Toggle AI Path Overlay",
 			"description": "Show or hide the AI predicted trajectory lines.",
 			"default": "F8",
+			"category": "gameplay"
+		},
+		"toggle-hud-key": {
+			"type": "keybind",
+			"name": "Toggle Status HUD",
+			"description": "Show or hide the top-left AutoPilot badge live at any time (works during Replay).",
+			"default": "F9",
 			"category": "gameplay"
 		}
 	}

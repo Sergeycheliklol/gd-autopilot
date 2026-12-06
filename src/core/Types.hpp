@@ -146,8 +146,12 @@ struct SimState {
     bool holding = false;
     bool jumpBuffered = false;
 
-    // Robot jump boost state
-    float robotBoostTimer = 0.f;
+    // Robot jump boost state (exact GD 2.2: m_isRising && !m_touchedPad && m_accelerationOrSpeed < 1.5)
+    bool robotBoosting = false;
+    float robotBoostProgress = 0.f;
+
+    // Legacy 2.1 vs 2.2 upside-down Ship/UFO gravity flag (PlayerObject::m_fixGravityBug)
+    bool fixGravityBug = true;
 
     // Dash orb state
     bool isDashing = false;
@@ -190,6 +194,7 @@ struct BotConfig {
     int maxAttemptsPerCheckpoint = 18;
 
     bool showHud = true;
+    bool hideHudInReplay = false;
     bool drawTrajectory = true;
 };
 

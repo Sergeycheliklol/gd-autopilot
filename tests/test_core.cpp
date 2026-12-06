@@ -440,6 +440,169 @@ void testDeadlocked3xWaveAndMiniWave() {
     }
 }
 
+void testDeadlockedRobotMechanics() {
+    // 1. Verify exact GD 2.2 Robot physics:
+    //    - Holding across landing without releasing MUST NOT auto-jump.
+    //    - Short tap produces a crisp micro-hop (~18..28u).
+    //    - Full 0.28s hold climbs ~100u (3.3+ blocks, far higher than Cube's 65u!).
+    {
+        std::vector<WorldObject> empty;
+        ActivatedSet act{};
+
+        SimState stuckHold{};
+        stuckHold.mode = PlayerMode::Robot;
+        stuckHold.y = kGroundFloorY + 15.f;
+        stuckHold.onGround = true;
+        stuckHold.holding = true;
+        stuckHold.jumpBuffered = false; // m_stateRingJump == false!
+        PhysicsSim::step(stuckHold, true, 1.f / 60.f, empty, act, 0.f);
+        assert(stuckHold.onGround && stuckHold.vy == 0.f && "Robot must NOT auto-jump without releasing first!");
+
+        SimState shortHop{};
+        shortHop.mode = PlayerMode::Robot;
+        shortHop.y = kGroundFloorY + 15.f;
+        shortHop.onGround = true;
+        float maxShortY = shortHop.y;
+        for (int i = 0; i < 40; ++i) {
+            PhysicsSim::step(shortHop, i == 0, 1.f / 60.f, empty, act, 0.f);
+            maxShortY = std::max(maxShortY, shortHop.y);
+        }
+        float shortGain = maxShortY - (kGroundFloorY + 15.f);
+        assert(shortGain > 15.f && shortGain < 35.f && "1-frame Robot tap should produce a ~20u micro-hop!");
+
+        SimState fullBoost{};
+        fullBoost.mode = PlayerMode::Robot;
+        fullBoost.y = kGroundFloorY + 15.f;
+        fullBoost.onGround = true;
+        float maxFullY = fullBoost.y;
+        for (int i = 0; i < 60; ++i) {
+            PhysicsSim::step(fullBoost, i < 18, 1.f / 60.f, empty, act, 0.f);
+            maxFullY = std::max(maxFullY, fullBoost.y);
+        }
+        float fullGain = maxFullY - (kGroundFloorY + 15.f);
+        assert(fullGain > 92.f && fullGain < 118.f && "Full Robot hold must reach ~102u (3.4 blocks)!");
+    }
+
+    // 2. Deadlocked-style Robot gauntlet:
+    //    Starts grounded WHILE HOLDING (must release-and-repress!), clears a low-ceiling micro-hop,
+    //    then full-boosts onto a 3-block (90u) tall pillar impossible for a regular Cube!
+    {
+        std::vector<WorldObject> objs;
+        // Single spike under a low ceiling hazard (y = 165..195 -> 75u above floor: full boost hits ceiling!)
+        objs.push_back(WorldObject{ 901, ObjectKind::Hazard, { 212.f, kGroundFloorY + 6.f, 218.f, kGroundFloorY + 18.f } });
+        objs.push_back(WorldObject{ 902, ObjectKind::Hazard, { 180.f, kGroundFloorY + 75.f, 270.f, kGroundFloorY + 105.f } });
+
+        // Tall 3-block (90u) pillar at x = 470..640 — requires holding Robot boost!
+        objs.push_back(WorldObject{ 903, ObjectKind::Solid, { 470.f, kGroundFloorY, 640.f, kGroundFloorY + 90.f } });
+
+        SimState state{};
+        state.x = 0.f;
+        state.y = kGroundFloorY + 15.f;
+        state.mode = PlayerMode::Robot;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+        state.holding = true;       // Simulates exiting Ship portal while still holding button!
+        state.jumpBuffered = false; // m_stateRingJump == false!
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        bool landedOn3BlockPillar = false;
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 150; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Robot AI must release-repress, micro-hop under ceiling, and boost onto 3-block pillar!");
+            if (state.onGround && state.y >= kGroundFloorY + 100.f) {
+                landedOn3BlockPillar = true;
+            }
+        }
+        assert(landedOn3BlockPillar && "Robot AI must full-boost onto the 90u (3-block) pillar!");
+        assert(state.x > 640.f);
+        std::cout << "[PASS] testDeadlockedRobotMechanics (reached x=" << state.x << ")\n";
+    }
+}
+
+void testTightShipAndMiniShipCorridor() {
+    // 1. Verify exact GD 2.2 asymmetric Ship acceleration (strong dive recovery + strong release braking).
+    {
+        std::vector<WorldObject> empty;
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+
+        SimState diveRec{};
+        diveRec.mode = PlayerMode::Ship;
+        diveRec.y = 200.f;
+        diveRec.vy = -100.f; // fallingBugged == true
+        PhysicsSim::step(diveRec, true, dt, empty, act, 0.f);
+        float accelDiveRec = (diveRec.vy - (-100.f)) / dt;
+
+        SimState climbMore{};
+        climbMore.mode = PlayerMode::Ship;
+        climbMore.y = 200.f;
+        climbMore.vy = 180.f; // fallingBugged == false
+        PhysicsSim::step(climbMore, true, dt, empty, act, 0.f);
+        float accelClimbMore = (climbMore.vy - 180.f) / dt;
+        assert(accelDiveRec > accelClimbMore + 200.f && "Ship dive recovery thrust must exceed rising thrust!");
+
+        SimState brakeTop{};
+        brakeTop.mode = PlayerMode::Ship;
+        brakeTop.y = 200.f;
+        brakeTop.vy = 200.f; // fallingBugged == false
+        PhysicsSim::step(brakeTop, false, dt, empty, act, 0.f);
+        float brakeDecel = (200.f - brakeTop.vy) / dt;
+        assert(brakeDecel > 1250.f && "Ship release braking while rising must be ~1341 u/s^2!");
+    }
+
+    // 2. Off-center high straight-fly -> S-dive -> Mini Ship Portal -> Inverted Gravity tight corridor!
+    {
+        std::vector<WorldObject> objs;
+        int id = 1000;
+        // High off-center narrow tunnel (x = 120..390, center y = 300, gap = 82u)
+        for (int i = 0; i < 9; ++i) {
+            float x = 120.f + i * 30.f;
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, 259.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 341.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        // Mini portal at x = 450
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalMini, { 445.f, kGroundFloorY, 475.f, kGroundFloorY + 300.f } });
+        // Low off-center narrow Mini Ship tunnel (x = 540..840, center y = 175, gap = 74u)
+        for (int i = 0; i < 10; ++i) {
+            float x = 540.f + i * 30.f;
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, kGroundFloorY, x + 30.f, 138.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { x, 212.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+
+        SimState state{};
+        state.x = 0.f;
+        state.y = 295.f;
+        state.mode = PlayerMode::Ship;
+        state.playerSpeed = 1.1f; // 2x speed (Deadlocked Ship speed!)
+        state.hasCeiling = true;
+        state.floorY = kGroundFloorY;
+        state.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 155; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Ship AI must straight-fly off-center high corridor, dive, and clear Mini Ship tunnel!");
+        }
+        assert(state.mini && "Mini Ship portal should have activated!");
+        assert(state.x > 900.f);
+        std::cout << "[PASS] testTightShipAndMiniShipCorridor (reached x=" << state.x << ")\n";
+    }
+}
+
 void testPracticeSolverBacktracks() {
     PracticeSolver solver;
     BotConfig cfg{};
@@ -501,8 +664,10 @@ int main() {
     testShipFliesThroughCorridor();
     testWaveNavigatesTunnel();
     testDeadlocked3xWaveAndMiniWave();
+    testDeadlockedRobotMechanics();
+    testTightShipAndMiniShipCorridor();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.7.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.8.0 core tests passed!\n";
     return 0;
 }

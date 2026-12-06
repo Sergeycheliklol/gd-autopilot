@@ -84,16 +84,23 @@ bool LivePlanner::hasNearbyOrb(
 int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
     SimState const& state = node.state;
     bool const isWave = (state.mode == PlayerMode::Wave);
-    float const yStep = isWave ? 6.f : 11.f;
+    bool const isShip = (state.mode == PlayerMode::Ship);
+    float const yStep = isWave ? 6.f : (isShip ? 8.f : 11.f);
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
-    int vyBucket = isWave ? (state.holding ? 1 : 0) : static_cast<int>(std::floor(state.vy / 90.f));
+    int vyBucket = isWave
+        ? (state.holding ? 1 : 0)
+        : static_cast<int>(std::floor(state.vy / (isShip ? 45.f : 90.f)));
+    int robotBoostBucket = (state.mode == PlayerMode::Robot && state.robotBoosting)
+        ? (1 + static_cast<int>(state.robotBoostProgress * 3.f))
+        : 0;
     int flags = (static_cast<int>(state.mode) & 7)
         | (state.upsideDown ? 8 : 0)
         | (state.holding ? 16 : 0)
         | (state.onGround ? 32 : 0)
         | (state.isDashing ? 64 : 0)
         | (state.jumpBuffered ? 128 : 0)
-        | (state.goingLeft ? 256 : 0);
+        | (state.goingLeft ? 256 : 0)
+        | ((robotBoostBucket & 7) << 9);
     int key = (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
     if (node.hasDual) {
         int dualYBucket = static_cast<int>(std::floor(node.dualState.y / (isWave ? 8.f : 14.f)));
@@ -113,6 +120,8 @@ float LivePlanner::evaluateNode(
     float score = 0.f;
     bool const isWave = (node.state.mode == PlayerMode::Wave)
         || (node.hasDual && node.dualState.mode == PlayerMode::Wave);
+    bool const isShip = !isWave && (node.state.mode == PlayerMode::Ship
+        || (node.hasDual && node.dualState.mode == PlayerMode::Ship));
 
     // 1. Survival is the #1 invariant.
     if (node.state.alive) {
@@ -122,10 +131,10 @@ float LivePlanner::evaluateNode(
     }
 
     // 2. Local hazard margin: center tightly between real slopes/walls/hazards.
-    //    Wave strongly rewards staying centered inside diagonal & horizontal corridors!
-    float const marginCap = isWave ? 22.f : 18.f;
-    float const marginWeight = isWave ? 12.0f : 8.0f;
-    float const dangerWeight = isWave ? 95.0f : 65.0f;
+    //    Wave & Ship strongly reward staying centered inside real corridors!
+    float const marginCap = isWave ? 22.f : (isShip ? 24.f : 18.f);
+    float const marginWeight = isWave ? 12.0f : (isShip ? 11.0f : 8.0f);
+    float const dangerWeight = isWave ? 95.0f : (isShip ? 90.0f : 65.0f);
     float tightMargin = std::min(node.minClearance, marginCap);
     score += tightMargin * marginWeight;
     score -= node.dangerExposure * dangerWeight;
@@ -138,30 +147,32 @@ float LivePlanner::evaluateNode(
         if (node.state.mode != PlayerMode::Robot && !node.state.isDashing) {
             score -= static_cast<float>(node.holdSteps) * 1.4f;
         } else if (node.state.mode == PlayerMode::Robot && !node.state.isDashing) {
-            score -= static_cast<float>(node.holdSteps) * 0.45f;
+            score -= static_cast<float>(node.holdSteps) * 0.35f;
         }
         score += static_cast<float>(std::min(node.elevatedGroundSteps, 45)) * 1.6f;
     }
 
     // 4. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
-    //    In Wave, keep portal-span pull very mild so it never fights diagonal slope tunnels!
+    //    Keep portal-span pull mild in Wave & Ship so it never fights off-center corridors!
     if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
         float halfSpan = std::max(0.5f * (node.state.ceilingY - node.state.floorY), 30.f);
         float normDist = std::abs(node.state.y - midY) / halfSpan;
-        score -= normDist * (isWave ? 8.f : 52.f);
+        float spanPull = isWave ? 8.f : (isShip ? 12.f : 42.f);
+        score -= normDist * spanPull;
 
         if (node.state.mode == PlayerMode::Ship || node.state.mode == PlayerMode::Swing) {
-            score -= std::abs(node.state.vy) * 0.065f;
+            score -= std::abs(node.state.vy) * 0.085f;
         }
     }
 
-    // 5. Switch penalty: smooth in Ship/Cube, light in Wave so rapid spam tunnels stay crisp!
-    score -= static_cast<float>(node.switches) * (isWave ? 0.25f : 2.2f);
+    // 5. Switch penalty: light in Wave/Ship so crisp spam and straight-fly stay responsive!
+    float const switchCost = isWave ? 0.25f : (isShip ? 0.55f : 2.2f);
+    score -= static_cast<float>(node.switches) * switchCost;
 
     // 6. Small plan continuity bonus prevents oscillation on equal-value frames.
     if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
-        score += isWave ? 1.0f : 4.0f;
+        score += isWave ? 1.0f : (isShip ? 2.0f : 4.0f);
     }
 
     // 7. Real-engine DeathZone avoidance (tight 16u radius so clean jumps flying ~22u over a
@@ -264,22 +275,27 @@ PlanResult LivePlanner::plan(
         for (auto const& parent : frontier) {
             bool const parentWave = (parent.state.mode == PlayerMode::Wave)
                 || (parent.hasDual && parent.dualState.mode == PlayerMode::Wave);
+            bool const parentShip = !parentWave && (parent.state.mode == PlayerMode::Ship
+                || (parent.hasDual && parent.dualState.mode == PlayerMode::Ship));
+            bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = hasNearbyOrb(parent.state, nearbyObjects)
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, nearbyObjects));
-            bool allowWaveZigZag = parentWave && (steps >= 2);
-            bool allowTap = !allowWaveZigZag && (steps >= 2)
-                && (isTapCapableMode(parent.state.mode, parent.state.onGround) || orbNear);
+            bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
+            bool allowTap = !allowPulse4 && (steps >= 2)
+                && (isTapCapableMode(parent.state.mode, parent.state.onGround)
+                    || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
+                    || orbNear);
 
-            // Wave gets 4 branches on multi-step segments:
+            // Wave & Ship get 4 branches on multi-step segments:
             //   0: full dive (F..F), 1: full climb (T..T),
-            //   2: up-first zig-zag (T,F,T..), 3: down-first zig-zag (F,T,F..).
-            // This lets Normal & Mini Wave cleanly track 0-deg spam, 26.5-deg, and 45-deg corridors!
-            int const numActions = allowWaveZigZag ? 4 : (allowTap ? 3 : 2);
+            //   2: up-first pulse (T,F,T..), 3: down-first pulse (F,T,F..).
+            // Enables dead-flat Ship straight-fly, 3x Wave spam, and 45-deg Mini Wave!
+            int const numActions = allowPulse4 ? 4 : (allowTap ? 3 : 2);
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
 
-                // Tight 0.5u / 0.25u safety margin so triple spikes and tight 3x Wave tunnels
+                // Tight 0.5u / 0.25u safety margin so triple spikes and tight Wave/Ship tunnels
                 // keep valid branches while dangerExposure steers dead-center!
                 float pad = (depth < 4) ? 0.5f : 0.25f;
 
@@ -289,13 +305,16 @@ PlanResult LivePlanner::plan(
                         input = false;
                     } else if (actionIdx == 1) {
                         input = true;
-                    } else if (allowWaveZigZag) {
+                    } else if (allowPulse4) {
                         input = (actionIdx == 2) ? ((s % 2) == 0) : ((s % 2) == 1);
+                    } else if (parentRobot && parent.state.robotBoosting && parent.lastAction) {
+                        // Mid-boost Robot: extend boost 1 step then release cleanly for exact arc height!
+                        input = (s == 0);
                     } else {
                         if (!parent.lastAction) {
-                            input = (s == 0); // Crisp single tap
+                            input = (s == 0); // Crisp single tap / micro-hop
                         } else {
-                            input = (s > 0);  // Release 1 step then re-press (mid-air orbs!)
+                            input = (s > 0);  // Release 1 step then re-press (Robot re-jump / mid-air orbs!)
                         }
                     }
 
@@ -347,7 +366,7 @@ PlanResult LivePlanner::plan(
                     if (stepClearance < child.minClearance) {
                         child.minClearance = stepClearance;
                     }
-                    float const dangerRange = parentWave ? 22.f : 18.f;
+                    float const dangerRange = (parentWave || parentShip) ? 24.f : 18.f;
                     if (stepClearance < dangerRange) {
                         float ratio = 1.f - (stepClearance / dangerRange);
                         child.dangerExposure += ratio * ratio * (waveHighRate ? 0.5f : 1.0f);

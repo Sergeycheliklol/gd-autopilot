@@ -25,6 +25,8 @@ private:
     geode::Toggler* m_safeModeToggler = nullptr;
     geode::Toggler* m_autoPracticeToggler = nullptr;
     geode::Toggler* m_drawPathToggler = nullptr;
+    geode::Toggler* m_showHudToggler = nullptr;
+    geode::Toggler* m_hideHudReplayToggler = nullptr;
 };
 
 } // namespace autopilot

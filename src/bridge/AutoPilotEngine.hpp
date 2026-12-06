@@ -46,6 +46,8 @@ struct PlayerFixState {
     bool touchingGround = false;
     bool isRising = false;
     bool hasStartedFalling = false;
+    bool touchedPad = false;
+    double accelerationOrSpeed = 0.0;
     bool isDashing = false;
     double dashX = 0.0;
     double dashY = 0.0;
@@ -87,6 +89,8 @@ public:
     void cycleMode();
     void setSafeMode(bool safe);
     void setDrawTrajectory(bool draw);
+    void setShowHud(bool show);
+    void setHideHudInReplay(bool hide);
     void setAutoPractice(bool autoPractice);
     void setReplayAccuracyFix(bool fix);
 
@@ -180,6 +184,7 @@ private:
     int m_planStartProgress = 0;
     bool m_prevOnGround = true;
     bool m_prevUpsideDown = false;
+    bool m_prevMini = false;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
     float m_currentPercent = 0.f;
     PlayerMode m_lastPlayerMode = PlayerMode::Cube;

@@ -20,35 +20,31 @@ constexpr float kWaveHalfMini = 3.0f;
 // GD's internal physics tick is 1/54 s relative to world units (60Hz * 0.9x scaling):
 // velocity = m_yVelocity * 54.0, acceleration = m_gravity * 54.0^2 (2916.0).
 constexpr float kCubeMaxFall = 810.f; // 15.0 * 54.0
-
-constexpr float kShipThrustNormal = 1120.f;
-constexpr float kShipThrustMini = 1340.f;
-constexpr float kShipGravityNormal = 900.f;
-constexpr float kShipGravityMini = 1090.f;
-constexpr float kShipMaxUpNormal = 432.f;
-constexpr float kShipMaxDownNormal = 346.f;
-constexpr float kShipMaxUpMini = 508.f;
-constexpr float kShipMaxDownMini = 407.f;
+constexpr float kBaseVehicleGravity = 0.958199f * 2916.0f; // 2794.108 u/s^2
+constexpr float kTwiceBaseGravityVel = 2.0f * 0.958199f * 54.0f; // 103.4855 u/s
 
 constexpr float kBallGravityNormal = 1676.5f; // 0.9582 * 0.6 * 2916
 constexpr float kBallGravityMini = 1755.f;
 constexpr float kBallMaxFall = 810.f;
 
-constexpr float kUfoGravityNormal = 1580.f;
-constexpr float kUfoGravityMini = 1720.f;
-constexpr float kUfoJumpNormal = 378.f; // 7.0 * 54
-constexpr float kUfoJumpMini = 367.f;
-constexpr float kUfoMaxFall = 680.f;
-
-constexpr float kRobotInitJumpNormal = 445.f;
-constexpr float kRobotInitJumpMini = 390.f;
-constexpr float kRobotBoostAccel = 1650.f;
-constexpr float kRobotMaxBoostTime = 0.24f;
-constexpr float kRobotGravityNormal = 2514.7f; // 0.9582 * 0.9 * 2916
+constexpr float kRobotBoostRate = 5.4f; // GD dt/10 where scaledDt = dt*54 -> reaches 1.5 in 0.2778s
+constexpr float kRobotMaxBoost = 1.5f;
 
 constexpr float kSwingAccelNormal = 1117.6f; // 0.9582 * 0.4 * 2916
 constexpr float kSwingAccelMini = 1676.5f;   // 0.9582 * 0.6 * 2916
 constexpr float kSwingMaxVy = 432.f;
+
+inline bool isFallingBugged(SimState const& state) noexcept {
+    // Exact PlayerObject::playerIsFallingBugged() for both 2.2 fixed & legacy 2.1 official levels.
+    if (state.fixGravityBug) {
+        float gSign = state.upsideDown ? -1.f : 1.f;
+        return (state.vy * gSign) < kTwiceBaseGravityVel;
+    }
+    if (state.upsideDown) {
+        return state.vy > kTwiceBaseGravityVel;
+    }
+    return state.vy < kTwiceBaseGravityVel;
+}
 
 inline float cubeJumpVelocity(SimState const& state) noexcept {
     // PlayerObject::updateTimeMod exact m_yStart * 54.0 per speed tier.
@@ -336,14 +332,31 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Ship: {
-                float acc = holdButton
-                    ? (state.mini ? kShipThrustMini : kShipThrustNormal)
-                    : -(state.mini ? kShipGravityMini : kShipGravityNormal);
-                state.vy += acc * gMod * gravSign * dt;
-                float maxUp = state.mini ? kShipMaxUpMini : kShipMaxUpNormal;
-                float maxDown = state.mini ? kShipMaxDownMini : kShipMaxDownNormal;
-                float signedVy = state.vy * gravSign;
-                signedVy = std::clamp(signedVy, -maxDown, maxUp);
+                // Exact GD 2.2091 PlayerObject::updateJump Ship acceleration (4 asymmetric regimes):
+                //   Hold + falling:  +0.5 / sizeFactor * rawGrav  (+1397 normal / +1644 mini)
+                //   Hold + rising:   +0.4 / sizeFactor * rawGrav  (+1118 normal / +1315 mini)
+                //   Free + falling:  -0.32 / sizeFactor * grav    (-894  normal / -1052 mini)
+                //   Free + rising:   -0.48 / sizeFactor * grav    (-1341 normal / -1578 mini)
+                float const sizeFactor = state.mini ? 0.85f : 1.0f;
+                bool const fallingBugged = isFallingBugged(state);
+
+                float shipYVelFactor = 0.8f;
+                if (holdButton) {
+                    shipYVelFactor = -1.0f;
+                } else if (!fallingBugged) {
+                    shipYVelFactor = 1.2f;
+                }
+
+                float const effectiveBaseGrav = (shipYVelFactor >= 0.f)
+                    ? (kBaseVehicleGravity * gMod)
+                    : kBaseVehicleGravity;
+                float const gravCoeff = (holdButton && fallingBugged) ? 0.5f : 0.4f;
+                float const acc = -shipYVelFactor * effectiveBaseGrav * gravCoeff / sizeFactor;
+
+                state.vy += acc * gravSign * dt;
+                float const maxUp = (8.0f / sizeFactor) * 54.0f;
+                float const maxDown = (6.4f / sizeFactor) * 54.0f;
+                float const signedVy = std::clamp(state.vy * gravSign, -maxDown, maxUp);
                 state.vy = signedVy * gravSign;
                 state.onGround = false;
                 break;
@@ -367,18 +380,24 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::UFO: {
+                float const sizeFactor = state.mini ? 0.85f : 1.0f;
                 if (risingEdge) {
-                    state.vy = (state.mini ? kUfoJumpMini : kUfoJumpNormal) * gravSign;
-                    startVy = state.vy;
+                    float const jumpSpeed = (state.mini ? (8.0f * 0.85f) : 7.0f) * 54.0f;
+                    if (state.vy * gravSign < jumpSpeed) {
+                        state.vy = jumpSpeed * gravSign;
+                        startVy = state.vy;
+                    }
                     state.onGround = false;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                 }
-                float grav = (state.mini ? kUfoGravityMini : kUfoGravityNormal) * gMod;
+                float const ufoFactor = isFallingBugged(state) ? 0.8f : 1.2f;
+                float const grav = kBaseVehicleGravity * gMod * ufoFactor * 0.5f / sizeFactor;
                 state.vy -= grav * gravSign * dt;
-                if (state.vy * gravSign < -kUfoMaxFall) {
-                    state.vy = -kUfoMaxFall * gravSign;
-                }
+                float const maxUp = (8.0f / sizeFactor) * 54.0f;
+                float const maxDown = (6.4f / sizeFactor) * 54.0f;
+                float const signedVy = std::clamp(state.vy * gravSign, -maxDown, maxUp);
+                state.vy = signedVy * gravSign;
                 break;
             }
             case PlayerMode::Wave: {
@@ -389,24 +408,42 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Robot: {
-                if (state.onGround && holdButton) {
-                    state.vy = (state.mini ? kRobotInitJumpMini : kRobotInitJumpNormal) * gravSign;
+                // Exact GD 2.2091 PlayerObject::updateJump Robot physics:
+                // - Takeoff requires fresh press / buffered press (m_jumpBuffered && m_stateRingJump);
+                //   holding continuously across a landing or portal NEVER auto-jumps!
+                // - Initial impulse = 0.5 * cubeJumpVelocity (302 u/s normal, 241 u/s mini).
+                // - While holding in mid-air up to m_accelerationOrSpeed == 1.5 (0.2778s),
+                //   +gravity and -gravity cancel to EXACT ZERO vertical gravity (constant climb!),
+                //   yielding variable jump heights from 18u (tap) up to 102u (3.4-block full hold).
+                float const robotGrav = cubeGravity(state) * 0.9f * gMod;
+                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                    state.vy = cubeJumpVelocity(state) * 0.5f * gravSign;
                     startVy = state.vy;
-                    state.robotBoostTimer = kRobotMaxBoostTime;
+                    state.robotBoosting = true;
+                    state.robotBoostProgress = 0.f;
                     state.onGround = false;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
-                } else if (holdButton && state.robotBoostTimer > 0.f) {
-                    float boostDt = std::min(dt, state.robotBoostTimer);
-                    state.vy += kRobotBoostAccel * gravSign * boostDt;
-                    state.robotBoostTimer -= boostDt;
-                } else if (!holdButton) {
-                    state.robotBoostTimer = 0.f;
-                }
-                float grav = kRobotGravityNormal * gMod;
-                state.vy -= grav * gravSign * dt;
-                if (state.vy * gravSign < -kCubeMaxFall) {
-                    state.vy = -kCubeMaxFall * gravSign;
+                } else if (state.robotBoosting && holdButton && state.robotBoostProgress < kRobotMaxBoost) {
+                    float const remBoostSec = (kRobotMaxBoost - state.robotBoostProgress) / kRobotBoostRate;
+                    if (dt <= remBoostSec) {
+                        state.robotBoostProgress += dt * kRobotBoostRate;
+                    } else {
+                        state.robotBoostProgress = kRobotMaxBoost;
+                        float const coastDt = dt - remBoostSec;
+                        state.vy -= robotGrav * gravSign * coastDt;
+                    }
+                    if (isFallingBugged(state)) {
+                        state.robotBoosting = false;
+                    }
+                } else {
+                    state.vy -= robotGrav * gravSign * dt;
+                    if (state.vy * gravSign < -kCubeMaxFall) {
+                        state.vy = -kCubeMaxFall * gravSign;
+                    }
+                    if (!holdButton || isFallingBugged(state)) {
+                        state.robotBoosting = false;
+                    }
                 }
                 break;
             }
@@ -460,7 +497,8 @@ StepMetrics PhysicsSim::step(
         if (state.vy < 0.f) state.vy = 0.f;
         if (!state.upsideDown) {
             landedThisStep = true;
-            state.robotBoostTimer = 0.f;
+            state.robotBoosting = false;
+            state.robotBoostProgress = kRobotMaxBoost;
         }
     }
 
@@ -471,7 +509,8 @@ StepMetrics PhysicsSim::step(
             if (state.vy > 0.f) state.vy = 0.f;
             if (state.upsideDown) {
                 landedThisStep = true;
-                state.robotBoostTimer = 0.f;
+                state.robotBoosting = false;
+                state.robotBoostProgress = kRobotMaxBoost;
             }
         }
     } else if (state.y > state.ceilingY + 250.f || state.y < state.floorY - 250.f) {
@@ -610,7 +649,8 @@ StepMetrics PhysicsSim::step(
                         if (!state.upsideDown) {
                             if (trailingSafe) {
                                 landedThisStep = true;
-                                state.robotBoostTimer = 0.f;
+                                state.robotBoosting = false;
+                                state.robotBoostProgress = kRobotMaxBoost;
                             } else {
                                 state.onGround = false;
                             }
@@ -629,7 +669,8 @@ StepMetrics PhysicsSim::step(
                         if (state.upsideDown) {
                             if (trailingSafe) {
                                 landedThisStep = true;
-                                state.robotBoostTimer = 0.f;
+                                state.robotBoosting = false;
+                                state.robotBoostProgress = kRobotMaxBoost;
                             } else {
                                 state.onGround = false;
                             }
@@ -726,6 +767,7 @@ StepMetrics PhysicsSim::step(
                 metrics.hitOrbOrPad = true;
                 landedThisStep = false;
                 state.onGround = false;
+                state.robotBoosting = false;
 
                 if (obj.reversesPlayer) {
                     state.goingLeft = !state.goingLeft;
@@ -789,6 +831,7 @@ StepMetrics PhysicsSim::step(
                 metrics.hitOrbOrPad = true;
                 landedThisStep = false;
                 state.onGround = false;
+                state.robotBoosting = false;
 
                 if (obj.reversesPlayer) {
                     state.goingLeft = !state.goingLeft;
@@ -941,6 +984,8 @@ StepMetrics PhysicsSim::step(
                         state.hasCeiling = false;
                         state.floorY = kGroundFloorY;
                         state.ceilingY = 3000.f;
+                        state.robotBoosting = false;
+                        state.robotBoostProgress = kRobotMaxBoost;
                         break;
                     case ObjectKind::PortalShip:
                         setBoundedMode(PlayerMode::Ship, 300.f);

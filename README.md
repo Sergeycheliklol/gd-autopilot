@@ -44,6 +44,7 @@ GD AutoPilot combines two AI/solving engines with a state-anchored macro system:
   - `F6` — Enable / disable AutoPilot
   - `F7` — Cycle bot mode (`HYBRID AI+SOLVE` → `LIVE AI` → `PRACTICE SOLVER` → `MACRO REPLAY`)
   - `F8` — Toggle predicted AI trajectory overlay (green = chosen path, red = rejected lethal branches)
+  - `F9` — Show / hide the top-left AutoPilot HUD badge live at any time (works during Replay; can also auto-hide in Replay via **Hide HUD During Replay**)
 
 ### Download & Installation
 
@@ -127,6 +128,7 @@ cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\
   - `F6` — Включить / выключить AutoPilot
   - `F7` — Переключить режим (`HYBRID AI+SOLVE` → `LIVE AI` → `PRACTICE SOLVER` → `MACRO REPLAY`)
   - `F8` — Показать / скрыть отрисовку предсказанной траектории ИИ (зелёная — выбранный путь, красные — отброшенные смертельные ветки)
+  - `F9` — Показать / скрыть верхнюю левую плашку HUD в любой момент, включая **Replay** (также доступна опция **Hide HUD During Replay**)
 
 ### Скачивание и установка
 
