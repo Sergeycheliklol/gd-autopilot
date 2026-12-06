@@ -895,25 +895,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             unsigned r = m_rng() % 100;
             if (r < 25) {
                 // Single-point crossover combining elite[0] prefix + elite[1] suffix!
-                if (op == 3 && !trial.empty() && !isWaveMode && !isShipMode) {
-                // Split a sustained hold into a crisp tap + release gap + mid-air orb tap!
-                std::vector<size_t> candidates;
-                for (size_t i = 0; i < trial.size(); ++i) {
-                    if (trial[i].endTick >= windowStart && trial[i].endTick - trial[i].startTick >= 24) {
-                        candidates.push_back(i);
-                    }
-                }
-                if (!candidates.empty()) {
-                    size_t pick = candidates[m_rng() % candidates.size()];
-                    int s0 = trial[pick].startTick;
-                    int tapEnd = s0 + 18;
-                    int gap = 14 + static_cast<int>(m_rng() % 44);
-                    trial[pick].endTick = tapEnd;
-                    trial.push_back({ tapEnd + gap, tapEnd + gap + 22 });
-                    continue;
-                }
-            }
-            int span = std::max(24, windowEnd - windowStart);
+                int span = std::max(24, windowEnd - windowStart);
                 int cutTick = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
                 std::vector<HoldInterval> child;
                 for (auto const& iv : node.elites[0].intervals) {
@@ -970,25 +952,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 }
             }
             if (op == 2 && !tapLikeMode) {
-                if (op == 3 && !trial.empty() && !isWaveMode && !isShipMode) {
-                // Split a sustained hold into a crisp tap + release gap + mid-air orb tap!
-                std::vector<size_t> candidates;
-                for (size_t i = 0; i < trial.size(); ++i) {
-                    if (trial[i].endTick >= windowStart && trial[i].endTick - trial[i].startTick >= 24) {
-                        candidates.push_back(i);
-                    }
-                }
-                if (!candidates.empty()) {
-                    size_t pick = candidates[m_rng() % candidates.size()];
-                    int s0 = trial[pick].startTick;
-                    int tapEnd = s0 + 18;
-                    int gap = 14 + static_cast<int>(m_rng() % 44);
-                    trial[pick].endTick = tapEnd;
-                    trial.push_back({ tapEnd + gap, tapEnd + gap + 22 });
-                    continue;
-                }
-            }
-            int span = std::max(24, windowEnd - windowStart);
+                int span = std::max(24, windowEnd - windowStart);
                 int a = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
                 int len = isWaveMode
                     ? (10 + static_cast<int>(m_rng() % 42))
