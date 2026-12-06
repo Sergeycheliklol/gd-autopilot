@@ -26,9 +26,11 @@ struct SafeMemoryWaypoint {
     int confidence = 1;
 };
 
-// A suspected fake/trap orb that repeatedly caused death shortly after being clicked.
+// A suspected fake/trap orb that repeatedly caused immediate death after being clicked.
 struct TrapOrbRecord {
     int uniqueId = 0;
+    float x = 0.f;
+    float y = 0.f;
     int failCount = 0;
 };
 
@@ -71,10 +73,11 @@ public:
     // Record verified safe breadcrumbs after conquering a difficult/memory region or beating the level.
     void recordSafePath(std::span<Vec2 const> breadcrumbs);
 
-    // Fake/trap orb learning: increment failCount on death shortly after clicking an orb;
-    // clear/decrement when clicking that orb leads to surviving well past it.
-    void recordOrbLedToDeath(int orbUniqueId);
+    // Fake/trap orb learning: increment failCount on immediate death after clicking an orb;
+    // exonerate when clicking that orb leads to survival OR when skipping it kills the player nearby!
+    void recordOrbLedToDeath(int orbUniqueId, float orbX = 0.f, float orbY = 0.f);
     void recordOrbSucceeded(int orbUniqueId);
+    void exonerateTrapOrbsNear(float deathX, float deathY);
 
     // Filter only entries inside [minX, maxX] into `outSlice` (called once per replan).
     void queryWindow(float minX, float maxX, MemorySlice& outSlice) const;

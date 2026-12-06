@@ -99,28 +99,27 @@ void LevelMemory::recordDoomedPath(
     float doomedX,
     float doomedY
 ) {
-    // Always stamp the doomed checkpoint itself with strong radius & weight.
-    upsertDangerZone(doomedX, doomedY, 48.f, 6, true);
+    // Stamp the doomed checkpoint with corridor-covering radius (auto-healed if later conquered!).
+    upsertDangerZone(doomedX, doomedY, 42.f, 4, true);
 
-    // Backpropagate along the breadcrumbs leading from the parent fork into the dead-end!
-    // Leave a tiny 45u buffer past forkX so the player can still spawn safely at forkX and turn away.
-    float const startMarkX = forkX + 45.f;
+    // Backpropagate along breadcrumbs from parent fork -> doomed CP, leaving 60u buffer past forkX.
+    float const startMarkX = forkX + 60.f;
     float lastMarkedX = -1e9f;
     for (auto const& pt : breadcrumbs) {
-        if (pt.x < startMarkX || pt.x > doomedX + 40.f) continue;
-        if (pt.x - lastMarkedX < 55.f) continue;
-        upsertDangerZone(pt.x, pt.y, 44.f, 5, true);
+        if (pt.x < startMarkX || pt.x > doomedX + 30.f) continue;
+        if (pt.x - lastMarkedX < 60.f) continue;
+        upsertDangerZone(pt.x, pt.y, 40.f, 4, true);
         lastMarkedX = pt.x;
     }
 
     // Remove any stale safe waypoints that turned out to lie inside this doomed corridor.
     std::erase_if(m_safeWaypoints, [&](SafeMemoryWaypoint const& wp) {
-        if (wp.x < startMarkX || wp.x > doomedX + 50.f) return false;
+        if (wp.x < startMarkX || wp.x > doomedX + 40.f) return false;
         for (auto const& dz : m_dangerZones) {
             if (!dz.fromBacktrack) continue;
             float dx = wp.x - dz.x;
             float dy = wp.y - dz.y;
-            if (dx * dx + dy * dy < 34.f * 34.f) return true;
+            if (dx * dx + dy * dy < 30.f * 30.f) return true;
         }
         return false;
     });
@@ -128,6 +127,29 @@ void LevelMemory::recordDoomedPath(
 
 void LevelMemory::recordSafePath(std::span<Vec2 const> breadcrumbs) {
     if (breadcrumbs.empty()) return;
+
+    // Self-healing: if a verified safe path advances >= 180u past a previously marked
+    // backtrack zone along this same trajectory, that region was NOT a true dead end!
+    float maxSafeX = breadcrumbs.front().x;
+    for (auto const& pt : breadcrumbs) {
+        if (pt.x > maxSafeX) maxSafeX = pt.x;
+    }
+    size_t const beforeDanger = m_dangerZones.size();
+    std::erase_if(m_dangerZones, [&](MemoryDangerZone const& dz) {
+        if (dz.x > maxSafeX - 180.f) return false;
+        for (auto const& pt : breadcrumbs) {
+            float dx = pt.x - dz.x;
+            float dy = pt.y - dz.y;
+            if (dx * dx + dy * dy < 58.f * 58.f) {
+                return true; // Conquered cleanly past this zone — heal it!
+            }
+        }
+        return false;
+    });
+    if (m_dangerZones.size() != beforeDanger) {
+        m_dirty = true;
+    }
+
     float lastSavedX = -1e9f;
     for (auto const& pt : breadcrumbs) {
         if (pt.x - lastSavedX < 75.f) continue;
@@ -136,11 +158,15 @@ void LevelMemory::recordSafePath(std::span<Vec2 const> breadcrumbs) {
     }
 }
 
-void LevelMemory::recordOrbLedToDeath(int orbUniqueId) {
+void LevelMemory::recordOrbLedToDeath(int orbUniqueId, float orbX, float orbY) {
     if (orbUniqueId == 0) return;
     for (auto& t : m_trapOrbs) {
         if (t.uniqueId == orbUniqueId) {
             t.failCount = std::min(t.failCount + 1, 10);
+            if (orbX != 0.f || orbY != 0.f) {
+                t.x = orbX;
+                t.y = orbY;
+            }
             m_dirty = true;
             return;
         }
@@ -148,7 +174,7 @@ void LevelMemory::recordOrbLedToDeath(int orbUniqueId) {
     if (m_trapOrbs.size() >= kMaxTrapOrbs) {
         m_trapOrbs.erase(m_trapOrbs.begin());
     }
-    m_trapOrbs.push_back(TrapOrbRecord{ orbUniqueId, 1 });
+    m_trapOrbs.push_back(TrapOrbRecord{ orbUniqueId, orbX, orbY, 1 });
     m_dirty = true;
 }
 
@@ -156,13 +182,25 @@ void LevelMemory::recordOrbSucceeded(int orbUniqueId) {
     if (orbUniqueId == 0) return;
     for (auto it = m_trapOrbs.begin(); it != m_trapOrbs.end(); ++it) {
         if (it->uniqueId == orbUniqueId) {
-            it->failCount -= 2;
-            if (it->failCount <= 0) {
-                m_trapOrbs.erase(it);
-            }
+            m_trapOrbs.erase(it);
             m_dirty = true;
             return;
         }
+    }
+}
+
+void LevelMemory::exonerateTrapOrbsNear(float deathX, float deathY) {
+    size_t const before = m_trapOrbs.size();
+    std::erase_if(m_trapOrbs, [&](TrapOrbRecord const& t) {
+        if (t.failCount < 2) return false;
+        if (t.x == 0.f && t.y == 0.f) return false;
+        float dx = deathX - t.x;
+        float dy = std::abs(deathY - t.y);
+        // Died shortly AFTER passing a suspected trap orb without clicking it -> orb was required!
+        return (dx >= -25.f && dx <= 190.f && dy <= 160.f);
+    });
+    if (m_trapOrbs.size() != before) {
+        m_dirty = true;
     }
 }
 
@@ -180,7 +218,8 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
         }
     }
     for (auto const& t : m_trapOrbs) {
-        if (t.failCount >= 2) {
+        // Require >= 3 immediate deaths after clicking before flagging as a confirmed trap orb!
+        if (t.failCount >= 3) {
             outSlice.trapOrbIds.push_back(t.uniqueId);
         }
     }
@@ -188,7 +227,7 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
-    oss << "{\"format\":\"gd-autopilot-mem-v1\",\"danger\":[";
+    oss << "{\"format\":\"gd-autopilot-mem-v2\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
         if (i > 0) oss << ',';
@@ -205,7 +244,7 @@ std::string LevelMemory::serializeJson() const {
     for (size_t i = 0; i < m_trapOrbs.size(); ++i) {
         auto const& t = m_trapOrbs[i];
         if (i > 0) oss << ',';
-        oss << '[' << t.uniqueId << ',' << t.failCount << ']';
+        oss << '[' << t.uniqueId << ',' << t.failCount << ',' << t.x << ',' << t.y << ']';
     }
     oss << "]}";
     return oss.str();
@@ -250,7 +289,8 @@ void parseNestedTuples(
 } // namespace
 
 bool LevelMemory::deserializeJson(std::string const& json) {
-    if (json.find("gd-autopilot-mem-v1") == std::string::npos) {
+    // Only load v2 self-healing memory format (automatically discards legacy poisoned v1 files!).
+    if (json.find("gd-autopilot-mem-v2") == std::string::npos) {
         return false;
     }
     clear();
@@ -281,6 +321,8 @@ bool LevelMemory::deserializeJson(std::string const& json) {
         if (n >= 2 && m_trapOrbs.size() < kMaxTrapOrbs) {
             m_trapOrbs.push_back(TrapOrbRecord{
                 static_cast<int>(v[0]),
+                n >= 4 ? static_cast<float>(v[2]) : 0.f,
+                n >= 4 ? static_cast<float>(v[3]) : 0.f,
                 static_cast<int>(v[1])
             });
         }

@@ -41,6 +41,7 @@ struct StepMetrics {
     float nearestHazardDist = 999.f;
     bool hitPortal = false;
     bool hitGamemodePortal = false;
+    bool hitSizeOrSpeedPortal = false;
     float portalCenterError = 0.f;
     bool hitOrbOrPad = false;
     bool landed = false;

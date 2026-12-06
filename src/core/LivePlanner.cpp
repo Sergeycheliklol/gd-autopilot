@@ -138,8 +138,15 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
         | (state.isDashing ? 64 : 0)
         | (state.goingLeft ? 128 : 0);
     if (isRobot) {
-        flags |= (state.robotBoosting ? 256 : 0)
-            | ((state.onGround && state.holding) ? 512 : 0);
+        // CRITICAL: Keep boostPhase, holding, AND jumpBuffered distinct in Robot buckets so a
+        // still-holding mid-air branch NEVER evicts a released/buffered branch needed to click
+        // mid-air orbs or jump immediately upon landing on the next platform!
+        int boostPhase = state.robotBoosting
+            ? (state.robotBoostProgress < 0.75f ? 1 : 2)
+            : 0;
+        flags |= (boostPhase << 8)
+            | (state.holding ? 1024 : 0)
+            | (state.jumpBuffered ? 2048 : 0);
     } else if (isUFO || isSwing) {
         // UFO jumps & Swing flips trigger on rising edge only (holding matters, jumpBuffered does not).
         flags |= (state.holding ? 256 : 0);
@@ -195,9 +202,10 @@ float LivePlanner::evaluateNode(
     score -= node.stepActionPenalty;
     score += static_cast<float>(std::min(node.elevatedGroundSteps, 45)) * 1.6f;
 
-    // 4. Clean gamemode-portal entry bonus: aims straight through the center of mode portals
-    //    instead of grazing/skipping them (modest magnitude so survival & LevelMemory always win!).
-    score += std::min(node.portalBonus, 240.f);
+    // 4. Strong gamemode-portal entry guidance: decisively beats "flying in open air over floor
+    //    spikes" (~500 pt variance) while staying well below survival (+20000) and backpropagated
+    //    LevelMemory dead-end penalties (-6500..-14000)!
+    score += std::min(node.portalBonus, 3200.f);
 
     // 5. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
     //    Keep portal-span pull mild so it never fights off-center corridors!
@@ -285,7 +293,7 @@ float LivePlanner::evaluateNode(
         for (int trapId : memory->trapOrbIds) {
             if (node.activated.contains(trapId)
                 || (node.hasDual && node.dualActivated.contains(trapId))) {
-                score -= 4800.f;
+                score -= 3800.f;
             }
         }
     }
@@ -495,17 +503,19 @@ PlanResult LivePlanner::plan(
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
             bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
             bool allowTap4 = parentUfoOrSwing && (steps >= 2);
-            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && (steps >= 3)
+            bool allowRobotBoost4 = parentRobot && parent.state.robotBoosting
+                && parent.lastAction && (steps >= 3);
+            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && (steps >= 3)
                 && !parent.lastAction
                 && !parentRobot
                 && isGroundedJumpMode(parent.state.mode)
                 && (parent.state.onGround || orbNear);
-            bool allowTap = !allowPulse4 && !allowTap4 && !allowGroundedDelayedTap && (steps >= 2)
+            bool allowTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowGroundedDelayedTap && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
                     || orbNear);
 
-            int const numActions = allowPulse4
+            int const numActions = (allowPulse4 || allowRobotBoost4)
                 ? 4
                 : (allowTap4
                     ? ((steps == 2 && parent.lastAction) ? 3 : 4)
@@ -545,6 +555,13 @@ PlanResult LivePlanner::plan(
                                 else                     input = (s == 2);
                             }
                         }
+                    } else if (allowRobotBoost4) {
+                        // Exact mid-boost Robot release options across 3-step segments:
+                        // 0: F,F,F (cut now), 1: T,T,T (full hold), 2: T,F,F (1 step), 3: T,T,F (2 steps)
+                        if (actionIdx == 0)      input = false;
+                        else if (actionIdx == 1) input = true;
+                        else if (actionIdx == 2) input = (s == 0);
+                        else                     input = (s <= 1);
                     } else if (allowGroundedDelayedTap) {
                         // Grounded/orb Cube/Robot/Ball/Spider 4-action set:
                         // 0: F..F, 1: T..T (hold/boost), 2: T,F.. (immediate tap), 3: F,T,F (delayed tap!)
@@ -633,9 +650,11 @@ PlanResult LivePlanner::plan(
                         child.stepActionPenalty += 34.f;
                     }
                     if (m.hitGamemodePortal) {
-                        // Reward cleanly passing near the vertical center of gamemode portals
-                        // so Mini Wave / Ship never hunts frame-perfect portal-skip swag-routes!
-                        child.portalBonus += 115.f - std::min(m.portalCenterError, 45.f) * 1.2f;
+                        // Strongly reward flying dead-center through gamemode portals so Mini Wave /
+                        // Ship NEVER skips a Cube/Robot/etc. portal just to dodge floor spikes!
+                        child.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 10.0f;
+                    } else if (m.hitSizeOrSpeedPortal) {
+                        child.portalBonus += 320.f;
                     }
                     if (isGroundedJumpMode(stepMode) && child.state.onGround && !child.state.upsideDown
                         && child.state.y > child.state.floorY + PhysicsSim::outerHalfSize(child.state) + 12.f) {

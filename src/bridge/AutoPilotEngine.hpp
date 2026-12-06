@@ -211,6 +211,8 @@ private:
     std::vector<Vec2> m_runBreadcrumbs;
     int m_lastClickedOrbId = 0;
     int m_lastClickedOrbProgress = -1;
+    float m_lastClickedOrbX = 0.f;
+    float m_lastClickedOrbY = 0.f;
     PlanResult m_lastPlan{};
 };
 

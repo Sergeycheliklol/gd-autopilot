@@ -880,9 +880,13 @@ void testMemoryBrainAndMechanicsV2() {
         }
 
         LevelMemory mem;
-        mem.recordOrbLedToDeath(2050);
-        mem.recordOrbLedToDeath(2050);
+        mem.recordOrbLedToDeath(2050, 150.f, kGroundFloorY + 45.f);
+        mem.recordOrbLedToDeath(2050, 150.f, kGroundFloorY + 45.f);
         MemorySlice slice;
+        mem.queryWindow(0.f, 700.f, slice);
+        assert(slice.trapOrbIds.empty() && "2 fails should not yet falsely flag a required orb as trap!");
+
+        mem.recordOrbLedToDeath(2050, 150.f, kGroundFloorY + 45.f);
         mem.queryWindow(0.f, 700.f, slice);
         assert(slice.trapOrbIds.size() == 1 && slice.trapOrbIds[0] == 2050);
 
@@ -1182,6 +1186,145 @@ void testDeadlockedMiniWaveCubePortalAndSmartSolverV21() {
     std::cout << "[PASS] testDeadlockedMiniWaveCubePortalAndSmartSolverV21\n";
 }
 
+void testAntiPortalSkipAndRobotGauntletV22() {
+    // 1. Open-Sky Portal-Skip Temptation Test:
+    //    3x Mini Wave approaches PortalCube with 100% OPEN SKY above the portal (zero ceiling!)
+    //    and 2 Cube spikes on the floor right after the portal. Even though flying over the portal
+    //    in open sky has zero hazard exposure, AI MUST fly dead-center into PortalCube and clear
+    //    the spikes as a regular Cube!
+    {
+        std::vector<WorldObject> objs;
+        int id = 3400;
+        int const cubePortalId = id++;
+        objs.push_back(WorldObject{ cubePortalId, ObjectKind::PortalCube, { 240.f, 130.f, 268.f, 215.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalRegular,      { 240.f, 130.f, 268.f, 215.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalSpeedNormal,  { 240.f, 130.f, 268.f, 215.f } });
+        // Floor spikes right after becoming Cube (makes entering the portal harder than flying over it!).
+        objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { 420.f, kGroundFloorY + 6.f, 426.f, kGroundFloorY + 18.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { 540.f, kGroundFloorY + 6.f, 546.f, kGroundFloorY + 18.f } });
+
+        SimState state{};
+        state.x = 40.f;
+        state.y = 250.f; // Starts ABOVE the portal in wide-open sky!
+        state.mode = PlayerMode::Wave;
+        state.mini = true;
+        state.playerSpeed = 1.3f;
+        state.hasCeiling = true;
+        state.floorY = kGroundFloorY;
+        state.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        for (int step = 0; step < 175; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            float dt = (plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Open-sky Mini Wave -> Cube Portal + spikes must stay alive!");
+            if (state.x > 660.f) break;
+        }
+        assert(act.contains(cubePortalId) && "AI MUST dive into Cube Portal even with open sky above it!");
+        assert(state.mode == PlayerMode::Cube && !state.mini && state.x > 620.f);
+    }
+
+    // 2. Deadlocked Robot Gauntlet: Boost Jump -> Release Mid-Air -> Click Yellow Orb -> 4-Block Platform!
+    {
+        std::vector<WorldObject> objs;
+        int id = 3500;
+        // 6-spike pit (x = 180..360) + Yellow Orb at (250..286, 175..211) -> 120u (4-block!) platform at x=375..560!
+        for (int i = 0; i < 6; ++i) {
+            float sx = 182.f + i * 30.f;
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
+        }
+        int const orbId = 3550;
+        objs.push_back(WorldObject{ orbId, ObjectKind::YellowOrb, { 248.f, kGroundFloorY + 80.f, 284.f, kGroundFloorY + 116.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 375.f, kGroundFloorY, 580.f, kGroundFloorY + 120.f } });
+
+        SimState robot{};
+        robot.x = 0.f;
+        robot.y = kGroundFloorY + 15.f;
+        robot.mode = PlayerMode::Robot;
+        robot.floorY = kGroundFloorY;
+        robot.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        bool landedOn4Block = false;
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 125; ++step) {
+            auto plan = planner.plan(robot, objs, {}, cfg);
+            PhysicsSim::step(robot, plan.holdButton, dt, objs, act, 0.f);
+            assert(robot.alive && "Robot AI must boost, release mid-air, click Yellow Orb, and land on 4-block platform!");
+            if (robot.onGround && robot.y >= kGroundFloorY + 130.f) {
+                landedOn4Block = true;
+            }
+        }
+        assert(act.contains(orbId) && "Robot must release mid-air to click Yellow Orb!");
+        assert(landedOn4Block && "Robot must reach the 120u (4-block) platform via Yellow Orb!");
+    }
+
+    // 3. Fast Rising Moving Platform Landing (Deadlocked Robot moving platforms!):
+    {
+        WorldObject plat{ 3600, ObjectKind::Solid, { 80.f, 140.f, 360.f, 170.f } };
+        plat.vy = 240.f; // Rising at +240 u/s!
+        std::vector<WorldObject> objs{ plat };
+
+        SimState robot{};
+        robot.x = 120.f;
+        robot.y = 185.f;
+        robot.mode = PlayerMode::Robot;
+        robot.floorY = kGroundFloorY;
+        robot.onGround = true;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 30.f; // Large step (33ms -> +8u rise/step) stress test!
+        for (int s = 0; s < 10; ++s) {
+            objs[0].hitbox.minY += objs[0].vy * dt;
+            objs[0].hitbox.maxY += objs[0].vy * dt;
+            PhysicsSim::step(robot, false, dt, objs, act, 0.f);
+            assert(robot.alive && robot.onGround && "Robot riding fast rising moving platform must never side-crush!");
+        }
+        assert(robot.y > 250.f);
+    }
+
+    // 4. LevelMemory v2 Self-Healing, Trap-Orb Skip-Death Exoneration, and Legacy v1 Rejection:
+    {
+        LevelMemory mem;
+        std::vector<Vec2> doomed = { { 180.f, 200.f }, { 260.f, 200.f }, { 340.f, 200.f } };
+        mem.recordDoomedPath(doomed, 100.f, 360.f, 200.f);
+        assert(mem.dangerZoneCount() >= 3);
+
+        // Conquering cleanly >= 180u past the zone auto-heals the stale backtrack danger zones!
+        std::vector<Vec2> conquered = {
+            { 120.f, 200.f }, { 200.f, 200.f }, { 280.f, 200.f },
+            { 360.f, 200.f }, { 480.f, 200.f }, { 620.f, 200.f }
+        };
+        mem.recordSafePath(conquered);
+        assert(mem.dangerZoneCount() == 0 && "Conquered safe path must auto-heal false backtrack danger zones!");
+
+        // Suspected trap orb auto-exonerates when skipping it kills the player nearby!
+        mem.recordOrbLedToDeath(5262, 400.f, 150.f);
+        mem.recordOrbLedToDeath(5262, 400.f, 150.f);
+        mem.recordOrbLedToDeath(5262, 400.f, 150.f);
+        assert(mem.trapOrbCount() == 1);
+        mem.exonerateTrapOrbsNear(480.f, 120.f);
+        assert(mem.trapOrbCount() == 0 && "Dying right past a skipped trap orb must auto-exonerate it!");
+
+        // Legacy poisoned v1 memory files must be rejected cleanly on load!
+        LevelMemory legacyCheck;
+        assert(!legacyCheck.deserializeJson("{\"format\":\"gd-autopilot-mem-v1\",\"danger\":[[6336,331,48,11,1]]}"));
+    }
+
+    std::cout << "[PASS] testAntiPortalSkipAndRobotGauntletV22\n";
+}
+
 } // namespace
 
 int main() {
@@ -1198,6 +1341,7 @@ int main() {
     testMacroCheckpointReleaseSync();
     testMemoryBrainAndMechanicsV2();
     testDeadlockedMiniWaveCubePortalAndSmartSolverV21();
-    std::cout << "All GD AutoPilot v2.1.0 core tests passed!\n";
+    testAntiPortalSkipAndRobotGauntletV22();
+    std::cout << "All GD AutoPilot v2.2.0 core tests passed!\n";
     return 0;
 }

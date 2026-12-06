@@ -318,6 +318,8 @@ bool AutoPilotEngine::loadMemoryForCurrentLevel() {
     auto readRes = utils::file::readString(path);
     if (!readRes) return false;
     if (!m_memory.deserializeJson(readRes.unwrap())) {
+        // Automatically clean up outdated v1 memory files so stale danger zones/traps never linger.
+        (void)asp::fs::remove(path);
         return false;
     }
     log::info(
@@ -814,10 +816,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     auto inspectUsedRings = [&](PlayerObject* p) {
         if (!p || p->m_usedRings.empty()) return;
+        cocos2d::CCPoint pPos = p->getPosition();
         for (int ringId : p->m_usedRings) {
             if (ringId != 0 && ringId != m_lastClickedOrbId) {
                 m_lastClickedOrbId = ringId;
                 m_lastClickedOrbProgress = frame;
+                m_lastClickedOrbX = pPos.x;
+                m_lastClickedOrbY = pPos.y;
             }
         }
     };
@@ -826,8 +831,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode)) {
         inspectUsedRings(playLayer->m_player2);
     }
-    if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 408) {
-        // Survived >= 0.85s cleanly past the orb: exonerate it from fake/trap suspicion!
+    if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 220) {
+        // Survived >= 0.46s cleanly past the orb: immediately exonerate it from trap suspicion!
         m_memory.recordOrbSucceeded(m_lastClickedOrbId);
         m_lastClickedOrbId = 0;
     }
@@ -1036,13 +1041,19 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
-    // Feed persistent LevelMemory: record death point & blame any orb clicked <= 0.55s ago!
+    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.27s ago
+    // (prevents falsely blaming required orbs when dying on the NEXT obstacle!).
+    // If no orb was clicked recently, auto-exonerate any suspected trap orb we just skipped!
     m_memory.recordDeath(deathPos.x, deathPos.y);
-    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 264) {
-        m_memory.recordOrbLedToDeath(m_lastClickedOrbId);
+    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 130) {
+        m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
+    } else {
+        m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
     }
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastClickedOrbX = 0.f;
+    m_lastClickedOrbY = 0.f;
 
     SolverAction action = m_solver.onPlayerDeath(
         deathFrame,

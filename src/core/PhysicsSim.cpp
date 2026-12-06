@@ -684,8 +684,14 @@ StepMetrics PhysicsSim::step(
                 float prevBottom = prevY - half;
                 float prevTop = prevY + half;
 
-                bool fromTop = (prevBottom >= obj.hitbox.maxY - kSnapTolerance) && (state.vy <= 65.f);
-                bool fromBottom = (prevTop <= obj.hitbox.minY + kSnapTolerance) && (state.vy >= -65.f);
+                // Account for moving platform vertical velocity so riding/landing on fast rising
+                // or falling platforms (Deadlocked Robot!) never falsely triggers side-crush death!
+                float const dynTopTol = kSnapTolerance + std::max(0.f, obj.vy) * dt * 2.5f + 4.f;
+                float const dynBotTol = kSnapTolerance + std::max(0.f, -obj.vy) * dt * 2.5f + 4.f;
+                bool fromTop = (prevBottom >= obj.hitbox.maxY - dynTopTol)
+                    && (state.vy <= std::max(65.f, obj.vy + 65.f));
+                bool fromBottom = (prevTop <= obj.hitbox.minY + dynBotTol)
+                    && (state.vy >= std::min(-65.f, obj.vy - 65.f));
                 bool trailingSafe = (dirX > 0.f)
                     ? (pOuter.minX <= obj.hitbox.maxX - 2.5f)
                     : (pOuter.maxX >= obj.hitbox.minX + 2.5f);
@@ -1058,6 +1064,7 @@ StepMetrics PhysicsSim::step(
                 PlayerMode const prevMode = state.mode;
                 bool const wasWave = (prevMode == PlayerMode::Wave);
                 bool const wasMini = state.mini;
+                float const prevSpeed = state.playerSpeed;
                 auto applyWaveExitDamping = [&]() {
                     if (wasWave) {
                         // Exact GD PlayerObject::toggleDartMode(false):
@@ -1191,6 +1198,8 @@ StepMetrics PhysicsSim::step(
                 if (state.mode != prevMode) {
                     metrics.hitGamemodePortal = true;
                     metrics.portalCenterError = std::abs(state.y - obj.hitbox.centerY());
+                } else if (state.mini != wasMini || std::abs(state.playerSpeed - prevSpeed) > 0.05f) {
+                    metrics.hitSizeOrSpeedPortal = true;
                 }
                 break;
             }

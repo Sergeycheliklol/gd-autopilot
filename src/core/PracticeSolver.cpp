@@ -742,6 +742,9 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168 };
             static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 20, 104, 136, 64, 136 };
             int start = std::max(node.tick, anchorTick - kLeadRob[sk % 12]);
+            // Ensure a clean >= 8 tick release gap before a new Robot jump so it never merges
+            // with an earlier boost hold into an un-jumping continuous hold!
+            clearWindow(trial, std::max(node.tick, start - 10), start);
             trial.push_back({ start, start + kDurRob[sk % 12] });
         }
     } else if (lastIdx >= 0 && sk <= 12) {
