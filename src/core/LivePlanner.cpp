@@ -181,13 +181,15 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
     bool const isSwing = (state.mode == PlayerMode::Swing);
     bool const isRobot = (state.mode == PlayerMode::Robot);
     float const yStep = finePrecision
-        ? (isWave ? 4.f : 6.f)
+        ? (isWave ? 2.f : 3.f)
         : (isWave ? 6.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f)));
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
     // Use std::round for vy so vy == 0 sits centered in bucket 0 (prevents vy=-1 from trapping
     // accelerating Ship/UFO/Swing dives inside the same bucket as level flight!).
+    // In 240Hz precision mode, 1 single 240Hz tick separates two jump parabolas by Δvy = g/240 = 11.6 u/s,
+    // so vyStep = 10.f guarantees adjacent 240 FPS jump timings NEVER collide & evict each other at the apex!
     float const vyStep = finePrecision
-        ? (isShip ? 24.f : 48.f)
+        ? (isShip ? 12.f : 10.f)
         : (isShip ? 38.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f)));
     int vyBucket = isWave
         ? (state.holding ? 1 : 0)
@@ -238,8 +240,6 @@ float LivePlanner::evaluateNode(
     BeamNode const& node,
     float horizonSec,
     BandInfo const& band,
-    bool prevCommittedAction,
-    bool hasCommittedAction,
     std::span<DeathZone const> deathZones,
     MemorySlice const* memory
 ) noexcept {
@@ -281,22 +281,17 @@ float LivePlanner::evaluateNode(
             return;
         }
 
-        // Downward Pit-Fall / Abyss Awareness (elevated platforms, slopes over spikes, high-Y custom levels!)
-        if (!st.upsideDown && !st.onGround && st.vy < -120.f && band.hasSupportObj) {
-            bool const pitBelowIsLethal = band.hasFloorHazards
-                || (band.playBandBotY > kGroundFloorY + 90.f);
-            if (pitBelowIsLethal) {
-                float dropBelow = (band.playBandBotY - 20.f) - st.y;
-                if (dropBelow > 0.f) {
-                    if (dropBelow >= 115.f) {
-                        score -= 12000.f;
-                    } else {
-                        score -= 24.f * dropBelow + 0.55f * dropBelow * dropBelow;
-                    }
-                } else if (band.hasFloorHazards && st.vy < -320.f) {
-                    // Mild plunge caution while diving fast above floor hazards so falling into
-                    // empty air never outscores a clean jump onto the next platform/slope!
-                    score -= (-st.vy - 320.f) * 0.14f;
+        // Downward Pit-Fall / Abyss Awareness (elevated platforms, slopes over spikes, high-Y custom levels!):
+        // Uses `pitRefY = min(playBandBotY, startY)` so a ground-floor player under high ceiling
+        // walls/pillars (e.g. Dual Ship ceilings) is NEVER falsely flagged for returning to the floor!
+        if (!st.upsideDown && !st.onGround && st.vy < -120.f
+            && band.hasSupportObj && band.pitRefY > kGroundFloorY + 95.f) {
+            float dropBelow = (band.pitRefY - 20.f) - st.y;
+            if (dropBelow > 0.f) {
+                if (dropBelow >= 115.f) {
+                    score -= 12000.f;
+                } else {
+                    score -= 24.f * dropBelow + 0.55f * dropBelow * dropBelow;
                 }
             }
         }
@@ -338,12 +333,7 @@ float LivePlanner::evaluateNode(
         }
     }
 
-    // 6. Small plan continuity bonus prevents oscillation on equal-value frames.
-    if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
-        score += isWave ? 1.0f : (isShip ? 2.0f : (isUfoOrSwing ? 1.5f : 4.0f));
-    }
-
-    // 7. Escalating real-engine DeathZone avoidance:
+    // 6. Escalating real-engine DeathZone avoidance:
     //    Tight 16u radius initially so clean jumps over spikes aren't penalized, expanding to 24u
     //    with strong steering pressure after 3+ repeated deaths at moving/trigger chokepoints!
     if (!deathZones.empty() && node.pathCount > 0) {
@@ -452,9 +442,9 @@ void LivePlanner::probeBallisticFall(
                             node.fallDoomed = true;
                             node.score -= 14000.f;
                         } else if (!probe.upsideDown && band.hasSupportObj
-                            && probe.y < band.playBandBotY - 110.f
-                            && probe.vy < -150.f
-                            && (band.hasFloorHazards || band.playBandBotY > kGroundFloorY + 90.f)) {
+                            && band.pitRefY > kGroundFloorY + 95.f
+                            && probe.y < band.pitRefY - 110.f
+                            && probe.vy < -150.f) {
                             node.fallDoomed = true;
                             node.score -= 12000.f;
                         }
@@ -530,9 +520,9 @@ void LivePlanner::probeBallisticFall(
         // Still airborne after +1.20s of pure free-fall: check if falling into bottomless void or open sky!
         if (!passedOrb && !probe.hasCeiling) {
             if (!probe.upsideDown && band.hasSupportObj
-                && probe.y < band.playBandBotY - 110.f
-                && probe.vy < -150.f
-                && (band.hasFloorHazards || band.playBandBotY > kGroundFloorY + 90.f)) {
+                && band.pitRefY > kGroundFloorY + 95.f
+                && probe.y < band.pitRefY - 110.f
+                && probe.vy < -150.f) {
                 node.fallDoomed = true;
                 node.score -= 12000.f;
             } else if (probe.upsideDown && probe.y > band.playBandTopY + 130.f && probe.vy > 40.f) {
@@ -946,7 +936,7 @@ PlanResult LivePlanner::runBeamPass(
                 }
 
                 child.score = evaluateNode(
-                    child, horizonSec, band, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
+                    child, horizonSec, band, deathZones, activeMemory
                 );
 
                 if (child.state.alive) {
@@ -987,9 +977,16 @@ PlanResult LivePlanner::runBeamPass(
         m_deduped.clear();
         m_leftover.clear();
 
-        bool const fineBucket = precision240Hz && (depth <= 15);
+        bool const fineBucket = precision240Hz;
+        // Keep hold=false and hold=true root decisions in separate dedup buckets during early
+        // divergence (depth <= 5) so an immediate jump/orb click can NEVER be evicted by a
+        // slightly-delayed clone that hasn't hit the obstacle yet!
+        bool const splitFirstAction = (depth <= 5);
         for (auto const& candidate : m_nextFrontier) {
             int key = stateBucketKey(candidate, fineBucket);
+            if (splitFirstAction && candidate.firstAction) {
+                key ^= 0x517cc1b7;
+            }
             if (buckets.incrementAndGet(key) == 1) {
                 m_deduped.push_back(candidate);
             } else {
@@ -1123,9 +1120,22 @@ PlanResult LivePlanner::runBeamPass(
     }
 
     if (!m_frontier.empty()) {
+        // Apply mild continuity tie-breaker ONLY at final horizon selection (never during pruning!)
+        // so equal-value surviving paths stay smooth without ever evicting required jumps/clicks!
+        float const contBonus = m_hasCommittedAction
+            ? ((currentState.mode == PlayerMode::Wave)
+                ? 1.0f
+                : ((currentState.mode == PlayerMode::Ship)
+                    ? 2.0f
+                    : ((currentState.mode == PlayerMode::UFO || currentState.mode == PlayerMode::Swing) ? 1.5f : 3.0f)))
+            : 0.f;
         auto bestIt = std::max_element(
             m_frontier.begin(), m_frontier.end(),
-            [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
+            [&](BeamNode const& a, BeamNode const& b) {
+                float sa = a.score + ((m_hasCommittedAction && a.firstAction == m_lastDecision) ? contBonus : 0.f);
+                float sb = b.score + ((m_hasCommittedAction && b.firstAction == m_lastDecision) ? contBonus : 0.f);
+                return sa < sb;
+            }
         );
         result.holdButton = bestIt->firstAction;
         result.survivedHorizon = true;
@@ -1257,6 +1267,8 @@ PlanResult LivePlanner::plan(
         band.playBandTopY = std::max(band.playBandTopY, dualPartner->y);
     }
     band.playBandBotY = band.hasSupportObj ? minSupportObjY : -1e9f;
+    float minStartY = hasDual ? std::min(currentState.y, dualPartner->y) : currentState.y;
+    band.pitRefY = band.hasSupportObj ? std::min(band.playBandBotY, minStartY) : -1e9f;
 
     bool needsHover = currentState.mode == PlayerMode::Ship
         || currentState.mode == PlayerMode::Wave

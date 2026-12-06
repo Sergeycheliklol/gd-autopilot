@@ -90,6 +90,7 @@ private:
     struct BandInfo {
         float playBandTopY = 1e9f;
         float playBandBotY = -1e9f;
+        float pitRefY = -1e9f;
         float minAheadObjX = 1e9f;
         float maxAheadObjX = -1e9f;
         bool hasSupportObj = false;
@@ -124,8 +125,6 @@ private:
         BeamNode const& node,
         float horizonSec,
         BandInfo const& band,
-        bool prevCommittedAction,
-        bool hasCommittedAction,
         std::span<DeathZone const> deathZones,
         MemorySlice const* memory
     ) noexcept;

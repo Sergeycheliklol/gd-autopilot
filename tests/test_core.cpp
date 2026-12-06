@@ -1745,13 +1745,13 @@ void testToE277AndCustomLevelMechanicsV24() {
 }
 
 void testFramePerfect240HzAndFallVisionV25() {
-    // 1. True 200/240 FPS Frame-Perfect Extended Quad-Spike Cube Jump (exact 240Hz dt = 1/240s!):
-    //    Spike span [240.0..321.2] leaves ONLY a 1.7u (~1.3 ticks @ 240Hz = 5.4ms) valid takeoff window,
-    //    which is completely invisible to a 60Hz (5.2u step) + 0.5u padded planner!
+    // 1. True 240 FPS Single-Tick Frame-Perfect Extended Quad-Spike Cube Jump (exact 240Hz dt = 1/240s!):
+    //    Spike span [240.0..324.5] has LITERALLY ONLY 1 VALID 240Hz TICK (4.167ms — tighter than 200 FPS!),
+    //    completely impossible on a 60Hz/120Hz grid or with 0.5u safety padding!
     //    Adaptive 240Hz Zero-Padding Precision Pass MUST engage and clear it cleanly on Attempt 1!
     {
         std::vector<WorldObject> objs;
-        objs.push_back(WorldObject{ 6001, ObjectKind::Hazard, { 240.f, kGroundFloorY + 6.f, 321.2f, kGroundFloorY + 18.f } });
+        objs.push_back(WorldObject{ 6001, ObjectKind::Hazard, { 240.f, kGroundFloorY + 6.f, 324.5f, kGroundFloorY + 18.f } });
 
         SimState state{};
         state.x = 0.f;
