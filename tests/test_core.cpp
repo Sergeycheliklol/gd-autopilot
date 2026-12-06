@@ -852,22 +852,32 @@ void testMemoryBrainAndMechanicsV2() {
         // Elevated platform rewards clicking the orb when not marked as a trap.
         objs.push_back(WorldObject{ 2051, ObjectKind::Solid, { 230.f, kGroundFloorY + 60.f, 600.f, kGroundFloorY + 90.f } });
 
-        SimState st{};
-        st.x = 150.f;
-        st.y = kGroundFloorY + 45.f;
-        st.vy = -40.f;
-        st.mode = PlayerMode::Cube;
-        st.floorY = kGroundFloorY;
-        st.onGround = false;
-        st.holding = false;
+        SimState initSt{};
+        initSt.x = 125.f;
+        initSt.y = kGroundFloorY + 45.f;
+        initSt.vy = 60.f;
+        initSt.mode = PlayerMode::Cube;
+        initSt.floorY = kGroundFloorY;
+        initSt.onGround = false;
+        initSt.holding = false;
 
         BotConfig cfg{};
         cfg.lookaheadSeconds = 1.2f;
         cfg.beamWidth = 28;
+        constexpr float dt = 1.f / 60.f;
 
-        LivePlanner planner;
-        auto planNoMem = planner.plan(st, objs, {}, cfg);
-        assert(planNoMem.holdButton && "Without trap memory, AI should click Yellow Orb to ride elevated platform!");
+        // Without trap memory: AI clicks Yellow Orb 2050 during the pass to ride the elevated platform!
+        {
+            SimState st = initSt;
+            LivePlanner planner;
+            ActivatedSet act{};
+            for (int step = 0; step < 18; ++step) {
+                auto plan = planner.plan(st, objs, {}, cfg);
+                PhysicsSim::step(st, plan.holdButton, dt, objs, act, 0.f);
+                assert(st.alive);
+            }
+            assert(act.contains(2050) && "Without trap memory, AI should click Yellow Orb to ride elevated platform!");
+        }
 
         LevelMemory mem;
         mem.recordOrbLedToDeath(2050);
@@ -876,9 +886,18 @@ void testMemoryBrainAndMechanicsV2() {
         mem.queryWindow(0.f, 700.f, slice);
         assert(slice.trapOrbIds.size() == 1 && slice.trapOrbIds[0] == 2050);
 
-        planner.reset();
-        auto planTrap = planner.plan(st, objs, {}, cfg, nullptr, &slice);
-        assert(!planTrap.holdButton && "With trap orb memory, AI MUST skip the fake orb!");
+        // With trap memory: AI MUST deliberately skip fake Yellow Orb 2050 across the entire pass!
+        {
+            SimState st = initSt;
+            LivePlanner planner;
+            ActivatedSet act{};
+            for (int step = 0; step < 18; ++step) {
+                auto plan = planner.plan(st, objs, {}, cfg, nullptr, &slice);
+                PhysicsSim::step(st, plan.holdButton, dt, objs, act, 0.f);
+                assert(st.alive);
+            }
+            assert(!act.contains(2050) && "With trap orb memory, AI MUST skip the fake orb!");
+        }
 
         mem.recordOrbSucceeded(2050);
         assert(mem.trapOrbCount() == 0 && "Surviving past an orb must exonerate it from trap memory!");
