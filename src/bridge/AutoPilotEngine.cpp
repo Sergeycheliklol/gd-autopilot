@@ -611,8 +611,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 && std::abs(frame - ev.tick) <= 2) {
                 cocos2d::CCPoint cur = tp->getPosition();
                 if (std::abs(cur.x - ev.x) < 48.f && std::abs(cur.y - ev.y) < 72.f) {
-                    tp->setPosition({ ev.x, ev.y });
-                    tp->m_position = { ev.x, ev.y };
+                    cocos2d::CCPoint const anchorPos{ ev.x, ev.y };
+                    tp->setPosition(anchorPos);
+                    tp->m_position = anchorPos;
                     tp->m_yVelocity = ev.yVel;
                 }
             }
