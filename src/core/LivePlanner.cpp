@@ -634,7 +634,7 @@ PlanResult LivePlanner::plan(
                         // so Mini Wave / Ship never hunts frame-perfect portal-skip swag-routes!
                         child.portalBonus += 115.f - std::min(m.portalCenterError, 45.f) * 1.2f;
                     }
-                    if (child.state.onGround && !child.state.upsideDown
+                    if (isGroundedJumpMode(stepMode) && child.state.onGround && !child.state.upsideDown
                         && child.state.y > child.state.floorY + PhysicsSim::outerHalfSize(child.state) + 12.f) {
                         child.elevatedGroundSteps++;
                     }
