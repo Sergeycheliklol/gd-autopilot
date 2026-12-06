@@ -1,8 +1,8 @@
 #include "core/LivePlanner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <unordered_map>
 
 namespace autopilot {
 
@@ -11,7 +11,41 @@ namespace {
 constexpr float kSimDt = 1.0f / 60.0f;
 constexpr float kWaveSimDt = 1.0f / 120.0f;
 
-inline int segmentStepsForMode(PlayerMode /*mode*/, int depth, bool waveHighRate) noexcept {
+// Stack-allocated open-addressing hash table: zero heap allocations, L1-cache resident.
+struct BucketTable {
+    static constexpr uint32_t kSize = 512;
+    static constexpr uint32_t kMask = kSize - 1;
+
+    struct Slot {
+        int key = 0;
+        uint8_t count = 0;
+        bool used = false;
+    };
+
+    std::array<Slot, kSize> slots{};
+
+    uint8_t incrementAndGet(int key) noexcept {
+        uint32_t h = static_cast<uint32_t>(key);
+        h ^= (h >> 16);
+        uint32_t idx = h & kMask;
+        for (uint32_t probe = 0; probe < kSize; ++probe) {
+            Slot& s = slots[(idx + probe) & kMask];
+            if (!s.used) {
+                s.used = true;
+                s.key = key;
+                s.count = 1;
+                return 1;
+            }
+            if (s.key == key) {
+                if (s.count < 255) ++s.count;
+                return s.count;
+            }
+        }
+        return 255;
+    }
+};
+
+inline int segmentStepsForMode(int depth, bool waveHighRate) noexcept {
     if (waveHighRate) {
         // 120Hz Wave planning (8.33ms/step = 3.9u at 3x normal, 7.8u at 3x mini):
         // ultra-crisp near-term pivots + tight 2-step & 3-step zig-zag corridor tracking.
@@ -178,16 +212,22 @@ float LivePlanner::evaluateNode(
         score += isWave ? 1.0f : (isShip ? 2.0f : 4.0f);
     }
 
-    // 7. Real-engine DeathZone avoidance (tight 16u radius so clean jumps flying ~22u over a
-    //    previously-hit spike tip are NEVER penalized!).
-    if (!deathZones.empty() && !node.path.empty()) {
+    // 7. Escalating real-engine DeathZone avoidance:
+    //    Tight 16u radius initially so clean jumps over spikes aren't penalized, expanding to 24u
+    //    with strong steering pressure after 3+ repeated deaths at moving/trigger chokepoints!
+    if (!deathZones.empty() && node.pathCount > 0) {
         for (auto const& dz : deathZones) {
-            for (auto const& pt : node.path) {
-                float dx = pt.x - dz.x;
-                float dy = pt.y - dz.y;
-                if (dx * dx + dy * dy < 16.f * 16.f) {
-                    float penalty = (node.firstAction == dz.wasHolding) ? 260.f : 70.f;
-                    score -= penalty * static_cast<float>(std::min(dz.weight, 5));
+            float const r = (dz.weight >= 3) ? 24.f : 16.f;
+            float const r2 = r * r;
+            for (uint8_t i = 0; i < node.pathCount; ++i) {
+                float dx = node.path[i].x - dz.x;
+                float dy = node.path[i].y - dz.y;
+                if (dx * dx + dy * dy < r2) {
+                    float penalty = (node.firstAction == dz.wasHolding) ? 280.f : 85.f;
+                    if (dz.weight >= 4) {
+                        penalty *= 2.5f;
+                    }
+                    score -= penalty * static_cast<float>(std::min(dz.weight, 6));
                     break;
                 }
             }
@@ -212,8 +252,44 @@ PlanResult LivePlanner::plan(
     }
 
     bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
+
+    // Pre-scan nearby objects once: detect upcoming Wave portal (for early 120Hz entry alignment),
+    // teleport/reverse/dash warps (which disable X-window slicing), and dynamically moving objects.
+    bool hasWavePortalSoon = false;
+    bool hasGlobalWarp = currentState.isDashing || (hasDual && dualPartner->isDashing);
+    bool hasMoving = false;
+    float maxObjWidth = 60.f;
+    float maxMoveMarginX = 0.f;
+
+    float const waveLookMinX = currentState.goingLeft ? (currentState.x - 220.f) : (currentState.x - 10.f);
+    float const waveLookMaxX = currentState.goingLeft ? (currentState.x + 10.f) : (currentState.x + 220.f);
+
+    for (auto const& obj : nearbyObjects) {
+        float w = obj.hitbox.width();
+        if (w > maxObjWidth) maxObjWidth = w;
+        if (obj.vx != 0.f || obj.vy != 0.f) {
+            hasMoving = true;
+            float mx = std::abs(obj.vx) * 0.45f;
+            if (mx > maxMoveMarginX) maxMoveMarginX = mx;
+        }
+        if (obj.kind == ObjectKind::PortalWave
+            && obj.hitbox.maxX >= waveLookMinX
+            && obj.hitbox.minX <= waveLookMaxX) {
+            hasWavePortalSoon = true;
+        }
+        if (obj.kind == ObjectKind::PortalTeleport
+            || obj.kind == ObjectKind::TeleportOrb
+            || obj.kind == ObjectKind::TriggerReverse
+            || obj.kind == ObjectKind::DashOrb
+            || obj.kind == ObjectKind::GravityDashOrb
+            || obj.reversesPlayer) {
+            hasGlobalWarp = true;
+        }
+    }
+
     bool const waveHighRate = (currentState.mode == PlayerMode::Wave)
-        || (hasDual && dualPartner->mode == PlayerMode::Wave);
+        || (hasDual && dualPartner->mode == PlayerMode::Wave)
+        || hasWavePortalSoon;
     float const simDt = waveHighRate ? kWaveSimDt : kSimDt;
     result.stepProgressUnits = waveHighRate ? 4 : 8;
 
@@ -244,8 +320,20 @@ PlanResult LivePlanner::plan(
         return result;
     }
 
-    std::vector<BeamNode> frontier;
-    frontier.reserve(static_cast<size_t>(beamWidth) * 4);
+    // Prepare spatially X-sorted object array for ultra-fast per-depth slicing (~20x fewer checks!).
+    bool const useSpatialSlice = !hasGlobalWarp && nearbyObjects.size() > 16;
+    if (useSpatialSlice || hasMoving) {
+        m_sortedObjs.assign(nearbyObjects.begin(), nearbyObjects.end());
+        if (useSpatialSlice) {
+            std::sort(
+                m_sortedObjs.begin(), m_sortedObjs.end(),
+                [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
+            );
+        }
+    }
+
+    m_frontier.clear();
+    m_frontier.reserve(static_cast<size_t>(beamWidth) * 4);
 
     BeamNode root{};
     root.state = currentState;
@@ -254,52 +342,104 @@ PlanResult LivePlanner::plan(
         root.dualState = *dualPartner;
     }
     root.lastAction = currentState.holding;
-    root.path.reserve(44);
-    root.actions.reserve(120);
-    root.path.push_back({ currentState.x, currentState.y });
-    frontier.push_back(std::move(root));
+    root.pushPath({ currentState.x, currentState.y });
+    m_frontier.push_back(root);
 
-    std::vector<BeamNode> deadBest;
-    deadBest.reserve(16);
+    m_deadBest.clear();
+    m_deadBest.reserve(24);
 
     float elapsed = 0.f;
     int depth = 0;
 
-    while (elapsed < horizonSec && !frontier.empty()) {
-        int steps = segmentStepsForMode(frontier.front().state.mode, depth, waveHighRate);
+    while (elapsed < horizonSec && !m_frontier.empty()) {
+        int steps = segmentStepsForMode(depth, waveHighRate);
         float segDuration = static_cast<float>(steps) * simDt;
         if (elapsed + segDuration > horizonSec) {
             steps = std::max(1, static_cast<int>(std::ceil((horizonSec - elapsed) / simDt)));
+            segDuration = static_cast<float>(steps) * simDt;
         }
 
-        std::vector<BeamNode> nextFrontier;
-        nextFrontier.reserve(frontier.size() * 4);
+        // Build per-depth active object slice (typically ~8..18 objects instead of ~250!)
+        // and extrapolate live velocity of moving boss lasers/blocks into this time slice.
+        std::span<WorldObject const> stepObjects = nearbyObjects;
+        float const extT = std::min(elapsed + 0.5f * segDuration, 0.40f);
 
-        for (auto const& parent : frontier) {
+        if (useSpatialSlice) {
+            float xLo = m_frontier.front().state.x;
+            float xHi = xLo;
+            float maxVx = 0.f;
+            for (auto const& f : m_frontier) {
+                xLo = std::min(xLo, f.state.x);
+                xHi = std::max(xHi, f.state.x);
+                float v = PhysicsSim::horizontalSpeed(f.state);
+                if (v > maxVx) maxVx = v;
+                if (f.hasDual) {
+                    xLo = std::min(xLo, f.dualState.x);
+                    xHi = std::max(xHi, f.dualState.x);
+                }
+            }
+            float const travel = maxVx * segDuration + 48.f;
+            float const sliceMinX = xLo - travel - maxObjWidth - maxMoveMarginX - 30.f;
+            float const sliceMaxX = xHi + travel + maxMoveMarginX + 30.f;
+
+            auto it = std::lower_bound(
+                m_sortedObjs.begin(), m_sortedObjs.end(),
+                sliceMinX,
+                [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
+            );
+            m_depthObjs.clear();
+            for (; it != m_sortedObjs.end(); ++it) {
+                if (it->hitbox.minX > sliceMaxX) break;
+                if (it->hitbox.maxX + maxMoveMarginX < xLo - travel - 30.f) continue;
+                WorldObject o = *it;
+                if (hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
+                    float dx = o.vx * extT;
+                    float dy = o.vy * extT;
+                    o.hitbox.minX += dx;
+                    o.hitbox.maxX += dx;
+                    o.hitbox.minY += dy;
+                    o.hitbox.maxY += dy;
+                }
+                m_depthObjs.push_back(o);
+            }
+            stepObjects = m_depthObjs;
+        } else if (hasMoving) {
+            m_depthObjs.assign(m_sortedObjs.begin(), m_sortedObjs.end());
+            for (auto& o : m_depthObjs) {
+                if (o.vx != 0.f || o.vy != 0.f) {
+                    float dx = o.vx * extT;
+                    float dy = o.vy * extT;
+                    o.hitbox.minX += dx;
+                    o.hitbox.maxX += dx;
+                    o.hitbox.minY += dy;
+                    o.hitbox.maxY += dy;
+                }
+            }
+            stepObjects = m_depthObjs;
+        }
+
+        m_nextFrontier.clear();
+        m_nextFrontier.reserve(m_frontier.size() * 4);
+
+        for (auto const& parent : m_frontier) {
             bool const parentWave = (parent.state.mode == PlayerMode::Wave)
                 || (parent.hasDual && parent.dualState.mode == PlayerMode::Wave);
             bool const parentShip = !parentWave && (parent.state.mode == PlayerMode::Ship
                 || (parent.hasDual && parent.dualState.mode == PlayerMode::Ship));
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
-            bool orbNear = hasNearbyOrb(parent.state, nearbyObjects)
-                || (parent.hasDual && hasNearbyOrb(parent.dualState, nearbyObjects));
+            bool orbNear = hasNearbyOrb(parent.state, stepObjects)
+                || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
             bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
             bool allowTap = !allowPulse4 && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
                     || orbNear);
 
-            // Wave & Ship get 4 branches on multi-step segments:
-            //   0: full dive (F..F), 1: full climb (T..T),
-            //   2: up-first pulse (T,F,T..), 3: down-first pulse (F,T,F..).
-            // Enables dead-flat Ship straight-fly, 3x Wave spam, and 45-deg Mini Wave!
             int const numActions = allowPulse4 ? 4 : (allowTap ? 3 : 2);
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
 
-                // Tight 0.5u / 0.25u safety margin so triple spikes and tight Wave/Ship tunnels
-                // keep valid branches while dangerExposure steers dead-center!
                 float pad = (depth < 4) ? 0.5f : 0.25f;
 
                 for (int s = 0; s < steps; ++s) {
@@ -311,13 +451,12 @@ PlanResult LivePlanner::plan(
                     } else if (allowPulse4) {
                         input = (actionIdx == 2) ? ((s % 2) == 0) : ((s % 2) == 1);
                     } else if (parentRobot && parent.state.robotBoosting && parent.lastAction) {
-                        // Mid-boost Robot: extend boost 1 step then release cleanly for exact arc height!
                         input = (s == 0);
                     } else {
                         if (!parent.lastAction) {
-                            input = (s == 0); // Crisp single tap / micro-hop
+                            input = (s == 0);
                         } else {
-                            input = (s > 0);  // Release 1 step then re-press (Robot re-jump / mid-air orbs!)
+                            input = (s > 0);
                         }
                     }
 
@@ -331,13 +470,13 @@ PlanResult LivePlanner::plan(
                         child.holdSteps++;
                     }
                     child.lastAction = input;
-                    child.actions.push_back(input);
+                    child.pushAction(input);
 
                     StepMetrics m = PhysicsSim::step(
                         child.state,
                         input,
                         simDt,
-                        nearbyObjects,
+                        stepObjects,
                         child.activated,
                         pad
                     );
@@ -348,7 +487,7 @@ PlanResult LivePlanner::plan(
                             child.dualState,
                             input,
                             simDt,
-                            nearbyObjects,
+                            stepObjects,
                             child.dualActivated,
                             pad
                         );
@@ -376,7 +515,7 @@ PlanResult LivePlanner::plan(
                     }
 
                     if (!child.state.alive) {
-                        child.path.push_back({ child.state.x, child.state.y });
+                        child.pushPath({ child.state.x, child.state.y });
                         break;
                     }
                     child.survivedSec += simDt;
@@ -387,18 +526,18 @@ PlanResult LivePlanner::plan(
                 );
 
                 if (child.state.alive) {
-                    child.path.push_back({ child.state.x, child.state.y });
-                    nextFrontier.push_back(std::move(child));
+                    child.pushPath({ child.state.x, child.state.y });
+                    m_nextFrontier.push_back(child);
                 } else {
-                    if (deadBest.size() < 24) {
-                        deadBest.push_back(std::move(child));
+                    if (m_deadBest.size() < 24) {
+                        m_deadBest.push_back(child);
                     } else {
                         auto worstIt = std::min_element(
-                            deadBest.begin(), deadBest.end(),
+                            m_deadBest.begin(), m_deadBest.end(),
                             [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
                         );
-                        if (worstIt != deadBest.end() && child.score > worstIt->score) {
-                            *worstIt = std::move(child);
+                        if (worstIt != m_deadBest.end() && child.score > worstIt->score) {
+                            *worstIt = child;
                         }
                     }
                 }
@@ -406,68 +545,62 @@ PlanResult LivePlanner::plan(
         }
 
         std::sort(
-            nextFrontier.begin(), nextFrontier.end(),
+            m_nextFrontier.begin(), m_nextFrontier.end(),
             [](BeamNode const& a, BeamNode const& b) { return a.score > b.score; }
         );
 
-        std::vector<BeamNode> pruned;
-        pruned.reserve(static_cast<size_t>(beamWidth));
+        m_pruned.clear();
+        m_pruned.reserve(static_cast<size_t>(beamWidth));
 
-        bool const useEnvelopePruning = !nextFrontier.empty()
-            && (nextFrontier.front().state.mode == PlayerMode::Ship
-                || nextFrontier.front().state.mode == PlayerMode::Robot);
+        bool const useEnvelopePruning = !m_nextFrontier.empty()
+            && (m_nextFrontier.front().state.mode == PlayerMode::Ship
+                || m_nextFrontier.front().state.mode == PlayerMode::Robot);
+
+        BucketTable buckets{};
 
         if (useEnvelopePruning) {
-            // Ship & Robot have wide continuous velocity / variable-boost state spaces:
-            // deduplicate to 1 best node per bucket AND reserve extreme-envelope slots
-            // (steepest dive/climb, highest/lowest y, S-curve setups, full Robot boost)
-            // so long-horizon maneuvers are never starved by lazy/level-flight branches!
-            std::vector<BeamNode> deduped;
-            std::vector<BeamNode> leftover;
-            deduped.reserve(nextFrontier.size());
-            leftover.reserve(nextFrontier.size());
-            std::unordered_map<int, bool> seenBuckets;
-            seenBuckets.reserve(nextFrontier.size() * 2 + 1);
+            m_deduped.clear();
+            m_leftover.clear();
 
-            for (auto& candidate : nextFrontier) {
+            for (auto const& candidate : m_nextFrontier) {
                 int key = stateBucketKey(candidate);
-                if (seenBuckets.emplace(key, true).second) {
-                    deduped.push_back(std::move(candidate));
+                if (buckets.incrementAndGet(key) == 1) {
+                    m_deduped.push_back(candidate);
                 } else {
-                    leftover.push_back(std::move(candidate));
+                    m_leftover.push_back(candidate);
                 }
             }
 
-            if (static_cast<int>(deduped.size()) <= beamWidth) {
-                pruned = std::move(deduped);
-                for (auto& extra : leftover) {
-                    if (static_cast<int>(pruned.size()) >= beamWidth) break;
-                    pruned.push_back(std::move(extra));
+            if (static_cast<int>(m_deduped.size()) <= beamWidth) {
+                m_pruned.assign(m_deduped.begin(), m_deduped.end());
+                for (auto const& extra : m_leftover) {
+                    if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
+                    m_pruned.push_back(extra);
                 }
             } else {
                 int const reserveSlots = std::min(8, std::max(2, beamWidth / 3));
                 int const coreCount = std::max(1, beamWidth - reserveSlots);
 
                 for (int i = 0; i < coreCount; ++i) {
-                    pruned.push_back(std::move(deduped[static_cast<size_t>(i)]));
+                    m_pruned.push_back(m_deduped[static_cast<size_t>(i)]);
                 }
 
-                std::vector<bool> picked(deduped.size(), false);
+                m_pickedScratch.assign(m_deduped.size(), 0);
                 auto pickExtreme = [&](auto&& scoreFn) {
-                    if (static_cast<int>(pruned.size()) >= beamWidth) return;
-                    size_t bestIdx = deduped.size();
+                    if (static_cast<int>(m_pruned.size()) >= beamWidth) return;
+                    size_t bestIdx = m_deduped.size();
                     float bestVal = -1e30f;
-                    for (size_t i = static_cast<size_t>(coreCount); i < deduped.size(); ++i) {
-                        if (picked[i]) continue;
-                        float v = scoreFn(deduped[i]);
+                    for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
+                        if (m_pickedScratch[i]) continue;
+                        float v = scoreFn(m_deduped[i]);
                         if (v > bestVal) {
                             bestVal = v;
                             bestIdx = i;
                         }
                     }
-                    if (bestIdx < deduped.size()) {
-                        picked[bestIdx] = true;
-                        pruned.push_back(std::move(deduped[bestIdx]));
+                    if (bestIdx < m_deduped.size()) {
+                        m_pickedScratch[bestIdx] = 1;
+                        m_pruned.push_back(m_deduped[bestIdx]);
                     }
                 };
 
@@ -481,48 +614,43 @@ PlanResult LivePlanner::plan(
                 pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; });
 
                 for (size_t i = static_cast<size_t>(coreCount);
-                     i < deduped.size() && static_cast<int>(pruned.size()) < beamWidth; ++i) {
-                    if (!picked[i]) {
-                        pruned.push_back(std::move(deduped[i]));
+                     i < m_deduped.size() && static_cast<int>(m_pruned.size()) < beamWidth; ++i) {
+                    if (!m_pickedScratch[i]) {
+                        m_pruned.push_back(m_deduped[i]);
                     }
                 }
             }
         } else {
-            // Discrete jump / Wave modes: keep up to 2 trajectories per bucket so adjacent
-            // frame takeoff timings (e.g. tight triple-spike windows) survive pruning.
-            std::unordered_map<int, int> bucketCounts;
-            for (auto& candidate : nextFrontier) {
-                if (static_cast<int>(pruned.size()) >= beamWidth) break;
+            m_leftover.clear();
+            for (auto const& candidate : m_nextFrontier) {
+                if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
                 int key = stateBucketKey(candidate);
-                int& count = bucketCounts[key];
-                if (count < 2) {
-                    ++count;
-                    pruned.push_back(std::move(candidate));
+                if (buckets.incrementAndGet(key) <= 2) {
+                    m_pruned.push_back(candidate);
+                } else {
+                    m_leftover.push_back(candidate);
                 }
             }
-            if (static_cast<int>(pruned.size()) < beamWidth) {
-                for (auto& candidate : nextFrontier) {
-                    if (static_cast<int>(pruned.size()) >= beamWidth) break;
-                    if (!candidate.path.empty()) {
-                        pruned.push_back(std::move(candidate));
-                    }
-                }
+            for (auto const& extra : m_leftover) {
+                if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
+                m_pruned.push_back(extra);
             }
         }
 
-        frontier = std::move(pruned);
-        elapsed += static_cast<float>(steps) * simDt;
+        m_frontier.swap(m_pruned);
+        elapsed += segDuration;
         ++depth;
     }
 
-    size_t maxRejected = std::min<size_t>(deadBest.size(), 6);
+    size_t maxRejected = std::min<size_t>(m_deadBest.size(), 6);
+    result.rejectedPaths.resize(maxRejected);
     for (size_t i = 0; i < maxRejected; ++i) {
-        result.rejectedPaths.push_back(deadBest[i].path);
+        m_deadBest[i].exportPath(result.rejectedPaths[i]);
     }
 
-    if (!frontier.empty()) {
+    if (!m_frontier.empty()) {
         auto bestIt = std::max_element(
-            frontier.begin(), frontier.end(),
+            m_frontier.begin(), m_frontier.end(),
             [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
         );
         result.holdButton = bestIt->firstAction;
@@ -530,11 +658,11 @@ PlanResult LivePlanner::plan(
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
-        result.actionSchedule = std::move(bestIt->actions);
-        result.bestPath = std::move(bestIt->path);
-    } else if (!deadBest.empty()) {
+        bestIt->exportActions(result.actionSchedule);
+        bestIt->exportPath(result.bestPath);
+    } else if (!m_deadBest.empty()) {
         auto bestIt = std::max_element(
-            deadBest.begin(), deadBest.end(),
+            m_deadBest.begin(), m_deadBest.end(),
             [](BeamNode const& a, BeamNode const& b) { return a.score < b.score; }
         );
         result.holdButton = bestIt->firstAction;
@@ -542,8 +670,8 @@ PlanResult LivePlanner::plan(
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
-        result.actionSchedule = std::move(bestIt->actions);
-        result.bestPath = std::move(bestIt->path);
+        bestIt->exportActions(result.actionSchedule);
+        bestIt->exportPath(result.bestPath);
     } else {
         result.holdButton = false;
         result.survivedHorizon = false;

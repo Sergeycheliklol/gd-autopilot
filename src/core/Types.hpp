@@ -121,9 +121,14 @@ struct WorldObject {
     bool hasTeleportTarget = false;
     float teleportX = 0.f;
     float teleportY = 0.f;
+    bool teleportSaveOffset = false;
     bool teleportIgnoreX = false;
     bool teleportIgnoreY = false;
     int teleportGravityMode = 0; // 0=keep, 1=normal, 2=upsideDown, 3=flip
+
+    // Live velocity (units/sec) for dynamically moving objects (Move triggers / Boss lasers).
+    float vx = 0.f;
+    float vy = 0.f;
 };
 
 inline constexpr float kGroundFloorY = 90.0f;

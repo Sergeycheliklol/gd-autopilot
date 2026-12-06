@@ -11,6 +11,7 @@ namespace autopilot {
 namespace {
 
 constexpr float kYVelToWorldUnitsPerSec = 54.0f;
+constexpr float kProgressUnitsPerSec = 480.0f;
 
 inline bool isBoundedPlayerMode(PlayerMode m) noexcept {
     return m == PlayerMode::Ship
@@ -26,6 +27,31 @@ inline bool isBoundedPlayerMode(PlayerMode m) noexcept {
 void LevelScanner::clear() {
     m_staticObjects.clear();
     m_dynamicObjects.clear();
+}
+
+void LevelScanner::resetDynamicMotionTracking() noexcept {
+    for (auto& entry : m_dynamicObjects) {
+        entry.prevProgress = -1;
+        entry.velX = 0.f;
+        entry.velY = 0.f;
+    }
+}
+
+bool LevelScanner::kindNeedsActivation(ObjectKind kind) noexcept {
+    switch (kind) {
+        case ObjectKind::None:
+        case ObjectKind::Solid:
+        case ObjectKind::Breakable:
+        case ObjectKind::Hazard:
+        case ObjectKind::Slope:
+        case ObjectKind::HazardSlope:
+        case ObjectKind::BlockD:
+        case ObjectKind::BlockH:
+        case ObjectKind::BlockS:
+            return false;
+        default:
+            return true;
+    }
 }
 
 ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
@@ -110,7 +136,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
 
     auto objects = CCArrayExt<GameObject*>(playLayer->m_objects);
     m_staticObjects.reserve(std::min<size_t>(objects.size() / 3 + 64, 16384));
-    m_dynamicObjects.reserve(256);
+    m_dynamicObjects.reserve(512);
 
     for (auto* obj : objects) {
         ObjectKind kind = classifyObject(obj);
@@ -118,7 +144,87 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
 
         IndexedObj entry{};
         entry.ptr = obj;
-        entry.kind = kind;
+        entry.needsActivationCheck = kindNeedsActivation(kind);
+
+        // Pre-resolve RTTI casts ONCE at level load — ZERO runtime typeinfo_cast during gameplay!
+        if (entry.needsActivationCheck) {
+            entry.enhancedPtr = typeinfo_cast<EnhancedGameObject*>(obj);
+            if (kind == ObjectKind::PortalTeleport || kind == ObjectKind::TeleportOrb) {
+                entry.teleportPtr = typeinfo_cast<TeleportPortalObject*>(obj);
+            }
+        }
+
+        if (kind == ObjectKind::TriggerReverse) {
+            auto* eff = typeinfo_cast<EffectGameObject*>(obj);
+            if (!eff || eff->m_isSpawnTriggered) {
+                continue;
+            }
+            entry.isLineReverseTrigger = !eff->m_isTouchTriggered;
+            entry.cached.reversesPlayer = eff->m_isReverse;
+        } else if (entry.needsActivationCheck) {
+            if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
+                entry.cached.reversesPlayer = eff->m_isReverse;
+            }
+        }
+
+        WorldObject& wo = entry.cached;
+        wo.uniqueId = obj->m_uniqueID;
+        wo.kind = kind;
+        wo.rotationDeg = obj->getObjectRotation();
+        if (obj->isFlipX()) {
+            wo.rotationDeg += 180.f;
+        }
+        wo.slopeDirection = obj->m_slopeDirection;
+        wo.passable = obj->m_isPassable;
+        wo.facingDown = obj->isFacingDown();
+
+        if (entry.enhancedPtr) {
+            wo.isMultiActivate = entry.enhancedPtr->m_isMultiActivate;
+        }
+
+        if (obj->m_objectRadius > 0.1f) {
+            float scale = std::max(std::abs(obj->m_scaleX), std::abs(obj->m_scaleY));
+            if (scale < 0.05f) scale = 1.f;
+            entry.circleRadius = obj->m_objectRadius * scale;
+            wo.isCircle = true;
+            CCPoint center = obj->getRealPosition();
+            wo.hitbox = Rect{
+                center.x - entry.circleRadius,
+                center.y - entry.circleRadius,
+                center.x + entry.circleRadius,
+                center.y + entry.circleRadius
+            };
+            entry.hasValidStaticBox = (entry.circleRadius > 0.1f);
+        } else {
+            CCRect const& r = obj->getObjectRect();
+            if (r.size.width > 0.1f && r.size.height > 0.1f) {
+                wo.hitbox = Rect{ r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height };
+                entry.hasValidStaticBox = true;
+            }
+        }
+
+        if (entry.teleportPtr) {
+            auto* tp = entry.teleportPtr;
+            if (tp->m_orangePortal) {
+                CCPoint dst = tp->m_orangePortal->getRealPosition();
+                wo.hasTeleportTarget = true;
+                wo.teleportX = dst.x;
+                wo.teleportY = dst.y;
+                wo.teleportSaveOffset = tp->m_saveOffset;
+                wo.teleportIgnoreX = tp->m_ignoreX || (obj->m_objectID == 747);
+                wo.teleportIgnoreY = tp->m_ignoreY;
+                wo.teleportGravityMode = tp->m_gravityMode;
+            } else if (tp->m_teleportPosition.x != 0.f || tp->m_teleportPosition.y != 0.f) {
+                wo.hasTeleportTarget = true;
+                wo.teleportX = tp->m_teleportPosition.x;
+                wo.teleportY = tp->m_teleportPosition.y;
+                wo.teleportSaveOffset = tp->m_saveOffset;
+                wo.teleportIgnoreX = tp->m_ignoreX;
+                wo.teleportIgnoreY = tp->m_ignoreY;
+                wo.teleportGravityMode = tp->m_gravityMode;
+            }
+        }
+
         CCPoint startPos = obj->m_startPosition;
         entry.sortX = (startPos.x != 0.f || startPos.y != 0.f) ? startPos.x : obj->getRealPosition().x;
 
@@ -214,8 +320,8 @@ SimState LevelScanner::extractPlayerState(
     return s;
 }
 
-void LevelScanner::appendIfLiveInWindow(
-    IndexedObj const& entry,
+void LevelScanner::appendStaticIfLive(
+    IndexedObj& entry,
     float minX,
     float maxX,
     float minY,
@@ -224,26 +330,75 @@ void LevelScanner::appendIfLiveInWindow(
     std::vector<WorldObject>& outObjects
 ) {
     GameObject* obj = entry.ptr;
-    if (!obj) return;
-    // Match GJBaseGameLayer::collisionCheckObjects: ignore m_isDisabled2!
-    if (obj->m_isDisabled || obj->m_isGroupDisabled || obj->m_isNoTouch) {
+    if (!obj || obj->m_isDisabled || obj->m_isGroupDisabled || obj->m_isNoTouch) {
         return;
     }
 
-    float objMinX = 0.f, objMinY = 0.f, objMaxX = 0.f, objMaxY = 0.f;
-    bool isCircle = false;
+    if (!entry.hasValidStaticBox) {
+        CCRect const& r = obj->getObjectRect();
+        if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
+        entry.cached.hitbox = Rect{ r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height };
+        entry.hasValidStaticBox = true;
+    }
 
-    if (obj->m_objectRadius > 0.1f) {
-        // Sawblades and circular hazards use circular radius collision in GD.
+    Rect const& hb = entry.cached.hitbox;
+    if (hb.maxX < minX || hb.minX > maxX) return;
+    if (!entry.isLineReverseTrigger && (hb.maxY < minY || hb.minY > maxY)) return;
+
+    WorldObject wo = entry.cached;
+    if (entry.isLineReverseTrigger) {
+        wo.hitbox.minY = minY;
+        wo.hitbox.maxY = maxY;
+    }
+
+    if (entry.needsActivationCheck && entry.enhancedPtr) {
+        wo.alreadyActivated = !wo.isMultiActivate
+            && (isPlayer2 ? entry.enhancedPtr->m_activatedByPlayer2 : entry.enhancedPtr->m_activatedByPlayer1);
+    }
+
+    // Refresh target position if orange teleport portal moved dynamically via a group.
+    if (entry.teleportPtr && entry.teleportPtr->m_orangePortal
+        && entry.teleportPtr->m_orangePortal->m_groupCount > 0) {
+        CCPoint dst = entry.teleportPtr->m_orangePortal->getRealPosition();
+        wo.teleportX = dst.x;
+        wo.teleportY = dst.y;
+    }
+
+    outObjects.push_back(wo);
+}
+
+void LevelScanner::appendDynamicIfLive(
+    IndexedObj& entry,
+    float minX,
+    float maxX,
+    float minY,
+    float maxY,
+    bool isPlayer2,
+    int currentProgress,
+    std::vector<WorldObject>& outObjects
+) {
+    GameObject* obj = entry.ptr;
+    if (!obj || obj->m_isDisabled || obj->m_isGroupDisabled || obj->m_isNoTouch) {
+        return;
+    }
+
+    // Ultra-fast direct-field pre-rejection (avoids virtual getObjectRect on 95%+ of dynamic objects!).
+    if (!entry.isLineReverseTrigger) {
+        float const px = static_cast<float>(obj->m_positionX);
+        float const py = static_cast<float>(obj->m_positionY);
+        if (px < minX - 240.f || px > maxX + 240.f || py < minY - 240.f || py > maxY + 240.f) {
+            return;
+        }
+    }
+
+    float objMinX = 0.f, objMinY = 0.f, objMaxX = 0.f, objMaxY = 0.f;
+    if (entry.cached.isCircle) {
         CCPoint center = obj->getRealPosition();
-        float scale = std::max(std::abs(obj->m_scaleX), std::abs(obj->m_scaleY));
-        if (scale < 0.05f) scale = 1.f;
-        float r = obj->m_objectRadius * scale;
+        float r = entry.circleRadius;
         objMinX = center.x - r;
         objMinY = center.y - r;
         objMaxX = center.x + r;
         objMaxY = center.y + r;
-        isCircle = true;
     } else {
         CCRect const& r = obj->getObjectRect();
         if (r.size.width <= 0.1f || r.size.height <= 0.1f) return;
@@ -253,129 +408,126 @@ void LevelScanner::appendIfLiveInWindow(
         objMaxY = r.origin.y + r.size.height;
     }
 
-    // Non-touch, non-spawn X-line Reverse Triggers (ID 1917 in Dash) fire across any Y!
-    if (entry.kind == ObjectKind::TriggerReverse) {
-        auto* eff = typeinfo_cast<EffectGameObject*>(obj);
-        if (!eff || eff->m_isSpawnTriggered) {
-            return;
-        }
-        if (!eff->m_isTouchTriggered) {
-            objMinY = minY;
-            objMaxY = maxY;
-        }
+    if (entry.isLineReverseTrigger) {
+        objMinY = minY;
+        objMaxY = maxY;
     }
 
     if (objMaxX < minX || objMinX > maxX || objMaxY < minY || objMinY > maxY) {
         return;
     }
 
-    WorldObject wo{};
-    wo.uniqueId = obj->m_uniqueID;
-    wo.kind = entry.kind;
-    wo.hitbox = Rect{ objMinX, objMinY, objMaxX, objMaxY };
-    wo.rotationDeg = obj->getObjectRotation();
-    if (obj->isFlipX()) {
-        wo.rotationDeg += 180.f;
-    }
-    wo.slopeDirection = obj->m_slopeDirection;
-    wo.isCircle = isCircle;
-    wo.passable = obj->m_isPassable;
-    wo.facingDown = obj->isFacingDown();
-
-    // CRITICAL: GameObject::m_isActivated means "currently visible in viewport", NOT "already used"!
-    // Real player activation state lives on EnhancedGameObject::m_activatedByPlayer1 / 2!
-    if (auto* eobj = typeinfo_cast<EnhancedGameObject*>(obj)) {
-        wo.isMultiActivate = eobj->m_isMultiActivate;
-        wo.alreadyActivated = !eobj->m_isMultiActivate
-            && (isPlayer2 ? eobj->m_activatedByPlayer2 : eobj->m_activatedByPlayer1);
-    }
-
-    if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
-        wo.reversesPlayer = eff->m_isReverse;
-    }
-
-    if (entry.kind == ObjectKind::PortalTeleport || entry.kind == ObjectKind::TeleportOrb) {
-        if (auto* tp = typeinfo_cast<TeleportPortalObject*>(obj)) {
-            if (tp->m_orangePortal) {
-                CCPoint dst = tp->m_orangePortal->getRealPosition();
-                wo.hasTeleportTarget = true;
-                wo.teleportX = dst.x;
-                wo.teleportY = dst.y;
-                wo.teleportIgnoreX = tp->m_ignoreX || (obj->m_objectID == 747);
-                wo.teleportIgnoreY = tp->m_ignoreY;
-                wo.teleportGravityMode = tp->m_gravityMode;
-            } else if (tp->m_teleportPosition.x != 0.f || tp->m_teleportPosition.y != 0.f) {
-                wo.hasTeleportTarget = true;
-                wo.teleportX = tp->m_teleportPosition.x;
-                wo.teleportY = tp->m_teleportPosition.y;
-                wo.teleportIgnoreX = tp->m_ignoreX;
-                wo.teleportIgnoreY = tp->m_ignoreY;
-                wo.teleportGravityMode = tp->m_gravityMode;
+    // Estimate live velocity (units/sec) for dynamically moving blocks / boss lasers.
+    float const cx = 0.5f * (objMinX + objMaxX);
+    float const cy = 0.5f * (objMinY + objMaxY);
+    if (currentProgress > 0) {
+        if (entry.prevProgress >= 0 && currentProgress > entry.prevProgress) {
+            int const dp = currentProgress - entry.prevProgress;
+            if (dp >= 2 && dp <= 60) {
+                float const dtSec = static_cast<float>(dp) / kProgressUnitsPerSec;
+                float const dx = cx - entry.prevX;
+                float const dy = cy - entry.prevY;
+                if (std::abs(dx) < 220.f && std::abs(dy) < 220.f) {
+                    float vx = dx / dtSec;
+                    float vy = dy / dtSec;
+                    entry.velX = (std::abs(vx) >= 8.f) ? std::clamp(vx, -1000.f, 1000.f) : 0.f;
+                    entry.velY = (std::abs(vy) >= 8.f) ? std::clamp(vy, -1000.f, 1000.f) : 0.f;
+                } else {
+                    entry.velX = 0.f;
+                    entry.velY = 0.f;
+                }
+            } else if (dp > 60) {
+                entry.velX = 0.f;
+                entry.velY = 0.f;
             }
+            entry.prevX = cx;
+            entry.prevY = cy;
+            entry.prevProgress = currentProgress;
+        } else if (entry.prevProgress < 0 || currentProgress < entry.prevProgress) {
+            entry.prevX = cx;
+            entry.prevY = cy;
+            entry.prevProgress = currentProgress;
+            entry.velX = 0.f;
+            entry.velY = 0.f;
         }
     }
 
+    WorldObject wo = entry.cached;
+    wo.hitbox = Rect{ objMinX, objMinY, objMaxX, objMaxY };
+    wo.vx = entry.velX;
+    wo.vy = entry.velY;
+
+    if (entry.needsActivationCheck && entry.enhancedPtr) {
+        wo.alreadyActivated = !wo.isMultiActivate
+            && (isPlayer2 ? entry.enhancedPtr->m_activatedByPlayer2 : entry.enhancedPtr->m_activatedByPlayer1);
+    }
+
+    if (entry.teleportPtr && entry.teleportPtr->m_orangePortal) {
+        CCPoint dst = entry.teleportPtr->m_orangePortal->getRealPosition();
+        wo.hasTeleportTarget = true;
+        wo.teleportX = dst.x;
+        wo.teleportY = dst.y;
+    }
+
     outObjects.push_back(wo);
+}
+
+void LevelScanner::queryRange(
+    float minX,
+    float maxX,
+    float minY,
+    float maxY,
+    bool isPlayer2,
+    int currentProgress,
+    std::vector<WorldObject>& outObjects
+) {
+    outObjects.clear();
+
+    // 1. Binary search static objects sorted by X (zero virtual calls, zero RTTI).
+    auto it = std::lower_bound(
+        m_staticObjects.begin(), m_staticObjects.end(),
+        minX - 90.f,
+        [](IndexedObj const& e, float val) { return e.sortX < val; }
+    );
+    for (; it != m_staticObjects.end(); ++it) {
+        if (it->sortX > maxX + 90.f) break;
+        appendStaticIfLive(*it, minX, maxX, minY, maxY, isPlayer2, outObjects);
+    }
+
+    // 2. Scan grouped/dynamic objects with fast direct-field X/Y pre-rejection.
+    for (auto& entry : m_dynamicObjects) {
+        appendDynamicIfLive(entry, minX, maxX, minY, maxY, isPlayer2, currentProgress, outObjects);
+    }
 }
 
 void LevelScanner::queryLookahead(
     SimState const& state,
     float lookaheadDist,
     std::vector<WorldObject>& outObjects,
-    bool isPlayer2
-) const {
-    outObjects.clear();
-
+    bool isPlayer2,
+    int currentProgress
+) {
     float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - 150.f);
     float maxX = state.goingLeft ? (state.x + 150.f) : (state.x + lookaheadDist);
     float minY = state.y - 750.f;
     float maxY = state.y + 750.f;
-
-    // 1. Binary search static objects sorted by X.
-    auto it = std::lower_bound(
-        m_staticObjects.begin(), m_staticObjects.end(),
-        minX - 90.f,
-        [](IndexedObj const& e, float val) { return e.sortX < val; }
-    );
-    for (; it != m_staticObjects.end(); ++it) {
-        if (it->sortX > maxX + 90.f) break;
-        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, isPlayer2, outObjects);
-    }
-
-    // 2. Check grouped/dynamic objects (can move anywhere via Move triggers).
-    for (auto const& entry : m_dynamicObjects) {
-        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, isPlayer2, outObjects);
-    }
+    queryRange(minX, maxX, minY, maxY, isPlayer2, currentProgress, outObjects);
 }
 
 void LevelScanner::queryLookaheadDual(
     SimState const& state1,
     SimState const& state2,
     float lookaheadDist,
-    std::vector<WorldObject>& outObjects
-) const {
-    outObjects.clear();
-
+    std::vector<WorldObject>& outObjects,
+    int currentProgress
+) {
     float loX = std::min(state1.x, state2.x);
     float hiX = std::max(state1.x, state2.x);
     float minX = state1.goingLeft ? (loX - lookaheadDist) : (loX - 150.f);
     float maxX = state1.goingLeft ? (hiX + 150.f) : (hiX + lookaheadDist);
     float minY = std::min(state1.y, state2.y) - 750.f;
     float maxY = std::max(state1.y, state2.y) + 750.f;
-
-    auto it = std::lower_bound(
-        m_staticObjects.begin(), m_staticObjects.end(),
-        minX - 90.f,
-        [](IndexedObj const& e, float val) { return e.sortX < val; }
-    );
-    for (; it != m_staticObjects.end(); ++it) {
-        if (it->sortX > maxX + 90.f) break;
-        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, false, outObjects);
-    }
-
-    for (auto const& entry : m_dynamicObjects) {
-        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, false, outObjects);
-    }
+    queryRange(minX, maxX, minY, maxY, false, currentProgress, outObjects);
 }
 
 } // namespace autopilot

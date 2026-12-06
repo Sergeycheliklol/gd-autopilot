@@ -80,53 +80,81 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
 
     if (showBadge) {
         std::string safeTag = snap.safeMode ? " [SAFE]" : " [UNSAFE]";
+        std::string titleText;
+        ccColor3B titleColor = ccc3(175, 185, 200);
         if (!snap.enabled) {
-            m_titleLabel->setText(fmt::format("AUTOPILOT OFF{}", safeTag));
-            m_titleLabel->setColor(ccc3(175, 185, 200));
+            titleText = fmt::format("AUTOPILOT OFF{}", safeTag);
         } else if (snap.isPlatformer) {
-            m_titleLabel->setText("AUTOPILOT (CLASSIC ONLY)");
-            m_titleLabel->setColor(ccc3(255, 195, 70));
+            titleText = "AUTOPILOT (CLASSIC ONLY)";
+            titleColor = ccc3(255, 195, 70);
         } else {
-            m_titleLabel->setText(fmt::format("{} {}{}",
+            titleText = fmt::format("{} {}{}",
                 botModeToDisplayName(snap.mode),
                 snap.holdingP1 ? "[HOLD]" : "[----]",
                 safeTag
-            ));
-            m_titleLabel->setColor(
-                snap.survivedHorizon ? ccc3(95, 255, 145) : ccc3(255, 185, 75)
             );
+            titleColor = snap.survivedHorizon ? ccc3(95, 255, 145) : ccc3(255, 185, 75);
         }
 
+        if (titleText != m_lastTitle) {
+            m_titleLabel->setText(titleText);
+            m_lastTitle = std::move(titleText);
+        }
+        m_titleLabel->setColor(titleColor);
+
+        std::string detailText;
         if (snap.mode == BotMode::Hybrid || snap.mode == BotMode::PracticeSolver) {
-            m_detailLabel->setText(fmt::format(
+            detailText = fmt::format(
                 "{} | CP:{} Try:{} BT:{} | {:.1f}%",
                 playerModeToString(snap.playerMode),
                 snap.solverStats.activeCheckpoints,
                 snap.solverStats.totalAttempts,
                 snap.solverStats.backtracks,
                 snap.currentPercent
-            ));
+            );
         } else {
-            m_detailLabel->setText(fmt::format(
+            detailText = fmt::format(
                 "{} | Tick:{} | {:.1f}%{}",
                 playerModeToString(snap.playerMode),
                 snap.currentTick,
                 snap.currentPercent,
                 snap.hasSavedMacro ? " | Macro OK" : ""
-            ));
+            );
+        }
+        if (detailText != m_lastDetail) {
+            m_detailLabel->setText(detailText);
+            m_lastDetail = std::move(detailText);
         }
 
-        m_noteLabel->setText(snap.statusNote.empty() ? "F6:Bot | F7:Mode | F8:Path | F9:HUD" : snap.statusNote);
+        std::string noteText = snap.statusNote.empty()
+            ? std::string("F6:Bot | F7:Mode | F8:Path | F9:HUD")
+            : snap.statusNote;
+        if (noteText != m_lastNote) {
+            m_noteLabel->setText(noteText);
+            m_lastNote = std::move(noteText);
+        }
     }
 
-    // Update world-space predicted trajectory drawing.
+    // Update world-space predicted trajectory drawing ONLY when a new plan was produced!
     if (!m_worldDrawNode) return;
-    m_worldDrawNode->clear();
 
-    if (!cfg.drawTrajectory || !snap.enabled || snap.isPlatformer || snap.mode == BotMode::Replay) {
+    bool shouldDrawTraj = cfg.drawTrajectory && snap.enabled && !snap.isPlatformer && snap.mode != BotMode::Replay;
+    if (!shouldDrawTraj) {
+        if (m_lastTrajVisible) {
+            m_worldDrawNode->clear();
+            m_lastTrajVisible = false;
+        }
         return;
     }
 
+    uint64_t const pv = engine.planVersion();
+    if (m_lastTrajVisible && pv == m_lastPlanVersion) {
+        return;
+    }
+    m_lastTrajVisible = true;
+    m_lastPlanVersion = pv;
+
+    m_worldDrawNode->clear();
     auto const& plan = engine.lastPlan();
 
     // Draw rejected lethal branches in translucent red.

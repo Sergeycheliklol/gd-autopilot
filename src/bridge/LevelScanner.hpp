@@ -7,14 +7,15 @@
 
 namespace autopilot {
 
-// Indexes interactive gameplay objects from PlayLayer and snapshots live
-// player & nearby obstacle state for the real-time planner with minimal overhead.
+// Indexes interactive gameplay objects from PlayLayer once on level load and snapshots
+// live player & nearby obstacle state with ZERO runtime RTTI casts and fast AABB rejection.
 class LevelScanner {
 public:
     LevelScanner() = default;
 
     void clear();
     void indexLevel(PlayLayer* playLayer);
+    void resetDynamicMotionTracking() noexcept;
 
     // Extracts the current live state of `player` in GD world units.
     [[nodiscard]] static SimState extractPlayerState(
@@ -28,16 +29,18 @@ public:
         SimState const& state,
         float lookaheadDist,
         std::vector<WorldObject>& outObjects,
-        bool isPlayer2 = false
-    ) const;
+        bool isPlayer2 = false,
+        int currentProgress = 0
+    );
 
     // Populates `outObjects` covering BOTH Player 1 and Player 2 vertically (for 1-player Dual Mode).
     void queryLookaheadDual(
         SimState const& state1,
         SimState const& state2,
         float lookaheadDist,
-        std::vector<WorldObject>& outObjects
-    ) const;
+        std::vector<WorldObject>& outObjects,
+        int currentProgress = 0
+    );
 
     [[nodiscard]] size_t indexedStaticCount() const noexcept { return m_staticObjects.size(); }
     [[nodiscard]] size_t indexedDynamicCount() const noexcept { return m_dynamicObjects.size(); }
@@ -45,18 +48,54 @@ public:
 private:
     struct IndexedObj {
         GameObject* ptr = nullptr;
-        ObjectKind kind = ObjectKind::None;
+        EnhancedGameObject* enhancedPtr = nullptr;
+        TeleportPortalObject* teleportPtr = nullptr;
+        WorldObject cached{};
         float sortX = 0.f;
+        float circleRadius = 0.f;
+        bool isLineReverseTrigger = false;
+        bool needsActivationCheck = false;
+        bool hasValidStaticBox = false;
+
+        // Live dynamic motion tracking (world units/sec for moving pillars & boss lasers).
+        float prevX = 0.f;
+        float prevY = 0.f;
+        int prevProgress = -1;
+        float velX = 0.f;
+        float velY = 0.f;
     };
 
     [[nodiscard]] static ObjectKind classifyObject(GameObject* obj) noexcept;
-    static void appendIfLiveInWindow(
-        IndexedObj const& entry,
+    [[nodiscard]] static bool kindNeedsActivation(ObjectKind kind) noexcept;
+
+    void queryRange(
         float minX,
         float maxX,
         float minY,
         float maxY,
         bool isPlayer2,
+        int currentProgress,
+        std::vector<WorldObject>& outObjects
+    );
+
+    static void appendStaticIfLive(
+        IndexedObj& entry,
+        float minX,
+        float maxX,
+        float minY,
+        float maxY,
+        bool isPlayer2,
+        std::vector<WorldObject>& outObjects
+    );
+
+    static void appendDynamicIfLive(
+        IndexedObj& entry,
+        float minX,
+        float maxX,
+        float minY,
+        float maxY,
+        bool isPlayer2,
+        int currentProgress,
         std::vector<WorldObject>& outObjects
     );
 

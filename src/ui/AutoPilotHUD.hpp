@@ -2,6 +2,8 @@
 
 #include <Geode/Geode.hpp>
 #include <Geode/ui/Label.hpp>
+#include <cstdint>
+#include <string>
 
 namespace autopilot {
 
@@ -22,6 +24,13 @@ private:
     geode::Label* m_detailLabel = nullptr;
     geode::Label* m_noteLabel = nullptr;
     cocos2d::CCDrawNode* m_worldDrawNode = nullptr;
+
+    // Dirty-checking avoids rebuilding BMFont quads and OpenGL buffers on unchanged frames.
+    std::string m_lastTitle;
+    std::string m_lastDetail;
+    std::string m_lastNote;
+    uint64_t m_lastPlanVersion = ~uint64_t{ 0 };
+    bool m_lastTrajVisible = false;
 };
 
 } // namespace autopilot

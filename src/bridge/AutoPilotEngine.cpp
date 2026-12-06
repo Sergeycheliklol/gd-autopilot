@@ -398,6 +398,9 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_planner.reset();
     m_plannerP2.reset();
     m_lastPlan = PlanResult{};
+    ++m_planVersion;
+    m_scanner.resetDynamicMotionTracking();
+    m_prevDualMode = false;
 
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
@@ -731,17 +734,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         bool stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown)
-            || (p1State.mini != m_prevMini);
+            || (p1State.mini != m_prevMini)
+            || (isOnePlayerDual != m_prevDualMode);
         bool touchingOrb = (playLayer->m_player1->m_touchingRings
             && playLayer->m_player1->m_touchingRings->count() > 0)
             || (isOnePlayerDual && playLayer->m_player2->m_touchingRings
                 && playLayer->m_player2->m_touchingRings->count() > 0);
         bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
             && (m_ticksSinceReplan >= 2
-                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 12.f)));
+                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 10.f)));
         bool shipUrgentReplan = (p1State.mode == PlayerMode::Ship)
-            && (m_ticksSinceReplan >= 2
-                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f)));
+            && ((!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f) && m_ticksSinceReplan >= 2);
         bool robotActiveBoostReplan = (p1State.mode == PlayerMode::Robot)
             && p1State.robotBoosting
             && (m_ticksSinceReplan >= 2);
@@ -752,7 +755,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || shipUrgentReplan
             || robotActiveBoostReplan;
 
-        if (forceReplan || m_ticksSinceReplan >= interval) {
+        // Adaptive cadence: when cruising safely with ample clearance, follow the precomputed
+        // 60Hz actionSchedule and replan every 4 ticks (60Hz) instead of 120Hz to save ~50% CPU!
+        int effectiveInterval = interval;
+        if (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 16.f
+            && p1State.mode != PlayerMode::Wave) {
+            effectiveInterval = std::max(interval, 4);
+        }
+
+        if (forceReplan || m_ticksSinceReplan >= effectiveInterval) {
             float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
                 ? std::min(m_config.lookaheadSeconds, 0.90f)
                 : m_config.lookaheadSeconds;
@@ -764,7 +775,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 SimState p2State = LevelScanner::extractPlayerState(
                     playLayer, playLayer->m_player2, m_botHoldingP1
                 );
-                m_scanner.queryLookaheadDual(p1State, p2State, lookaheadDist, m_nearbyScratch);
+                m_scanner.queryLookaheadDual(p1State, p2State, lookaheadDist, m_nearbyScratch, frame);
                 m_lastPlan = m_planner.plan(
                     p1State,
                     m_nearbyScratch,
@@ -773,7 +784,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                     &p2State
                 );
             } else {
-                m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch);
+                m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch, false, frame);
                 m_lastPlan = m_planner.plan(
                     p1State,
                     m_nearbyScratch,
@@ -781,6 +792,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                     m_config
                 );
             }
+            ++m_planVersion;
             m_planStartProgress = frame;
             m_ticksSinceReplan = 0;
         }
@@ -807,6 +819,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     m_prevOnGround = p1State.onGround;
     m_prevUpsideDown = p1State.upsideDown;
     m_prevMini = p1State.mini;
+    m_prevDualMode = playLayer->m_gameState.m_isDualMode
+        && playLayer->m_player2
+        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
     m_prevPlayerMode = p1State.mode;
 
     cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();
@@ -833,7 +848,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             280.f,
             PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.12f)
         );
-        m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch, true);
+        m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch, true, frame);
         auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config);
         applyButtonP2(playLayer, p2Plan.holdButton, frame);
     }

@@ -143,6 +143,7 @@ public:
     // Telemetry & debug rendering data
     [[nodiscard]] HudSnapshot hudSnapshot() const;
     [[nodiscard]] PlanResult const& lastPlan() const noexcept { return m_lastPlan; }
+    [[nodiscard]] uint64_t planVersion() const noexcept { return m_planVersion; }
 
 private:
     AutoPilotEngine() = default;
@@ -185,7 +186,9 @@ private:
     bool m_prevOnGround = true;
     bool m_prevUpsideDown = false;
     bool m_prevMini = false;
+    bool m_prevDualMode = false;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
+    uint64_t m_planVersion = 0;
     float m_currentPercent = 0.f;
     PlayerMode m_lastPlayerMode = PlayerMode::Cube;
     std::string m_statusNote;

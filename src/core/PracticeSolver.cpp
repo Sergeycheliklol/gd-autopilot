@@ -190,7 +190,7 @@ bool PracticeSolver::shouldPlaceCheckpoint(
 
     // Avoid regions where a previous checkpoint proved doomed.
     for (float badX : m_blacklistedCheckpointX) {
-        if (std::abs(playerX - badX) < 110.f) {
+        if (std::abs(playerX - badX) < 145.f) {
             return false;
         }
     }
@@ -479,8 +479,13 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         int dur = (node.lastDeathMode == PlayerMode::Robot) ? kDurationsRob[idx] : kDurationsCube[idx];
         trial.push_back({ start, start + dur });
     } else {
-        // Phase B: Guided evolutionary mutation inside the last window before death.
-        int windowStart = std::max(node.tick, anchorTick - (isWaveMode ? 280 : 480));
+        // Phase B: Guided evolutionary mutation — progressively widens lookback when stuck
+        // on tough transitions / moving boss obstacles so earlier alignment gets corrected too!
+        int baseWindow = isWaveMode ? 280 : 480;
+        if (k >= 16) {
+            baseWindow = isWaveMode ? 440 : 660;
+        }
+        int windowStart = std::max(node.tick, anchorTick - baseWindow);
         int windowEnd = anchorTick + 24;
         int mutations = 1 + static_cast<int>(m_rng() % 3);
 

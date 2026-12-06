@@ -23,8 +23,7 @@ constexpr float kCubeMaxFall = 810.f; // 15.0 * 54.0
 constexpr float kBaseVehicleGravity = 0.958199f * 2916.0f; // 2794.108 u/s^2
 constexpr float kTwiceBaseGravityVel = 2.0f * 0.958199f * 54.0f; // 103.4855 u/s
 
-constexpr float kBallGravityNormal = 1676.5f; // 0.9582 * 0.6 * 2916
-constexpr float kBallGravityMini = 1755.f;
+constexpr float kBallGravity = 1676.46f; // Exact GD 2.2: 0.958199 * 0.6 * 2916 (same for normal & mini!)
 constexpr float kBallMaxFall = 810.f;
 
 constexpr float kRobotBoostRate = 5.4f; // GD dt/10 where scaledDt = dt*54 -> reaches 1.5 in 0.2778s
@@ -362,17 +361,20 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Ball: {
+                // Exact GD 2.2091 PlayerObject::updateJump Ball physics:
+                // Sets vy = oldFlip * m_yStart * vehicleScale * 0.6 (~362 u/s normal, ~290 u/s mini),
+                // flips gravity, and clears jump buffer so Ball never auto-flips on continued hold.
                 if (state.onGround && (risingEdge || state.jumpBuffered)) {
                     state.upsideDown = !state.upsideDown;
                     float newGravSign = state.upsideDown ? -1.f : 1.f;
-                    state.vy = -125.f * newGravSign;
+                    state.vy = -cubeJumpVelocity(state) * 0.6f * newGravSign;
                     startVy = state.vy;
                     state.onGround = false;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                 }
                 float curGrav = state.upsideDown ? -1.f : 1.f;
-                float grav = (state.mini ? kBallGravityMini : kBallGravityNormal) * gMod;
+                float grav = kBallGravity * gMod;
                 state.vy -= grav * curGrav * dt;
                 if (state.vy * curGrav < -kBallMaxFall) {
                     state.vy = -kBallMaxFall * curGrav;
@@ -458,7 +460,7 @@ StepMetrics PhysicsSim::step(
                     }
                     startVy = state.vy;
                 } else {
-                    float grav = kBallGravityNormal * gMod;
+                    float grav = kBallGravity * gMod;
                     state.vy -= grav * gravSign * dt;
                     if (state.vy * gravSign < -kCubeMaxFall) {
                         state.vy = -kCubeMaxFall * gravSign;
@@ -915,8 +917,21 @@ StepMetrics PhysicsSim::step(
                     }
                     case ObjectKind::TeleportOrb: {
                         if (obj.hasTeleportTarget) {
-                            if (!obj.teleportIgnoreX) state.x = obj.teleportX;
-                            if (!obj.teleportIgnoreY) state.y = obj.teleportY;
+                            if (!obj.teleportIgnoreX) {
+                                state.x = obj.teleportSaveOffset
+                                    ? (obj.teleportX + (state.x - obj.hitbox.centerX()))
+                                    : obj.teleportX;
+                            }
+                            if (!obj.teleportIgnoreY) {
+                                state.y = obj.teleportSaveOffset
+                                    ? (obj.teleportY + (state.y - obj.hitbox.centerY()))
+                                    : obj.teleportY;
+                                if (state.hasCeiling) {
+                                    float span = std::max(state.ceilingY - state.floorY, 240.f);
+                                    state.floorY = std::max(kGroundFloorY, state.y - span * 0.5f);
+                                    state.ceilingY = state.floorY + span;
+                                }
+                            }
                             if (obj.teleportGravityMode == 1) state.upsideDown = false;
                             else if (obj.teleportGravityMode == 2) state.upsideDown = true;
                             else if (obj.teleportGravityMode == 3) state.upsideDown = !state.upsideDown;
@@ -964,6 +979,12 @@ StepMetrics PhysicsSim::step(
                 }
 
                 auto setBoundedMode = [&](PlayerMode m, float spanHeight) {
+                    // Exact GD toggleFlyMode / toggleDartMode / toggleRollMode / toggleBirdMode:
+                    // switching into a bounded vehicle halves vertical velocity (m_yVelocity *= 0.5),
+                    // critical for clean Mini-Wave -> Ship transitions (Deadlocked 69%/79%)!
+                    if (state.mode != m) {
+                        state.vy *= 0.5f;
+                    }
                     state.mode = m;
                     state.hasCeiling = true;
                     float portalCenterY = obj.hitbox.centerY();
@@ -1022,8 +1043,23 @@ StepMetrics PhysicsSim::step(
                         break;
                     case ObjectKind::PortalTeleport:
                         if (obj.hasTeleportTarget) {
-                            if (!obj.teleportIgnoreX) state.x = obj.teleportX;
-                            if (!obj.teleportIgnoreY) state.y = obj.teleportY;
+                            if (!obj.teleportIgnoreX) {
+                                state.x = obj.teleportSaveOffset
+                                    ? (obj.teleportX + (state.x - obj.hitbox.centerX()))
+                                    : obj.teleportX;
+                            }
+                            if (!obj.teleportIgnoreY) {
+                                state.y = obj.teleportSaveOffset
+                                    ? (obj.teleportY + (state.y - obj.hitbox.centerY()))
+                                    : obj.teleportY;
+                                if (state.hasCeiling) {
+                                    // Keep bounded vehicle floor/ceiling centered around teleport exit
+                                    // so the next step never snaps player back to pre-teleport ceiling!
+                                    float span = std::max(state.ceilingY - state.floorY, 240.f);
+                                    state.floorY = std::max(kGroundFloorY, state.y - span * 0.5f);
+                                    state.ceilingY = state.floorY + span;
+                                }
+                            }
                             if (obj.teleportGravityMode == 1) state.upsideDown = false;
                             else if (obj.teleportGravityMode == 2) state.upsideDown = true;
                             else if (obj.teleportGravityMode == 3) state.upsideDown = !state.upsideDown;

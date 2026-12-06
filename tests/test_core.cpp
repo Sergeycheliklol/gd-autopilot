@@ -4,6 +4,7 @@
 #include "core/PracticeSolver.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <vector>
@@ -603,6 +604,115 @@ void testTightShipAndMiniShipCorridor() {
     }
 }
 
+void testDeadlocked69TransitionsAndPerf() {
+    // 1. Exact GD 2.2 Ball flip velocity (~362 u/s normal, ~290 u/s mini).
+    {
+        std::vector<WorldObject> empty;
+        ActivatedSet act{};
+        SimState ball{};
+        ball.mode = PlayerMode::Ball;
+        ball.y = kGroundFloorY + 15.f;
+        ball.onGround = true;
+        PhysicsSim::step(ball, true, 1.f / 60.f, empty, act, 0.f);
+        assert(ball.upsideDown && ball.vy > 340.f && "Ball flip must launch upward at ~362 u/s!");
+    }
+
+    // 2. Teleport Portal shifts bounded Ship ceilingY/floorY so player never snaps back down!
+    {
+        WorldObject tp{ 1100, ObjectKind::PortalTeleport, { 100.f, 150.f, 130.f, 250.f } };
+        tp.hasTeleportTarget = true;
+        tp.teleportIgnoreX = true;
+        tp.teleportY = 680.f;
+        std::vector<WorldObject> objs{ tp };
+
+        SimState ship{};
+        ship.mode = PlayerMode::Ship;
+        ship.x = 105.f;
+        ship.y = 200.f;
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+        ActivatedSet act{};
+        PhysicsSim::step(ship, false, 1.f / 60.f, objs, act, 0.f);
+        assert(act.contains(1100) && ship.y > 660.f && "Teleport portal should move Ship to y=680!");
+        PhysicsSim::step(ship, false, 1.f / 60.f, objs, act, 0.f);
+        assert(ship.alive && ship.y > 650.f && "Bounded Ship must NOT snap back to old ceiling after teleport!");
+    }
+
+    // 3. Mini Wave -> Ship Portal velocity halving + moving boss hazard anticipation!
+    {
+        std::vector<WorldObject> objs;
+        // Moving boss laser rising upward at +320 u/s into Ship's flight line!
+        WorldObject laser{ 1110, ObjectKind::Hazard, { 230.f, 120.f, 265.f, 160.f } };
+        laser.vy = 320.f;
+        objs.push_back(laser);
+
+        SimState ship{};
+        ship.mode = PlayerMode::Ship;
+        ship.x = 60.f;
+        ship.y = 240.f;
+        ship.playerSpeed = 1.1f;
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 50; ++step) {
+            auto plan = planner.plan(ship, objs, {}, cfg);
+            // Advance real laser position alongside Ship physics!
+            objs[0].hitbox.minY += objs[0].vy * dt;
+            objs[0].hitbox.maxY += objs[0].vy * dt;
+            PhysicsSim::step(ship, plan.holdButton, dt, objs, act, 0.f);
+            assert(ship.alive && "Ship AI must dodge rising moving boss laser via velocity extrapolation!");
+        }
+        assert(ship.x > 340.f);
+    }
+
+    // 4. Dense 300-object Deadlocked performance benchmark (verify zero-alloc spatial-sliced planner speed!).
+    {
+        std::vector<WorldObject> dense;
+        dense.reserve(300);
+        int id = 1200;
+        for (int i = 0; i < 150; ++i) {
+            float x = 90.f + i * 12.f;
+            dense.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, kGroundFloorY + 75.f } });
+            dense.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY + 215.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+
+        SimState ship{};
+        ship.mode = PlayerMode::Ship;
+        ship.x = 0.f;
+        ship.y = kGroundFloorY + 145.f;
+        ship.playerSpeed = 1.3f;
+        ship.hasCeiling = true;
+        ship.floorY = kGroundFloorY;
+        ship.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        auto t0 = std::chrono::steady_clock::now();
+        constexpr int kRuns = 40;
+        for (int r = 0; r < kRuns; ++r) {
+            auto plan = planner.plan(ship, dense, {}, cfg);
+            assert(plan.survivedHorizon);
+            ship.x += 8.f;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double avgMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / kRuns;
+        assert(avgMs < 8.0 && "Optimized spatial-sliced planner must run well under 8ms even on 300-obj CI VM!");
+        std::cout << "[PASS] testDeadlocked69TransitionsAndPerf (300-obj avg=" << avgMs << " ms/replan)\n";
+    }
+}
+
 void testPracticeSolverBacktracks() {
     PracticeSolver solver;
     BotConfig cfg{};
@@ -666,8 +776,9 @@ int main() {
     testDeadlocked3xWaveAndMiniWave();
     testDeadlockedRobotMechanics();
     testTightShipAndMiniShipCorridor();
+    testDeadlocked69TransitionsAndPerf();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.8.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.9.0 core tests passed!\n";
     return 0;
 }
