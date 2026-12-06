@@ -441,10 +441,26 @@ void LivePlanner::probeBallisticFall(
         int groundVerifySteps = 0;
 
         for (int i = 0; i < kMaxProbeSteps; ++i) {
-            // Stop cleanly if the ballistic arc exits the scanned lookahead X window (unknown terrain).
+            // Stop cleanly if the ballistic arc exits the scanned lookahead X window (unknown terrain),
+            // AFTER checking if it has already escaped into open sky or plunged far below the play band!
             if (band.maxAheadObjX > band.minAheadObjX) {
-                if (!probe.goingLeft && probe.x > band.maxAheadObjX + 45.f) return;
-                if (probe.goingLeft && probe.x < band.minAheadObjX - 45.f) return;
+                bool const exitedAhead = (!probe.goingLeft && probe.x > band.maxAheadObjX + 45.f)
+                    || (probe.goingLeft && probe.x < band.minAheadObjX - 45.f);
+                if (exitedAhead) {
+                    if (!passedOrb && !probe.hasCeiling) {
+                        if (probe.upsideDown && probe.y > band.playBandTopY + 110.f && probe.vy > 40.f) {
+                            node.fallDoomed = true;
+                            node.score -= 14000.f;
+                        } else if (!probe.upsideDown && band.hasSupportObj
+                            && probe.y < band.playBandBotY - 110.f
+                            && probe.vy < -150.f
+                            && (band.hasFloorHazards || band.playBandBotY > kGroundFloorY + 90.f)) {
+                            node.fallDoomed = true;
+                            node.score -= 12000.f;
+                        }
+                    }
+                    return;
+                }
             }
 
             // Fast local X-slice around probe position
@@ -558,14 +574,14 @@ PlanResult LivePlanner::runBeamPass(
     result.precision240Hz = precision240Hz;
 
     float baseHorizon = precision240Hz
-        ? std::clamp(config.lookaheadSeconds, 0.70f, 1.15f)
+        ? std::clamp(config.lookaheadSeconds, 0.70f, 1.35f)
         : (waveHighRate
             ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
             : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f));
     // At 0.5x slow speed (e.g. ToE2 77% or custom slow memory cubes), extend lookahead time
-    // slightly so spatial lookahead distance stays generous (~465u) without extra CPU cost.
-    if (!waveHighRate && !precision240Hz && currentState.playerSpeed < 0.8f) {
-        baseHorizon = std::min(2.05f, baseHorizon * 1.22f);
+    // slightly so spatial lookahead distance stays generous (~465u) in BOTH Pass 1 and Pass 2!
+    if (!waveHighRate && currentState.playerSpeed < 0.8f) {
+        baseHorizon = std::min(precision240Hz ? 1.85f : 2.05f, baseHorizon * 1.22f);
     }
     float const horizonSec = baseHorizon;
     int const beamWidth = precision240Hz
@@ -1289,10 +1305,10 @@ PlanResult LivePlanner::plan(
     // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect Rescue):
     // Runs ONLY when Pass 1 couldn't survive cleanly (e.g. a 200/240 FPS 1-tick frame-perfect fell
     // between 60Hz steps or was squeezed shut by 0.5u padding), saw a fatal pit-fall, or hit razor-thin
-    // (< 2.2u) clearance. Zero overhead during normal gameplay!
+    // (< 1.2u) clearance. Zero overhead during normal gameplay!
     bool const needPrecision240Hz = !pass1.survivedHorizon
         || pass1.fallDoomed
-        || (pass1.minClearance < 2.2f);
+        || (pass1.minClearance < 1.2f);
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
@@ -1307,8 +1323,11 @@ PlanResult LivePlanner::plan(
         if (p2Clean && !p1Clean) {
             pickPass2 = true;
         } else if (p2Clean && p1Clean) {
-            // Both survived cleanly; prefer 240Hz pass when it opens tighter clearance or scores better!
-            if (pass2.minClearance > pass1.minClearance + 0.35f || pass2.score > pass1.score + 25.f) {
+            // Only replace an already clean, padded full-horizon Pass 1 if Pass 2 matched its
+            // horizon coverage AND achieved a genuinely higher score (never let a shorter horizon
+            // trade a real route for an empty-sky shortcut!).
+            if (pass2.survivedSeconds >= pass1.survivedSeconds - 0.05f
+                && pass2.score > pass1.score + 25.f) {
                 pickPass2 = true;
             }
         } else if (!p2Clean && !p1Clean) {
