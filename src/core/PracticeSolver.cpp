@@ -301,29 +301,58 @@ SolverAction PracticeSolver::onPlayerDeath(
     normalizeIntervals(normalizedAttempt, top.tick);
     recordElite(top, deathProgress, normalizedAttempt);
 
-    // Directional gradient learning: if our last timing shift improved survival even slightly
-    // (+4 ticks = ~8ms), remember the winning direction so we immediately step further along it!
+    // Directional 240Hz gradient & binary-bisection learning:
+    // - If our last timing shift improved survival even by 1 single 240Hz tick (+2 progress units),
+    //   immediately keep walking in that exact direction!
+    // - If a coarse shift improved and the next step overshot, binary-bisect halfway back (down to ±2)!
     if (top.lastShiftDelta != 0 && top.prevAttemptDeathTick > top.tick) {
-        if (deathProgress > top.prevAttemptDeathTick + 4) {
+        if (deathProgress >= top.prevAttemptDeathTick + 2) {
             top.gradientDir = (top.lastShiftDelta < 0) ? -1 : 1;
+            top.pendingBisectDelta = 0;
+            top.lastImproved = true;
+        } else if (top.lastImproved && std::abs(top.lastShiftDelta) >= 4) {
+            int halfBack = -(top.lastShiftDelta / 2);
+            halfBack = (halfBack / 2) * 2; // Quantize to exact 240Hz ticks (±2 progress units)
+            if (halfBack == 0) {
+                halfBack = (top.lastShiftDelta > 0) ? -2 : 2;
+            }
+            top.pendingBisectDelta = halfBack;
+            top.gradientDir = 0;
+            top.gradientStep = 0;
+            top.lastImproved = false;
         } else {
             top.gradientDir = 0;
             top.gradientStep = 0;
+            top.pendingBisectDelta = 0;
+            top.lastImproved = false;
         }
     }
 
     bool const wasLiveAttempt = (top.trialEndTick < top.tick);
-    bool const firstOrProgress = (deathProgress > top.bestTickReached + 12 || top.bestTickReached <= top.tick);
-    if (firstOrProgress) {
+    bool const majorProgress = (deathProgress > top.bestTickReached + 10 || top.bestTickReached <= top.tick);
+    bool const microProgress = !majorProgress
+        && (deathProgress >= top.bestTickReached + 2)
+        && (top.microProgressStreak < 16);
+    if (majorProgress) {
         int const prevBest = top.bestTickReached;
         top.bestTickReached = std::max(top.bestTickReached, deathProgress);
         top.bestXReached = std::max(top.bestXReached, deathX);
         top.bestGenome = std::move(normalizedAttempt);
         top.stagnantAttempts = 0;
+        top.microProgressStreak = 0;
         // Grant fresh Live AI recovery when Live AI itself advanced or Solver broke cleanly
         // past the obstacle (>= 0.20s further), without interrupting Solver mid-sequence!
         if (wasLiveAttempt || (prevBest > top.tick && deathProgress >= prevBest + 96)) {
             top.liveRecoveryUsed = 0;
+        }
+    } else if (microProgress) {
+        // Lock onto genuine +2..+10 tick 240Hz frame-perfect convergence without discarding progress!
+        top.bestTickReached = std::max(top.bestTickReached, deathProgress);
+        top.bestXReached = std::max(top.bestXReached, deathX);
+        top.bestGenome = std::move(normalizedAttempt);
+        ++top.microProgressStreak;
+        if (top.stagnantAttempts > 0) {
+            --top.stagnantAttempts;
         }
     } else {
         ++top.stagnantAttempts;
@@ -334,6 +363,9 @@ SolverAction PracticeSolver::onPlayerDeath(
     int maxBeforeBacktrack = std::max(4, config.maxAttemptsPerCheckpoint);
     if (top.bestTickReached - top.tick > 360) {
         maxBeforeBacktrack += 4; // Extra patience when deep into a hard conquered segment.
+    }
+    if (top.microProgressStreak >= 2) {
+        maxBeforeBacktrack += 4; // Extra patience while actively converging on a 240Hz frame-perfect!
     }
     bool diedImmediately = (deathProgress - top.tick < 36) && (top.stagnantAttempts >= 2);
 
@@ -365,6 +397,10 @@ SolverAction PracticeSolver::onPlayerDeath(
             parent.gradientDir = 0;
             parent.gradientStep = 0;
             parent.lastShiftDelta = 0;
+            parent.lastShiftTarget = 0;
+            parent.pendingBisectDelta = 0;
+            parent.lastImproved = false;
+            parent.microProgressStreak = 0;
             if (config.mode == BotMode::Hybrid) {
                 // Hand control straight back to LivePlanner + newly updated LevelMemory on respawn
                 // so the AI immediately takes the alternate fork instead of replaying the doomed genome!
@@ -445,7 +481,7 @@ void PracticeSolver::recordElite(
 ) {
     if (deathTick <= node.tick) return;
     for (auto& e : node.elites) {
-        if (genomeDistance(e.intervals, genome) < 24) {
+        if (genomeDistance(e.intervals, genome) < 6) {
             if (deathTick > e.bestTick) {
                 e.bestTick = deathTick;
                 e.intervals = genome;
@@ -460,7 +496,7 @@ void PracticeSolver::recordElite(
         }
     }
 
-    if (node.elites.size() < 3) {
+    if (node.elites.size() < 5) {
         node.elites.push_back(EliteGenome{ deathTick, genome });
     } else if (deathTick > node.elites.back().bestTick) {
         node.elites.back() = EliteGenome{ deathTick, genome };
@@ -491,8 +527,23 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     bool const isUfoMode = (mode == PlayerMode::UFO);
     bool const isFlipMode = (mode == PlayerMode::Ball || mode == PlayerMode::Spider);
     bool const isRobotMode = (mode == PlayerMode::Robot);
+    int const prevShiftDelta = node.lastShiftDelta;
+    int const prevShiftTarget = node.lastShiftTarget;
     node.lastShiftDelta = 0;
+    node.lastShiftTarget = 0;
     int customTrialEnd = -1;
+
+    auto applyDeltaToTarget = [](HoldInterval& iv, int delta, int target) {
+        if (target == 1) {
+            iv.endTick = std::max(iv.startTick + 2, iv.endTick + delta);
+        } else if (target == 2) {
+            iv.startTick += delta;
+            if (iv.endTick < iv.startTick + 2) iv.endTick = iv.startTick + 2;
+        } else {
+            iv.startTick += delta;
+            iv.endTick += delta;
+        }
+    };
 
     auto clearWindow = [](std::vector<HoldInterval>& ivs, int ws, int we) {
         if (we <= ws) return;
@@ -518,16 +569,31 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     }
 
-    // Phase 0: Directional Gradient Follow — if our previous timing shift moved us further past
-    // the obstacle, step aggressively in that exact direction before trying opposite shifts!
-    if (node.gradientDir != 0 && lastIdx >= 0 && std::abs(node.gradientStep) < 72
-        && !isWaveMode && !isShipMode) {
-        int step = node.gradientDir * 10;
-        node.gradientStep += step;
-        trial[lastIdx].startTick += node.gradientStep;
-        trial[lastIdx].endTick += node.gradientStep;
+    // Phase 0a: 240Hz Binary Bisection — if a directional shift overshot, immediately bisect halfway
+    // back (quantized to exact 240Hz ticks ±2) to nail the exact single frame in O(log2 N) tries!
+    if (node.pendingBisectDelta != 0 && lastIdx >= 0) {
+        int step = node.pendingBisectDelta;
+        node.pendingBisectDelta = 0;
+        applyDeltaToTarget(trial[lastIdx], step, prevShiftTarget);
         node.lastShiftDelta = step;
-        node.strategyName = "Gradient tune";
+        node.lastShiftTarget = prevShiftTarget;
+        node.strategyName = "FP 240Hz bisect";
+        normalizeIntervals(trial, node.tick);
+        node.activeTrial = std::move(trial);
+        node.trialEndTick = anchorTick + 48;
+        return;
+    }
+
+    // Phase 0b: 240Hz Directional Gradient Follow (ALL modes!) — because bestGenome already tracks
+    // every +2 tick improvement, step cleanly by ±2 (fine) or ±4 (medium) along the winning axis!
+    if (node.gradientDir != 0 && lastIdx >= 0 && std::abs(node.gradientStep) < 48) {
+        int mag = (std::abs(prevShiftDelta) <= 4) ? 2 : 4;
+        int step = node.gradientDir * mag;
+        node.gradientStep += step;
+        applyDeltaToTarget(trial[lastIdx], step, prevShiftTarget);
+        node.lastShiftDelta = step;
+        node.lastShiftTarget = prevShiftTarget;
+        node.strategyName = "FP 240Hz grad";
         normalizeIntervals(trial, node.tick);
         node.activeTrial = std::move(trial);
         node.trialEndTick = anchorTick + 48;
@@ -537,296 +603,336 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     // Offset k relative to when Solver actually started so Phase A covers all cases cleanly!
     int const sk = std::max(0, k - node.liveRecoveryUsed);
 
-    // Gamemode-aware Phase A sweeps (scaled to m_currentProgress: 480 units/sec).
-    if (isWaveMode && sk <= 11) {
-        node.strategyName = "Wave sweep";
+    // Gamemode-aware Phase A sweeps (true 240Hz ±2/±4/±6/±8 micro-precision FIRST in EVERY mode!).
+    if (isWaveMode && sk <= 15) {
+        node.strategyName = "Wave 240Hz";
         auto applyZigZag = [&](int ws, int we, int period, int phase) {
             clearWindow(trial, ws, we);
-            int halfP = std::max(4, period / 2);
+            int halfP = std::max(2, period / 2);
             for (int t = ws + phase; t < we; t += period) {
                 trial.push_back({ t, std::min(we, t + halfP) });
             }
         };
-        switch (sk) {
-            case 0:
-                invertWindow(trial, std::max(node.tick, anchorTick - 28), anchorTick + 8);
-                break;
-            case 1:
-                invertWindow(trial, std::max(node.tick, anchorTick - 56), anchorTick + 10);
-                break;
-            case 2:
-                invertWindow(trial, std::max(node.tick, anchorTick - 96), std::max(node.tick, anchorTick - 20));
-                break;
-            case 3:
-                applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 0);
-                break;
-            case 4:
-                applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 8);
-                break;
-            case 5:
-                applyZigZag(std::max(node.tick, anchorTick - 120), anchorTick + 8, 12, 0);
-                break;
-            case 6:
-                applyZigZag(std::max(node.tick, anchorTick - 168), anchorTick + 8, 24, 0);
-                break;
-            case 7:
-                trial.push_back({ std::max(node.tick, anchorTick - 108), anchorTick + 14 });
-                break;
-            case 8:
-                clearWindow(trial, std::max(node.tick, anchorTick - 108), anchorTick + 14);
-                break;
-            case 9:
-                invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 10);
-                break;
-            case 10:
-                invertWindow(trial, std::max(node.tick, anchorTick - 220), std::max(node.tick, anchorTick - 56));
-                break;
-            case 11:
-                applyZigZag(std::max(node.tick, anchorTick - 200), anchorTick + 8, 32, 0);
-                break;
-            default:
-                break;
-        }
-    } else if ((isShipMode || isSwingMode) && sk <= 9) {
-        node.strategyName = isSwingMode ? "Swing sweep" : "Ship sweep";
-        if (isSwingMode && sk >= 3 && sk <= 6) {
-            // Crisp Swing flip pulses (single flip or double flip before death).
-            int lead = (sk == 3) ? 44 : ((sk == 4) ? 88 : ((sk == 5) ? 136 : 168));
-            int s = std::max(node.tick, anchorTick - lead);
-            clearWindow(trial, s, anchorTick + 12);
-            trial.push_back({ s, s + 14 });
-            if (sk == 6) {
-                int s2 = std::min(anchorTick - 20, s + 76);
-                if (s2 > s + 24) trial.push_back({ s2, s2 + 14 });
+        if (lastIdx >= 0 && sk <= 7) {
+            // Exact 240Hz single-tick release/press edge refinement for Wave frame-perfects (Ashley Wave Trials!)
+            auto& iv = trial[lastIdx];
+            switch (sk) {
+                case 0: applyDeltaToTarget(iv, -2, 1); node.lastShiftDelta = -2; node.lastShiftTarget = 1; break;
+                case 1: applyDeltaToTarget(iv, +2, 1); node.lastShiftDelta = +2; node.lastShiftTarget = 1; break;
+                case 2: applyDeltaToTarget(iv, -2, 2); node.lastShiftDelta = -2; node.lastShiftTarget = 2; break;
+                case 3: applyDeltaToTarget(iv, +2, 2); node.lastShiftDelta = +2; node.lastShiftTarget = 2; break;
+                case 4: applyDeltaToTarget(iv, -4, 1); node.lastShiftDelta = -4; node.lastShiftTarget = 1; break;
+                case 5: applyDeltaToTarget(iv, +4, 1); node.lastShiftDelta = +4; node.lastShiftTarget = 1; break;
+                case 6: applyDeltaToTarget(iv, -4, 2); node.lastShiftDelta = -4; node.lastShiftTarget = 2; break;
+                case 7: applyDeltaToTarget(iv, +4, 2); node.lastShiftDelta = +4; node.lastShiftTarget = 2; break;
+                default: break;
             }
         } else {
-            switch (sk) {
+            node.strategyName = "Wave sweep";
+            int const wsk = (lastIdx >= 0) ? (sk - 8) : sk;
+            switch (wsk) {
                 case 0:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
+                    invertWindow(trial, std::max(node.tick, anchorTick - 24), anchorTick + 8);
                     break;
                 case 1:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 148), anchorTick + 14);
+                    invertWindow(trial, std::max(node.tick, anchorTick - 52), anchorTick + 10);
                     break;
                 case 2:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 228), std::max(node.tick, anchorTick - 56));
+                    invertWindow(trial, std::max(node.tick, anchorTick - 96), std::max(node.tick, anchorTick - 20));
                     break;
                 case 3:
-                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                    for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 24) {
-                        trial.push_back({ t, t + 12 });
-                    }
+                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 0);
                     break;
                 case 4:
-                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                    for (int t = std::max(node.tick, anchorTick - 180); t < anchorTick; t += 24) {
-                        trial.push_back({ t, t + 12 });
-                    }
+                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 8);
                     break;
                 case 5:
-                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                    for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 40) {
-                        trial.push_back({ t, t + 20 });
-                    }
+                    applyZigZag(std::max(node.tick, anchorTick - 120), anchorTick + 8, 12, 0);
                     break;
                 case 6:
-                    trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 20 });
+                    applyZigZag(std::max(node.tick, anchorTick - 168), anchorTick + 8, 24, 0);
                     break;
                 case 7:
-                    clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 20);
+                    trial.push_back({ std::max(node.tick, anchorTick - 108), anchorTick + 14 });
                     break;
                 case 8:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 310), std::max(node.tick, anchorTick - 110));
+                    clearWindow(trial, std::max(node.tick, anchorTick - 108), anchorTick + 14);
                     break;
                 case 9:
-                    invertWindow(trial, std::max(node.tick, anchorTick - 400), std::max(node.tick, anchorTick - 180));
+                    invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 10);
+                    break;
+                case 10:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 220), std::max(node.tick, anchorTick - 56));
                     break;
                 default:
+                    applyZigZag(std::max(node.tick, anchorTick - 200), anchorTick + 8, 32, 0);
                     break;
             }
         }
-    } else if (isUfoMode && sk <= 10) {
-        node.strategyName = "UFO tap sweep";
+    } else if ((isShipMode || isSwingMode) && sk <= 13) {
+        if (lastIdx >= 0 && sk <= 3) {
+            // Exact 240Hz micro-edge trim for Ship straight-fly & Swing frame-perfect flips!
+            node.strategyName = isSwingMode ? "Swing 240Hz" : "Ship 240Hz";
+            auto& iv = trial[lastIdx];
+            if (isSwingMode) {
+                static constexpr int kSwD[] = { -2, +2, -4, +4 };
+                applyDeltaToTarget(iv, kSwD[sk], 0);
+                node.lastShiftDelta = kSwD[sk];
+                node.lastShiftTarget = 0;
+            } else {
+                int const d = (sk % 2 == 0) ? -2 : +2;
+                int const tgt = (sk < 2) ? 1 : 2;
+                applyDeltaToTarget(iv, d, tgt);
+                node.lastShiftDelta = d;
+                node.lastShiftTarget = tgt;
+            }
+        } else {
+            node.strategyName = isSwingMode ? "Swing sweep" : "Ship sweep";
+            int const ssk = (lastIdx >= 0) ? (sk - 4) : sk;
+            if (isSwingMode && ssk >= 3 && ssk <= 6) {
+                int lead = (ssk == 3) ? 44 : ((ssk == 4) ? 88 : ((ssk == 5) ? 136 : 168));
+                int s = std::max(node.tick, anchorTick - lead);
+                clearWindow(trial, s, anchorTick + 12);
+                trial.push_back({ s, s + 14 });
+                if (ssk == 6) {
+                    int s2 = std::min(anchorTick - 20, s + 76);
+                    if (s2 > s + 24) trial.push_back({ s2, s2 + 14 });
+                }
+            } else {
+                switch (ssk) {
+                    case 0:
+                        invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
+                        break;
+                    case 1:
+                        invertWindow(trial, std::max(node.tick, anchorTick - 148), anchorTick + 14);
+                        break;
+                    case 2:
+                        invertWindow(trial, std::max(node.tick, anchorTick - 228), std::max(node.tick, anchorTick - 56));
+                        break;
+                    case 3:
+                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                        for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 24) {
+                            trial.push_back({ t, t + 12 });
+                        }
+                        break;
+                    case 4:
+                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                        for (int t = std::max(node.tick, anchorTick - 180); t < anchorTick; t += 24) {
+                            trial.push_back({ t, t + 12 });
+                        }
+                        break;
+                    case 5:
+                        clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                        for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 40) {
+                            trial.push_back({ t, t + 20 });
+                        }
+                        break;
+                    case 6:
+                        trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 20 });
+                        break;
+                    case 7:
+                        clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 20);
+                        break;
+                    case 8:
+                        invertWindow(trial, std::max(node.tick, anchorTick - 310), std::max(node.tick, anchorTick - 110));
+                        break;
+                    default:
+                        invertWindow(trial, std::max(node.tick, anchorTick - 400), std::max(node.tick, anchorTick - 180));
+                        break;
+                }
+            }
+        }
+    } else if (isUfoMode && sk <= 14) {
+        node.strategyName = (lastIdx >= 0 && sk <= 5) ? "UFO 240Hz" : "UFO tap sweep";
         auto shiftLast = [&](int d) {
             if (lastIdx >= 0) {
                 trial[lastIdx].startTick += d;
-                trial[lastIdx].endTick = trial[lastIdx].startTick + 14;
+                trial[lastIdx].endTick = trial[lastIdx].startTick + 10;
                 node.lastShiftDelta = d;
+                node.lastShiftTarget = 0;
             }
         };
         auto insertTap = [&](int lead) {
             int s = std::max(node.tick, anchorTick - lead);
-            clearWindow(trial, std::max(node.tick, s - 8), s + 22);
-            trial.push_back({ s, s + 14 });
+            clearWindow(trial, std::max(node.tick, s - 6), s + 18);
+            trial.push_back({ s, s + 10 });
         };
         if (node.lastWasHoldingAtDeath && sk == 0 && lastIdx >= 0) {
-            // Bonked ceiling while tapping: suppress last tap first!
             trial.erase(trial.begin() + lastIdx);
+        } else if (lastIdx >= 0 && sk <= 5) {
+            static constexpr int kUfoFine[] = { -2, +2, -4, +4, -6, +6 };
+            shiftLast(kUfoFine[sk]);
         } else {
-            switch (sk) {
+            int const usk = (lastIdx >= 0) ? (sk - 6) : sk;
+            switch (usk) {
                 case 0: insertTap(48); break;
                 case 1: insertTap(88); break;
                 case 2: if (lastIdx >= 0) shiftLast(-12); else insertTap(128); break;
                 case 3: if (lastIdx >= 0) shiftLast(+12); else insertTap(168); break;
-                case 4: // Rapid 3x UFO double-tap climb!
+                case 4:
                     clearWindow(trial, std::max(node.tick, anchorTick - 132), anchorTick + 8);
                     trial.push_back({ std::max(node.tick, anchorTick - 112), std::max(node.tick, anchorTick - 98) });
                     trial.push_back({ std::max(node.tick, anchorTick - 68),  std::max(node.tick, anchorTick - 54) });
                     break;
-                case 5: // Earlier 3x UFO double-tap!
+                case 5:
                     clearWindow(trial, std::max(node.tick, anchorTick - 180), std::max(node.tick, anchorTick - 40));
                     trial.push_back({ std::max(node.tick, anchorTick - 160), std::max(node.tick, anchorTick - 146) });
                     trial.push_back({ std::max(node.tick, anchorTick - 108), std::max(node.tick, anchorTick - 94) });
                     break;
                 case 6: if (lastIdx >= 0) trial.erase(trial.begin() + lastIdx); else insertTap(32); break;
                 case 7: if (lastIdx >= 0) shiftLast(-26); else insertTap(68); break;
-                case 8: if (lastIdx >= 0) shiftLast(+26); else insertTap(108); break;
-                case 9: insertTap(152); break;
-                case 10: if (lastIdx >= 0) shiftLast(-42); else insertTap(200); break;
-                default: break;
+                default: if (lastIdx >= 0) shiftLast(+26); else insertTap(108); break;
             }
         }
-    } else if (isFlipMode && sk <= 10) {
-        node.strategyName = (mode == PlayerMode::Ball) ? "Ball flip" : "Spider flip";
+    } else if (isFlipMode && sk <= 14) {
+        node.strategyName = (lastIdx >= 0 && sk <= 5)
+            ? ((mode == PlayerMode::Ball) ? "Ball 240Hz" : "Spider 240Hz")
+            : ((mode == PlayerMode::Ball) ? "Ball flip" : "Spider flip");
         auto insertFlip = [&](int lead) {
             int s = std::max(node.tick, anchorTick - lead);
-            clearWindow(trial, std::max(node.tick, s - 8), s + 24);
-            trial.push_back({ s, s + 16 });
+            clearWindow(trial, std::max(node.tick, s - 6), s + 20);
+            trial.push_back({ s, s + 12 });
         };
         if (lastIdx >= 0) {
             auto& iv = trial[lastIdx];
             switch (sk) {
-                case 0: iv.startTick -= 8;  iv.endTick = iv.startTick + 16; node.lastShiftDelta = -8;  break;
-                case 1: iv.startTick += 8;  iv.endTick = iv.startTick + 16; node.lastShiftDelta = +8;  break;
-                case 2: iv.startTick -= 18; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -18; break;
-                case 3: iv.startTick += 18; iv.endTick = iv.startTick + 16; node.lastShiftDelta = +18; break;
-                case 4: trial.erase(trial.begin() + lastIdx); break; // Suppress premature flip
-                case 5: insertFlip(52); break;
-                case 6: iv.startTick -= 32; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -32; break;
-                case 7: iv.startTick += 32; iv.endTick = iv.startTick + 16; node.lastShiftDelta = +32; break;
-                case 8: // Double-flip recovery
+                case 0:  iv.startTick -= 2;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -2;  break;
+                case 1:  iv.startTick += 2;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +2;  break;
+                case 2:  iv.startTick -= 4;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -4;  break;
+                case 3:  iv.startTick += 4;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +4;  break;
+                case 4:  iv.startTick -= 8;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -8;  break;
+                case 5:  iv.startTick += 8;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +8;  break;
+                case 6:  trial.erase(trial.begin() + lastIdx); break;
+                case 7:  iv.startTick -= 16; iv.endTick = iv.startTick + 12; node.lastShiftDelta = -16; break;
+                case 8:  iv.startTick += 16; iv.endTick = iv.startTick + 12; node.lastShiftDelta = +16; break;
+                case 9:  insertFlip(52); break;
+                case 10: iv.startTick -= 30; iv.endTick = iv.startTick + 12; node.lastShiftDelta = -30; break;
+                case 11: iv.startTick += 30; iv.endTick = iv.startTick + 12; node.lastShiftDelta = +30; break;
+                case 12:
                     clearWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 8);
                     trial.push_back({ std::max(node.tick, anchorTick - 140), std::max(node.tick, anchorTick - 124) });
                     trial.push_back({ std::max(node.tick, anchorTick - 64),  std::max(node.tick, anchorTick - 48) });
                     break;
-                case 9: iv.startTick -= 48; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -48; break;
-                case 10: insertFlip(108); break;
-                default: break;
+                case 13: iv.startTick -= 48; iv.endTick = iv.startTick + 12; node.lastShiftDelta = -48; break;
+                default: insertFlip(108); break;
             }
         } else {
-            static constexpr int kFlipLeads[] = { 36, 64, 96, 132, 172, 216, 48, 80, 116, 152, 196 };
-            insertFlip(kFlipLeads[sk % 11]);
+            static constexpr int kFlipLeads[] = { 36, 64, 96, 132, 172, 216, 48, 80, 116, 152, 196, 24, 56, 88, 124 };
+            insertFlip(kFlipLeads[sk % 15]);
         }
-    } else if (isRobotMode && sk <= 13) {
-        node.strategyName = "Robot boost";
+    } else if (isRobotMode && sk <= 17) {
+        node.strategyName = (lastIdx >= 0 && sk <= 7) ? "Robot 240Hz" : "Robot boost";
         if (lastIdx >= 0) {
             auto& iv = trial[lastIdx];
             auto addRobotOrbTap = [&](int boostDur, int orbLead) {
                 iv.endTick = std::min(iv.endTick, iv.startTick + boostDur);
-                int orbStart = std::max(iv.endTick + 14, anchorTick - orbLead);
-                int orbEnd = orbStart + 24;
+                int orbStart = std::max(iv.endTick + 12, anchorTick - orbLead);
+                int orbEnd = orbStart + 20;
                 trial.push_back({ orbStart, orbEnd });
                 customTrialEnd = std::min(anchorTick + 48, orbEnd + 16);
                 node.strategyName = "Robot orb tap";
             };
-            // Diagnose whether we over-boosted (holding at death) vs under-boosted!
-            if (sk == 0) {
-                iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 20 : 140);
-            } else if (sk == 1) {
-                iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 64 : 84);
-            } else {
-                switch (sk) {
-                    case 2:  iv.startTick -= 10; iv.endTick -= 10; node.lastShiftDelta = -10; break;
-                    case 3:  iv.startTick += 10; iv.endTick += 10; node.lastShiftDelta = +10; break;
-                    case 4:  iv.startTick -= 16; iv.endTick = iv.startTick + 140; node.lastShiftDelta = -16; break;
-                    case 5:  iv.startTick -= 12; iv.endTick = iv.startTick + 20;  node.lastShiftDelta = -12; break;
-                    case 6:  addRobotOrbTap(56, 96); break;
-                    case 7:  addRobotOrbTap(36, 132); break;
-                    case 8:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
-                    case 9:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
-                    case 10: trial.erase(trial.begin() + lastIdx); break;
-                    case 11: iv.startTick -= 40; iv.endTick = iv.startTick + 136; node.lastShiftDelta = -40; break;
-                    case 12: iv.startTick += 40; iv.endTick = iv.startTick + 72;  node.lastShiftDelta = +40; break;
-                    case 13: iv.endTick = iv.startTick + 104; break;
-                    default: break;
-                }
+            // Exact 240Hz Robot takeoff timing (±2/±4/±8) interleaved with 240Hz boost-duration
+            // micro-tuning (Nullscapes-style 1-tick/2-tick micro-hops & precise boost cutoffs!)
+            switch (sk) {
+                case 0:  applyDeltaToTarget(iv, -2, 0); node.lastShiftDelta = -2; node.lastShiftTarget = 0; break;
+                case 1:  applyDeltaToTarget(iv, +2, 0); node.lastShiftDelta = +2; node.lastShiftTarget = 0; break;
+                case 2:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? -4 : +4, 1);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? -4 : +4; node.lastShiftTarget = 1; break;
+                case 3:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? +4 : -4, 1);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? +4 : -4; node.lastShiftTarget = 1; break;
+                case 4:  applyDeltaToTarget(iv, -4, 0); node.lastShiftDelta = -4; node.lastShiftTarget = 0; break;
+                case 5:  applyDeltaToTarget(iv, +4, 0); node.lastShiftDelta = +4; node.lastShiftTarget = 0; break;
+                case 6:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 2 : 140);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? -12 : +12; node.lastShiftTarget = 1; break;
+                case 7:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 8 : 76);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? -8 : +8; node.lastShiftTarget = 1; break;
+                case 8:  addRobotOrbTap(52, 96); break;
+                case 9:  applyDeltaToTarget(iv, -8, 0); node.lastShiftDelta = -8; node.lastShiftTarget = 0; break;
+                case 10: applyDeltaToTarget(iv, +8, 0); node.lastShiftDelta = +8; node.lastShiftTarget = 0; break;
+                case 11: iv.endTick = iv.startTick + 20; break;
+                case 12: addRobotOrbTap(32, 132); break;
+                case 13: iv.startTick -= 16; iv.endTick = iv.startTick + 140; node.lastShiftDelta = -16; break;
+                case 14: iv.startTick += 16; iv.endTick += 16; node.lastShiftDelta = +16; break;
+                case 15: trial.erase(trial.begin() + lastIdx); break;
+                case 16: iv.startTick -= 32; iv.endTick = iv.startTick + 136; node.lastShiftDelta = -32; break;
+                default: iv.endTick = iv.startTick + 104; break;
             }
         } else {
-            static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168, 92, 152 };
-            static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 20, 104, 136, 64, 136, 48, 48 };
-            int idx = sk % 14;
+            static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168, 92, 152, 28, 42, 66, 120 };
+            static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 4, 104, 136, 64, 136, 48, 48, 2, 10, 36, 136 };
+            int idx = sk % 18;
             int start = std::max(node.tick, anchorTick - kLeadRob[idx]);
-            // Ensure a clean >= 8 tick release gap before a new Robot jump so it never merges
-            // with an earlier boost hold into an un-jumping continuous hold!
             clearWindow(trial, std::max(node.tick, start - 10), start);
             trial.push_back({ start, start + kDurRob[idx] });
-            if (sk >= 12) {
+            if (sk == 12 || sk == 13) {
                 int orbStart = std::max(start + kDurRob[idx] + 14, anchorTick - 56);
                 trial.push_back({ orbStart, orbStart + 24 });
                 customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
                 node.strategyName = "Robot orb tap";
             }
         }
-    } else if (lastIdx >= 0 && sk <= 15) {
-        node.strategyName = "Cube sweep";
-        // Fine-to-coarse timing sweep INTERLEAVED with dedicated Orb-Tap / Double-Orb Chain
-        // insertions (essential for Deadlocked 3% jump -> YellowOrb -> BlueOrb chains!).
+    } else if (lastIdx >= 0 && sk <= 19) {
+        node.strategyName = (sk <= 7) ? "Cube 240Hz" : "Cube sweep";
+        // Exact 240Hz (±2, ±4, ±6, ±8) frame-perfect timing sweep INTERLEAVED with dedicated
+        // Orb-Tap / Double-Orb Chain insertions (hits both 240 FPS Cube timings & Deadlocked 3%!).
         auto& iv = trial[lastIdx];
         auto addOrbTapAfterJump = [&](int orbLead, int shiftJump = 0) {
             if (shiftJump != 0) {
                 iv.startTick = std::max(node.tick, iv.startTick + shiftJump);
             }
-            // Cap initial jump hold to a crisp 18-tick tap so holding releases cleanly in mid-air
-            // BEFORE the orb click (in GD, holding continuously from a ground jump NEVER clicks orbs!).
             iv.endTick = std::min(iv.endTick, iv.startTick + 18);
             if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
             int orbStart = std::max(iv.endTick + 14, anchorTick - orbLead);
             int orbEnd = orbStart + 24;
             trial.push_back({ orbStart, orbEnd });
-            // Hand back to Live AI shortly after the orb click so it seamlessly hits subsequent orbs!
             customTrialEnd = std::min(anchorTick + 48, orbEnd + 16);
             node.strategyName = "Orb tap";
         };
-        if (node.lastWasHoldingAtDeath && sk == 2) {
-            trial.erase(trial.begin() + lastIdx); // Prioritize suppressing fake-orb / ceiling hold!
-        } else {
-            switch (sk) {
-                case 0:  iv.startTick -= 6;  iv.endTick -= 6;  node.lastShiftDelta = -6;  break;
-                case 1:  iv.startTick += 6;  iv.endTick += 6;  node.lastShiftDelta = +6;  break;
-                case 2:  addOrbTapAfterJump(96); break;   // Crisp jump + mid orb click
-                case 3:  addOrbTapAfterJump(132); break;  // Crisp jump + early orb click
-                case 4:  addOrbTapAfterJump(62); break;   // Crisp jump + late orb click
-                case 5:  iv.startTick -= 16; iv.endTick -= 16; node.lastShiftDelta = -16; break;
-                case 6:  iv.startTick += 16; iv.endTick += 16; node.lastShiftDelta = +16; break;
-                case 7:  addOrbTapAfterJump(168); break;  // Crisp jump + very early orb click
-                case 8: { // Double-orb chain after jump!
-                    iv.endTick = std::min(iv.endTick, iv.startTick + 18);
-                    if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
-                    int orb1 = std::max(iv.endTick + 14, anchorTick - 144);
-                    int orb2 = std::max(orb1 + 36, anchorTick - 64);
-                    trial.push_back({ orb1, orb1 + 20 });
-                    trial.push_back({ orb2, orb2 + 20 });
-                    customTrialEnd = std::min(anchorTick + 48, orb2 + 36);
-                    node.strategyName = "Double-orb chain";
-                    break;
-                }
-                case 9:  iv.startTick -= 30; iv.endTick -= 30; node.lastShiftDelta = -30; break;
-                case 10: iv.startTick += 30; iv.endTick += 30; node.lastShiftDelta = +30; break;
-                case 11: iv.endTick += 72; break; // Extend hold (Dash orb / continuous jump)
-                case 12: iv.endTick = iv.startTick + 16; break; // Crisp short tap
-                case 13: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
-                case 14: addOrbTapAfterJump(104, -16); break; // Earlier jump + orb click!
-                case 15: { // Immediate tick-0 ledge jump + orb click (for tight edge checkpoints!)
-                    clearWindow(trial, node.tick, anchorTick + 16);
-                    int jEnd = node.tick + 18;
-                    int orbStart = std::max(jEnd + 16, anchorTick - 96);
-                    trial.push_back({ node.tick, jEnd });
-                    trial.push_back({ orbStart, orbStart + 24 });
-                    customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
-                    node.strategyName = "Ledge+orb tap";
-                    break;
-                }
-                default: break;
+        switch (sk) {
+            case 0:  iv.startTick -= 2;  iv.endTick -= 2;  node.lastShiftDelta = -2;  break;
+            case 1:  iv.startTick += 2;  iv.endTick += 2;  node.lastShiftDelta = +2;  break;
+            case 2:  addOrbTapAfterJump(96); break;   // Crisp jump + mid orb click
+            case 3:  iv.startTick -= 4;  iv.endTick -= 4;  node.lastShiftDelta = -4;  break;
+            case 4:  iv.startTick += 4;  iv.endTick += 4;  node.lastShiftDelta = +4;  break;
+            case 5:  addOrbTapAfterJump(132); break;  // Crisp jump + early orb click
+            case 6:  iv.startTick -= 6;  iv.endTick -= 6;  node.lastShiftDelta = -6;  break;
+            case 7:  iv.startTick += 6;  iv.endTick += 6;  node.lastShiftDelta = +6;  break;
+            case 8:  addOrbTapAfterJump(62); break;   // Crisp jump + late orb click
+            case 9:  iv.startTick -= 8;  iv.endTick -= 8;  node.lastShiftDelta = -8;  break;
+            case 10: iv.startTick += 8;  iv.endTick += 8;  node.lastShiftDelta = +8;  break;
+            case 11: { // Double-orb chain after jump!
+                iv.endTick = std::min(iv.endTick, iv.startTick + 18);
+                if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
+                int orb1 = std::max(iv.endTick + 14, anchorTick - 144);
+                int orb2 = std::max(orb1 + 36, anchorTick - 64);
+                trial.push_back({ orb1, orb1 + 20 });
+                trial.push_back({ orb2, orb2 + 20 });
+                customTrialEnd = std::min(anchorTick + 48, orb2 + 36);
+                node.strategyName = "Double-orb chain";
+                break;
             }
+            case 12: iv.startTick -= 14; iv.endTick -= 14; node.lastShiftDelta = -14; break;
+            case 13: iv.startTick += 14; iv.endTick += 14; node.lastShiftDelta = +14; break;
+            case 14: iv.endTick = iv.startTick + 2;  break; // 1-tick 240Hz micro-tap!
+            case 15: iv.endTick = iv.startTick + 4;  break; // 2-tick 240Hz micro-tap!
+            case 16: iv.startTick -= 26; iv.endTick -= 26; node.lastShiftDelta = -26; break;
+            case 17: iv.startTick += 26; iv.endTick += 26; node.lastShiftDelta = +26; break;
+            case 18:
+                if (node.lastWasHoldingAtDeath) trial.erase(trial.begin() + lastIdx);
+                else iv.endTick += 72;
+                break;
+            case 19: { // Immediate tick-0 ledge jump + orb click (for tight edge checkpoints!)
+                clearWindow(trial, node.tick, anchorTick + 16);
+                int jEnd = node.tick + 18;
+                int orbStart = std::max(jEnd + 16, anchorTick - 96);
+                trial.push_back({ node.tick, jEnd });
+                trial.push_back({ orbStart, orbStart + 24 });
+                customTrialEnd = std::min(anchorTick + 48, orbStart + 40);
+                node.strategyName = "Ledge+orb tap";
+                break;
+            }
+            default: break;
         }
     } else if (sk <= 15) {
         node.strategyName = "Jump probe";
@@ -926,16 +1032,26 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 }
                 if (!candidates.empty()) {
                     size_t pick = candidates[m_rng() % candidates.size()];
-                    int shift = isWaveMode
-                        ? (static_cast<int>(m_rng() % 41) - 20)
-                        : (static_cast<int>(m_rng() % 113) - 56);
-                    int deltaDur = (isWaveMode || tapLikeMode)
-                        ? (static_cast<int>(m_rng() % 25) - 12)
-                        : (static_cast<int>(m_rng() % 97) - 48);
+                    // 40% exact 240Hz frame-perfect micro-jitter (±2..±8 ticks) + 60% broad exploration!
+                    bool const fineFpJitter = (m_rng() % 100) < 40;
+                    int shift = 0;
+                    int deltaDur = 0;
+                    if (fineFpJitter) {
+                        shift = (static_cast<int>(m_rng() % 9) - 4) * 2; // {-8,-6,-4,-2,0,+2,+4,+6,+8}
+                        deltaDur = (static_cast<int>(m_rng() % 7) - 3) * 2; // {-6,-4,-2,0,+2,+4,+6}
+                    } else {
+                        shift = isWaveMode
+                            ? (static_cast<int>(m_rng() % 41) - 20)
+                            : (static_cast<int>(m_rng() % 113) - 56);
+                        deltaDur = (isWaveMode || tapLikeMode)
+                            ? (static_cast<int>(m_rng() % 25) - 12)
+                            : (static_cast<int>(m_rng() % 97) - 48);
+                    }
                     trial[pick].startTick += shift;
                     trial[pick].endTick += shift + deltaDur;
-                    if (trial[pick].endTick <= trial[pick].startTick + 6) {
-                        trial[pick].endTick = trial[pick].startTick + (isWaveMode ? 10 : 14);
+                    if (trial[pick].endTick < trial[pick].startTick + 2) {
+                        // Allow true 1-tick (2 progress units = 4.167ms) 240Hz Robot/Wave micro-taps!
+                        trial[pick].endTick = trial[pick].startTick + 2;
                     }
                     continue;
                 }
@@ -981,13 +1097,13 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             int span = std::max(24, windowEnd - windowStart);
             int start = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
             int dur = isWaveMode
-                ? (8 + static_cast<int>(m_rng() % 30))
+                ? (2 + static_cast<int>(m_rng() % 28))
                 : (tapLikeMode
-                    ? (12 + static_cast<int>(m_rng() % 12))
+                    ? (4 + static_cast<int>(m_rng() % 16))
                     : (isRobotMode
-                        ? (18 + static_cast<int>(m_rng() % 126))
+                        ? (2 + static_cast<int>(m_rng() % 140))
                         : ((m_rng() % 2 == 0)
-                            ? (12 + static_cast<int>(m_rng() % 30))
+                            ? (2 + static_cast<int>(m_rng() % 30))
                             : (48 + static_cast<int>(m_rng() % 136)))));
             trial.push_back({ start, start + dur });
         }

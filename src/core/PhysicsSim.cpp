@@ -366,9 +366,14 @@ StepMetrics PhysicsSim::step(
                     ? (risingEdge || state.jumpBuffered)
                     : holdButton;
                 if (state.onGround && canCubeJump) {
-                    state.vy = cubeJumpVelocity(state) * gravSign;
+                    float baseJump = cubeJumpVelocity(state) * gravSign;
+                    state.vy = baseJump;
                     if (wasOnSlope && prevSlopeLaunchVy * gravSign > 0.f) {
-                        state.vy += prevSlopeLaunchVy * 0.5f;
+                        // Exact GD PlayerObject::updateJump: add modifiedSlopeYVel * 0.25f, capped at 1.4x jump!
+                        state.vy += prevSlopeLaunchVy * 0.25f;
+                        float maxVel = baseJump * 1.4f;
+                        if (gravSign > 0.f) state.vy = std::min(state.vy, maxVel);
+                        else state.vy = std::max(state.vy, maxVel);
                     }
                     startVy = state.vy;
                     state.onGround = false;
@@ -473,9 +478,13 @@ StepMetrics PhysicsSim::step(
                 //   yielding variable jump heights from 18u (tap) up to 102u (3.4-block full hold).
                 float const robotGrav = cubeGravity(state) * 0.9f * gMod;
                 if (state.onGround && (risingEdge || state.jumpBuffered)) {
-                    state.vy = cubeJumpVelocity(state) * 0.5f * gravSign;
+                    float baseJump = cubeJumpVelocity(state) * 0.5f * gravSign;
+                    state.vy = baseJump;
                     if (wasOnSlope && prevSlopeLaunchVy * gravSign > 0.f) {
-                        state.vy += prevSlopeLaunchVy * 0.5f;
+                        state.vy += prevSlopeLaunchVy * 0.25f;
+                        float maxVel = baseJump * 1.4f;
+                        if (gravSign > 0.f) state.vy = std::min(state.vy, maxVel);
+                        else state.vy = std::max(state.vy, maxVel);
                     }
                     startVy = state.vy;
                     state.robotBoosting = true;
@@ -860,19 +869,29 @@ StepMetrics PhysicsSim::step(
                 float slopeOffset = half / std::max(0.25f, cosAngle);
 
                 // Exact GD 2.2 slope launch boost (PlayerObject::collidedWithSlopeInternal):
-                // riding uphill on a floor / or inverted ceiling \ stores tangential launch vy!
+                // angle = atan2(h, w), slopeSpeedFactor = min(1.1, 0.8 / angle),
+                // slopeVerticalSpeed = (playerSpeed * speedMultiplier * 54) * (h / w).
                 float const angleRatio = h / w;
-                float const slopeSpeedFactor = std::min(1.1f, 0.8f / std::max(angleRatio, 0.2f));
+                float const slopeAngleRad = std::atan2(h, w);
+                float const slopeSpeedFactor = std::min(1.1f, 0.8f / std::max(slopeAngleRad, 0.2f));
+                float const gdSpeedPx = state.playerSpeed * state.speedMultiplier * 54.0f
+                    * (state.timeWarp > 0.05f ? state.timeWarp : 1.f);
                 float slopeBoost = obj.noBoostY
                     ? 0.f
-                    : (slopeSpeedFactor * (vx * angleRatio) * 1.4f);
+                    : (slopeSpeedFactor * (gdSpeedPx * angleRatio) * 1.4f);
                 if (isFlyingBoundedMode(state.mode)) {
                     slopeBoost *= 0.75f;
                 }
 
+                // Exact GD snap check compares against riding collision height (`minY`/`maxY`),
+                // NOT raw hypotenuse `surfaceY`, preventing falling players below a slope from
+                // falsely teleporting upward onto the next slope across a gap!
+                float const fallSnapMargin = kSnapTolerance + std::max(0.f, -state.vy * dt);
+                float const riseSnapMargin = kSnapTolerance + std::max(0.f, state.vy * dt);
+
                 if (!ceilingSlope) {
                     float minY = std::min(surfaceY + slopeOffset, obj.hitbox.maxY + half);
-                    if (state.y < minY && prevY >= surfaceY - kSnapTolerance) {
+                    if (state.y < minY && prevY >= minY - fallSnapMargin) {
                         state.y = minY;
                         if (state.vy < 0.f) state.vy = 0.f;
                         if (!state.upsideDown) {
@@ -891,7 +910,7 @@ StepMetrics PhysicsSim::step(
                     }
                 } else {
                     float maxY = std::max(surfaceY - slopeOffset, obj.hitbox.minY - half);
-                    if (state.y > maxY && prevY <= surfaceY + kSnapTolerance) {
+                    if (state.y > maxY && prevY <= maxY + riseSnapMargin) {
                         state.y = maxY;
                         if (state.vy > 0.f) state.vy = 0.f;
                         if (state.upsideDown) {
@@ -1335,8 +1354,14 @@ StepMetrics PhysicsSim::step(
     } else {
         if (wasOnSlope && !metrics.jumped && std::abs(prevSlopeLaunchVy) > 20.f) {
             float const gSignNow = state.upsideDown ? -1.f : 1.f;
-            if (prevSlopeLaunchVy * gSignNow > 0.f && state.vy * gSignNow < prevSlopeLaunchVy * gSignNow) {
-                state.vy = prevSlopeLaunchVy;
+            // During padded lookahead planning (hazardPadding > 0), apply a conservative 0.85x factor
+            // to passive un-jumped slope exits (matching GD's getModifiedSlopeYVel time-on-slope taper)
+            // so the AI never blindly gambles on coasting across a slope gap into floor spikes!
+            float const exitVy = (hazardPadding > 0.f)
+                ? (prevSlopeLaunchVy * 0.85f)
+                : prevSlopeLaunchVy;
+            if (exitVy * gSignNow > 0.f && state.vy * gSignNow < exitVy * gSignNow) {
+                state.vy = exitVy;
                 landedThisStep = false;
                 state.onGround = false;
             }

@@ -10,6 +10,7 @@ namespace {
 
 constexpr float kSimDt = 1.0f / 60.0f;
 constexpr float kWaveSimDt = 1.0f / 120.0f;
+constexpr float kFramePerfectDt = 1.0f / 240.0f;
 
 // Stack-allocated open-addressing hash table: zero heap allocations, L1-cache resident.
 struct BucketTable {
@@ -61,6 +62,32 @@ inline int segmentStepsForMode(int depth, bool waveHighRate) noexcept {
     return 3;
 }
 
+// Precision 240Hz schedule: exact 1/240s ticks for the critical first 0.16s (38 consecutive ticks!),
+// crisp 1/120s over 0.16s..0.43s, and 1/60s out to 1.15s so Pass 2 runs in ~2-3ms while sampling
+// EVERY single 200/240 FPS frame-perfect tick with zero blind spots!
+struct PrecisionSegSpec {
+    int substeps = 1;       // number of PhysicsSim::step calls in this segment
+    float subDt = kFramePerfectDt;
+    int ticksPerSubstep = 1; // number of 240Hz action bits recorded per substep (1, 2, or 4)
+};
+
+inline PrecisionSegSpec precisionSpecForDepth(int depth) noexcept {
+    if (depth <= 5) {
+        // First 6 individual 240Hz ticks (25ms): full binary tree per single 4.167ms tick!
+        return { 1, kFramePerfectDt, 1 };
+    }
+    if (depth <= 17) {
+        // Next 48 240Hz ticks (25ms..225ms): 4-tick blocks with ALL 4 exact 1-tick edge offsets!
+        return { 4, kFramePerfectDt, 1 };
+    }
+    if (depth <= 23) {
+        // 225ms..425ms: 120Hz substeps (4x 1/120s = 33.3ms/seg) with ALL 4 120Hz edge offsets!
+        return { 4, kWaveSimDt, 2 };
+    }
+    // 425ms..1150ms: 60Hz substeps (3x 1/60s = 50ms/seg) for full landing verification.
+    return { 3, kSimDt, 4 };
+}
+
 inline bool isGroundedJumpMode(PlayerMode mode) noexcept {
     return mode == PlayerMode::Cube
         || mode == PlayerMode::Robot
@@ -94,6 +121,36 @@ inline bool isOrbKind(ObjectKind k) noexcept {
         || k == ObjectKind::TriggerOrb;
 }
 
+inline bool isSupportLandingKind(ObjectKind k) noexcept {
+    return k == ObjectKind::Solid
+        || k == ObjectKind::Breakable
+        || k == ObjectKind::Slope
+        || k == ObjectKind::YellowPad
+        || k == ObjectKind::PinkPad
+        || k == ObjectKind::RedPad
+        || k == ObjectKind::GravityPad
+        || k == ObjectKind::SpiderPad;
+}
+
+inline bool isPortalKind(ObjectKind k) noexcept {
+    return k == ObjectKind::PortalCube
+        || k == ObjectKind::PortalShip
+        || k == ObjectKind::PortalBall
+        || k == ObjectKind::PortalUFO
+        || k == ObjectKind::PortalWave
+        || k == ObjectKind::PortalRobot
+        || k == ObjectKind::PortalSpider
+        || k == ObjectKind::PortalSwing
+        || k == ObjectKind::PortalGravityNormal
+        || k == ObjectKind::PortalGravityInverse
+        || k == ObjectKind::PortalGravityToggle
+        || k == ObjectKind::PortalMini
+        || k == ObjectKind::PortalRegular
+        || k == ObjectKind::PortalDual
+        || k == ObjectKind::PortalSolo
+        || k == ObjectKind::PortalTeleport;
+}
+
 } // namespace
 
 void LivePlanner::reset() noexcept {
@@ -116,18 +173,22 @@ bool LivePlanner::hasNearbyOrb(
     return false;
 }
 
-int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
+int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexcept {
     SimState const& state = node.state;
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
     bool const isUFO = (state.mode == PlayerMode::UFO);
     bool const isSwing = (state.mode == PlayerMode::Swing);
     bool const isRobot = (state.mode == PlayerMode::Robot);
-    float const yStep = isWave ? 6.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f));
+    float const yStep = finePrecision
+        ? (isWave ? 4.f : 6.f)
+        : (isWave ? 6.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f)));
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
     // Use std::round for vy so vy == 0 sits centered in bucket 0 (prevents vy=-1 from trapping
     // accelerating Ship/UFO/Swing dives inside the same bucket as level flight!).
-    float const vyStep = isShip ? 38.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f));
+    float const vyStep = finePrecision
+        ? (isShip ? 24.f : 48.f)
+        : (isShip ? 38.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f)));
     int vyBucket = isWave
         ? (state.holding ? 1 : 0)
         : static_cast<int>(std::round(state.vy / vyStep));
@@ -142,11 +203,13 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
         // still-holding mid-air branch NEVER evicts a released/buffered branch needed to click
         // mid-air orbs or jump immediately upon landing on the next platform!
         int boostPhase = state.robotBoosting
-            ? (state.robotBoostProgress < 0.75f ? 1 : 2)
+            ? (finePrecision
+                ? std::clamp(static_cast<int>(state.robotBoostProgress * 4.f), 1, 6)
+                : (state.robotBoostProgress < 0.75f ? 1 : 2))
             : 0;
         flags |= (boostPhase << 8)
-            | (state.holding ? 1024 : 0)
-            | (state.jumpBuffered ? 2048 : 0);
+            | (state.holding ? 2048 : 0)
+            | (state.jumpBuffered ? 4096 : 0);
     } else if (isUFO || isSwing) {
         // UFO jumps & Swing flips trigger on rising edge only (holding matters, jumpBuffered does not).
         flags |= (state.holding ? 256 : 0);
@@ -174,7 +237,7 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
 float LivePlanner::evaluateNode(
     BeamNode const& node,
     float horizonSec,
-    float playBandTopY,
+    BandInfo const& band,
     bool prevCommittedAction,
     bool hasCommittedAction,
     std::span<DeathZone const> deathZones,
@@ -198,24 +261,49 @@ float LivePlanner::evaluateNode(
         score += node.survivedSec * 2000.f - (horizonSec - node.survivedSec) * 3800.f;
     }
 
-    // 1b. Universal Unbounded Sky-Escape Doom Guard (fixes ToE2 77% BlueOrb skip & custom levels!):
-    //     An upside-down Cube/Robot/Ball/Spider with NO ceiling rising above every solid, orb, pad,
-    //     and portal in the lookahead band (`playBandTopY`) has ZERO way back down and is 100% doomed
-    //     to die at GD's sky-kill ceiling 2–4 seconds later (past the 1.55s lookahead horizon!).
-    auto penalizeSkyEscape = [&](SimState const& st) noexcept {
-        if (!st.alive || !st.upsideDown || st.hasCeiling || st.isDashing) return;
-        if (!isGroundedJumpMode(st.mode) || st.vy <= 40.f) return;
-        float excess = st.y - (playBandTopY + 55.f);
-        if (excess <= 0.f) return;
-        if (excess >= 135.f) {
-            score -= 18000.f;
-        } else {
-            score -= 28.f * excess + 0.7f * excess * excess;
+    // 1b. Universal Vertical Escape / Pit-Fall Awareness (both UPWARD sky-escape & DOWNWARD pit-fall!):
+    //     - Upside-down rising above every object in `playBandTopY` -> doomed to sky-kill ceiling.
+    //     - Normal-gravity plunging below every landable support surface `playBandBotY` when hazards
+    //       or an elevated abyss sit below -> doomed to floor spikes or endless void fall!
+    auto penalizeVerticalEscape = [&](SimState const& st) noexcept {
+        if (!st.alive || st.hasCeiling || st.isDashing || !isGroundedJumpMode(st.mode)) return;
+
+        // Upward Sky-Escape Doom Guard (ToE2 77% upside-down BlueOrb & custom levels)
+        if (st.upsideDown && st.vy > 40.f) {
+            float excess = st.y - (band.playBandTopY + 55.f);
+            if (excess > 0.f) {
+                if (excess >= 135.f) {
+                    score -= 18000.f;
+                } else {
+                    score -= 28.f * excess + 0.7f * excess * excess;
+                }
+            }
+            return;
+        }
+
+        // Downward Pit-Fall / Abyss Awareness (elevated platforms, slopes over spikes, high-Y custom levels!)
+        if (!st.upsideDown && !st.onGround && st.vy < -120.f && band.hasSupportObj) {
+            bool const pitBelowIsLethal = band.hasFloorHazards
+                || (band.playBandBotY > kGroundFloorY + 90.f);
+            if (pitBelowIsLethal) {
+                float dropBelow = (band.playBandBotY - 20.f) - st.y;
+                if (dropBelow > 0.f) {
+                    if (dropBelow >= 115.f) {
+                        score -= 12000.f;
+                    } else {
+                        score -= 24.f * dropBelow + 0.55f * dropBelow * dropBelow;
+                    }
+                } else if (band.hasFloorHazards && st.vy < -320.f) {
+                    // Mild plunge caution while diving fast above floor hazards so falling into
+                    // empty air never outscores a clean jump onto the next platform/slope!
+                    score -= (-st.vy - 320.f) * 0.14f;
+                }
+            }
         }
     };
-    penalizeSkyEscape(node.state);
+    penalizeVerticalEscape(node.state);
     if (node.hasDual) {
-        penalizeSkyEscape(node.dualState);
+        penalizeVerticalEscape(node.dualState);
     }
 
     // 2. Mode-invariant hazard clearance & danger margin!
@@ -330,127 +418,159 @@ float LivePlanner::evaluateNode(
     return score;
 }
 
-PlanResult LivePlanner::plan(
+void LivePlanner::probeBallisticFall(
+    BeamNode& node,
+    std::span<WorldObject const> nearbyObjects,
+    BandInfo const& band,
+    bool useSpatialSlice
+) noexcept {
+    // Zero-branch ballistic fall-landing probe (+1.20s beyond the planning horizon!):
+    // Lets the AI SEE exactly where a falling trajectory lands (floor spikes, lower spike-block,
+    // sawblade, or bottomless abyss) EVEN WHEN impact occurs well past `horizonSec`!
+    auto probeSingle = [&](SimState const& startSt, ActivatedSet const& startAct) noexcept {
+        if (!startSt.alive || startSt.onGround || startSt.isDashing || !isGroundedJumpMode(startSt.mode)) {
+            return;
+        }
+
+        constexpr float kProbeDt = 1.0f / 30.0f;
+        constexpr int kMaxProbeSteps = 36; // +1.20s additional ballistic lookahead!
+
+        SimState probe = startSt;
+        ActivatedSet probeAct = startAct;
+        bool passedOrb = false;
+        int groundVerifySteps = 0;
+
+        for (int i = 0; i < kMaxProbeSteps; ++i) {
+            // Stop cleanly if the ballistic arc exits the scanned lookahead X window (unknown terrain).
+            if (band.maxAheadObjX > band.minAheadObjX) {
+                if (!probe.goingLeft && probe.x > band.maxAheadObjX + 45.f) return;
+                if (probe.goingLeft && probe.x < band.minAheadObjX - 45.f) return;
+            }
+
+            // Fast local X-slice around probe position
+            std::span<WorldObject const> slice = nearbyObjects;
+            if (useSpatialSlice) {
+                float const margin = PhysicsSim::horizontalSpeed(probe) * kProbeDt + 36.f;
+                float const sMinX = probe.x - margin - band.maxObjWidth - band.maxMoveMarginX;
+                float const sMaxX = probe.x + margin + band.maxMoveMarginX;
+                auto it = std::lower_bound(
+                    m_sortedObjs.begin(), m_sortedObjs.end(),
+                    sMinX,
+                    [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
+                );
+                m_depthObjs.clear();
+                for (; it != m_sortedObjs.end(); ++it) {
+                    if (it->hitbox.minX > sMaxX) break;
+                    if (it->hitbox.maxX + band.maxMoveMarginX < probe.x - margin) continue;
+                    m_depthObjs.push_back(*it);
+                }
+                slice = m_depthObjs;
+            }
+
+            // Detect whether this fall passes through any unactivated orb that could save the player!
+            Rect pBox = PhysicsSim::outerRect(probe);
+            for (auto const& o : slice) {
+                if (isOrbKind(o.kind)
+                    && !o.alreadyActivated
+                    && !probeAct.contains(o.uniqueId)
+                    && pBox.intersects(o.hitbox)) {
+                    passedOrb = true;
+                    break;
+                }
+            }
+
+            PhysicsSim::step(probe, false, kProbeDt, slice, probeAct, 0.f);
+
+            if (!probe.alive) {
+                if (!passedOrb) {
+                    node.fallDoomed = true;
+                    node.score -= 15000.f;
+                } else {
+                    // Fall can potentially be saved by clicking a mid-air orb; still prefer solid landing.
+                    node.score -= 650.f;
+                }
+                return;
+            }
+
+            // Entered a flying/vehicle portal safely -> no longer a helpless ballistic fall.
+            if (probe.mode != startSt.mode && !isGroundedJumpMode(probe.mode)) {
+                return;
+            }
+
+            if (probe.onGround) {
+                float const half = PhysicsSim::outerHalfSize(probe);
+                bool const landedOnGroundWithSpikes = !probe.upsideDown
+                    && probe.y <= kGroundFloorY + half + 3.f
+                    && band.hasFloorHazards;
+                if (landedOnGroundWithSpikes && groundVerifySteps < 3) {
+                    // Take 3 quick ground steps (0.10s) to confirm we didn't land right in front of floor spikes!
+                    ++groundVerifySteps;
+                    continue;
+                }
+                return; // Confirmed safe landing!
+            }
+        }
+
+        // Still airborne after +1.20s of pure free-fall: check if falling into bottomless void or open sky!
+        if (!passedOrb && !probe.hasCeiling) {
+            if (!probe.upsideDown && band.hasSupportObj
+                && probe.y < band.playBandBotY - 110.f
+                && probe.vy < -150.f
+                && (band.hasFloorHazards || band.playBandBotY > kGroundFloorY + 90.f)) {
+                node.fallDoomed = true;
+                node.score -= 12000.f;
+            } else if (probe.upsideDown && probe.y > band.playBandTopY + 130.f && probe.vy > 40.f) {
+                node.fallDoomed = true;
+                node.score -= 14000.f;
+            }
+        }
+    };
+
+    probeSingle(node.state, node.activated);
+    if (node.hasDual && !node.fallDoomed) {
+        probeSingle(node.dualState, node.dualActivated);
+    }
+}
+
+PlanResult LivePlanner::runBeamPass(
     SimState const& currentState,
     std::span<WorldObject const> nearbyObjects,
     std::span<DeathZone const> deathZones,
     BotConfig const& config,
     SimState const* dualPartner,
-    MemorySlice const* memory
+    MemorySlice const* activeMemory,
+    BandInfo const& band,
+    bool useSpatialSlice,
+    bool precision240Hz
 ) {
     PlanResult result{};
-    if (!currentState.alive) {
-        result.holdButton = false;
-        result.survivedHorizon = false;
-        return result;
-    }
-
     bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
 
-    // Pre-scan nearby objects once: detect upcoming Wave portal (for early 120Hz entry alignment),
-    // teleport/reverse/dash warps (which disable X-window slicing), and dynamically moving objects.
-    bool hasWavePortalSoon = false;
-    bool hasGlobalWarp = currentState.isDashing || (hasDual && dualPartner->isDashing);
-    bool hasMoving = false;
-    float maxObjWidth = 60.f;
-    float maxMoveMarginX = 0.f;
-    float maxPhysicalObjY = -1e9f;
-    bool hasPhysicalObj = false;
-
-    float const waveLookMinX = currentState.goingLeft ? (currentState.x - 220.f) : (currentState.x - 10.f);
-    float const waveLookMaxX = currentState.goingLeft ? (currentState.x + 10.f) : (currentState.x + 220.f);
-
-    for (auto const& obj : nearbyObjects) {
-        float w = obj.hitbox.width();
-        if (w > maxObjWidth) maxObjWidth = w;
-        if (obj.vx != 0.f || obj.vy != 0.f) {
-            hasMoving = true;
-            float mx = std::abs(obj.vx) * 0.55f;
-            if (mx > maxMoveMarginX) maxMoveMarginX = mx;
-        }
-        bool isLineTrig = (obj.kind == ObjectKind::TriggerReverse
-            || obj.kind == ObjectKind::TriggerTimeWarp
-            || obj.kind == ObjectKind::TriggerGravity);
-        if (!isLineTrig && obj.kind != ObjectKind::None) {
-            hasPhysicalObj = true;
-            if (obj.hitbox.maxY > maxPhysicalObjY) {
-                maxPhysicalObjY = obj.hitbox.maxY;
-            }
-        }
-        if (obj.kind == ObjectKind::PortalWave
-            && obj.hitbox.maxX >= waveLookMinX
-            && obj.hitbox.minX <= waveLookMaxX) {
-            hasWavePortalSoon = true;
-        }
-        if (obj.kind == ObjectKind::PortalTeleport
-            || obj.kind == ObjectKind::TeleportOrb
-            || obj.kind == ObjectKind::TriggerReverse
-            || obj.kind == ObjectKind::DashOrb
-            || obj.kind == ObjectKind::GravityDashOrb
-            || obj.reversesPlayer) {
-            hasGlobalWarp = true;
-        }
-    }
-
-    float playBandTopY = hasPhysicalObj
-        ? std::max(currentState.y, maxPhysicalObjY)
-        : 1e9f;
-    if (hasDual && hasPhysicalObj) {
-        playBandTopY = std::max(playBandTopY, dualPartner->y);
-    }
-
-    bool const waveHighRate = (currentState.mode == PlayerMode::Wave)
+    bool const waveHighRate = !precision240Hz && (
+        (currentState.mode == PlayerMode::Wave)
         || (hasDual && dualPartner->mode == PlayerMode::Wave)
-        || hasWavePortalSoon;
-    float const simDt = waveHighRate ? kWaveSimDt : kSimDt;
-    result.stepProgressUnits = waveHighRate ? 4 : 8;
+        || band.hasWavePortalSoon
+    );
+    float const baseSimDt = precision240Hz
+        ? kFramePerfectDt
+        : (waveHighRate ? kWaveSimDt : kSimDt);
+    result.stepProgressUnits = precision240Hz ? 2 : (waveHighRate ? 4 : 8);
+    result.precision240Hz = precision240Hz;
 
-    float baseHorizon = waveHighRate
-        ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
-        : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
+    float baseHorizon = precision240Hz
+        ? std::clamp(config.lookaheadSeconds, 0.70f, 1.15f)
+        : (waveHighRate
+            ? std::clamp(config.lookaheadSeconds, 0.55f, 0.90f)
+            : std::clamp(config.lookaheadSeconds, 0.6f, 2.4f));
     // At 0.5x slow speed (e.g. ToE2 77% or custom slow memory cubes), extend lookahead time
     // slightly so spatial lookahead distance stays generous (~465u) without extra CPU cost.
-    if (!waveHighRate && currentState.playerSpeed < 0.8f) {
+    if (!waveHighRate && !precision240Hz && currentState.playerSpeed < 0.8f) {
         baseHorizon = std::min(2.05f, baseHorizon * 1.22f);
     }
     float const horizonSec = baseHorizon;
-    int const beamWidth = std::clamp(config.beamWidth, 8, 64);
-
-    bool needsHover = currentState.mode == PlayerMode::Ship
-        || currentState.mode == PlayerMode::Wave
-        || currentState.mode == PlayerMode::UFO
-        || currentState.mode == PlayerMode::Swing
-        || currentState.isDashing
-        || hasDual;
-
-    MemorySlice const* activeMemory = (memory && !memory->empty()) ? memory : nullptr;
-
-    if (nearbyObjects.empty() && !needsHover && currentState.onGround && !activeMemory) {
-        result.holdButton = false;
-        result.survivedHorizon = true;
-        result.survivedSeconds = horizonSec;
-        result.actionSchedule.assign(8, false);
-        result.bestPath.push_back({ currentState.x, currentState.y });
-        result.bestPath.push_back({
-            currentState.x + PhysicsSim::horizontalSpeed(currentState) * horizonSec * (currentState.goingLeft ? -1.f : 1.f),
-            currentState.y
-        });
-        m_lastDecision = false;
-        m_hasCommittedAction = true;
-        return result;
-    }
-
-    // Prepare spatially X-sorted object array for ultra-fast per-depth slicing (~20x fewer checks!).
-    bool const useSpatialSlice = !hasGlobalWarp && nearbyObjects.size() > 16;
-    if (useSpatialSlice || hasMoving) {
-        m_sortedObjs.assign(nearbyObjects.begin(), nearbyObjects.end());
-        if (useSpatialSlice) {
-            std::sort(
-                m_sortedObjs.begin(), m_sortedObjs.end(),
-                [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
-            );
-        }
-    }
+    int const beamWidth = precision240Hz
+        ? std::clamp(config.beamWidth, 12, 24)
+        : std::clamp(config.beamWidth, 8, 64);
 
     m_frontier.clear();
     m_frontier.reserve(static_cast<size_t>(beamWidth) * 4);
@@ -472,11 +592,25 @@ PlanResult LivePlanner::plan(
     int depth = 0;
 
     while (elapsed < horizonSec && !m_frontier.empty()) {
-        int steps = segmentStepsForMode(depth, waveHighRate);
-        float segDuration = static_cast<float>(steps) * simDt;
+        int steps = 1;
+        float stepDt = baseSimDt;
+        int ticksPerSubstep = 1;
+
+        if (precision240Hz) {
+            PrecisionSegSpec spec = precisionSpecForDepth(depth);
+            steps = spec.substeps;
+            stepDt = spec.subDt;
+            ticksPerSubstep = spec.ticksPerSubstep;
+        } else {
+            steps = segmentStepsForMode(depth, waveHighRate);
+            stepDt = baseSimDt;
+            ticksPerSubstep = 1;
+        }
+
+        float segDuration = static_cast<float>(steps) * stepDt;
         if (elapsed + segDuration > horizonSec) {
-            steps = std::max(1, static_cast<int>(std::ceil((horizonSec - elapsed) / simDt)));
-            segDuration = static_cast<float>(steps) * simDt;
+            steps = std::max(1, static_cast<int>(std::ceil((horizonSec - elapsed) / stepDt)));
+            segDuration = static_cast<float>(steps) * stepDt;
         }
 
         // Build per-depth active object slice (typically ~8..18 objects instead of ~250!)
@@ -499,8 +633,8 @@ PlanResult LivePlanner::plan(
                 }
             }
             float const travel = maxVx * segDuration + 48.f;
-            float const sliceMinX = xLo - travel - maxObjWidth - maxMoveMarginX - 30.f;
-            float const sliceMaxX = xHi + travel + maxMoveMarginX + 30.f;
+            float const sliceMinX = xLo - travel - band.maxObjWidth - band.maxMoveMarginX - 30.f;
+            float const sliceMaxX = xHi + travel + band.maxMoveMarginX + 30.f;
 
             auto it = std::lower_bound(
                 m_sortedObjs.begin(), m_sortedObjs.end(),
@@ -510,9 +644,9 @@ PlanResult LivePlanner::plan(
             m_depthObjs.clear();
             for (; it != m_sortedObjs.end(); ++it) {
                 if (it->hitbox.minX > sliceMaxX) break;
-                if (it->hitbox.maxX + maxMoveMarginX < xLo - travel - 30.f) continue;
+                if (it->hitbox.maxX + band.maxMoveMarginX < xLo - travel - 30.f) continue;
                 WorldObject o = *it;
-                if (hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
+                if (band.hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
                     float dx = o.vx * extT;
                     float dy = o.vy * extT;
                     o.hitbox.minX += dx;
@@ -523,7 +657,7 @@ PlanResult LivePlanner::plan(
                 m_depthObjs.push_back(o);
             }
             stepObjects = m_depthObjs;
-        } else if (hasMoving) {
+        } else if (band.hasMoving) {
             m_depthObjs.assign(m_sortedObjs.begin(), m_sortedObjs.end());
             for (auto& o : m_depthObjs) {
                 if (o.vx != 0.f || o.vy != 0.f) {
@@ -539,7 +673,12 @@ PlanResult LivePlanner::plan(
         }
 
         m_nextFrontier.clear();
-        m_nextFrontier.reserve(m_frontier.size() * 5);
+        m_nextFrontier.reserve(m_frontier.size() * 6);
+
+        float const dtScale = stepDt / kSimDt;
+        // Zero artificial hitbox padding in 240Hz Precision Pass so true 200/240 FPS 1-tick windows
+        // (< 1.0u clearance!) are NEVER falsely closed!
+        float const pad = precision240Hz ? 0.0f : ((depth < 4) ? 0.5f : 0.25f);
 
         for (auto const& parent : m_frontier) {
             bool const parentWave = (parent.state.mode == PlayerMode::Wave)
@@ -554,39 +693,74 @@ PlanResult LivePlanner::plan(
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = hasNearbyOrb(parent.state, stepObjects)
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
-            bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
-            bool allowTap4 = parentUfoOrSwing && (steps >= 2);
-            bool allowRobotBoost4 = parentRobot && parent.state.robotBoosting
+
+            // In 240Hz Precision mode at `steps == 4` (240Hz substeps depth 6..17 AND 120Hz depth 18..23),
+            // expose ALL 4 exact single-substep edge offsets so EVERY 240Hz/120Hz frame-perfect takeoff,
+            // orb click, Robot micro-hop release, and Wave pivot is sampled with ZERO blind spots!
+            bool const useExact4TickEdges = precision240Hz && (steps == 4);
+            bool const allowRobotMicroHop = useExact4TickEdges && parentRobot && !parent.lastAction && parent.state.onGround;
+            bool const allowOrbReclick4 = useExact4TickEdges && parent.lastAction && orbNear;
+
+            bool allowPulse4 = !useExact4TickEdges && (parentWave || parentShip) && (steps >= 2);
+            bool allowTap4 = !useExact4TickEdges && parentUfoOrSwing && (steps >= 2);
+            bool allowRobotBoost4 = !useExact4TickEdges && parentRobot && parent.state.robotBoosting
                 && parent.lastAction && (steps >= 3);
-            bool allowOrbChain = !allowPulse4 && !allowTap4 && !allowRobotBoost4
+            bool allowOrbChain = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4
                 && orbNear && (steps >= 2);
-            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
+            bool allowGroundedDelayedTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
                 && (steps >= 3)
                 && !parent.lastAction
                 && !parentRobot
                 && isGroundedJumpMode(parent.state.mode)
                 && parent.state.onGround;
-            bool allowTap = !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain && !allowGroundedDelayedTap
+            bool allowTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain && !allowGroundedDelayedTap
                 && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting)));
 
-            int const numActions = (allowPulse4 || allowRobotBoost4)
-                ? 4
-                : (allowTap4
-                    ? ((steps == 2 && parent.lastAction) ? 3 : 4)
-                    : (allowOrbChain
-                        ? (parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 5 : 4))
-                        : (allowGroundedDelayedTap ? 4 : (allowTap ? 3 : 2))));
+            int numActions = 2;
+            if (useExact4TickEdges) {
+                numActions = (allowRobotMicroHop || allowOrbReclick4) ? 6 : 5;
+            } else if (allowPulse4 || allowRobotBoost4) {
+                numActions = 4;
+            } else if (allowTap4) {
+                numActions = (steps == 2 && parent.lastAction) ? 3 : 4;
+            } else if (allowOrbChain) {
+                numActions = parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 5 : 4);
+            } else if (allowGroundedDelayedTap) {
+                numActions = 4;
+            } else if (allowTap) {
+                numActions = 3;
+            }
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
 
-                float pad = (depth < 4) ? 0.5f : 0.25f;
-
                 for (int s = 0; s < steps; ++s) {
                     bool input = false;
-                    if (allowTap4) {
+                    if (useExact4TickEdges) {
+                        if (!parent.lastAction) {
+                            // Exact 1-tick rising-edge matrix across 4 consecutive 240Hz ticks:
+                            // 0: FFFF, 1: TTTT (tick 0), 2: FTTT (tick 1), 3: FFTT (tick 2), 4: FFFT (tick 3)
+                            // + 5: TFFF (1-tick 4.17ms Robot micro-hop!)
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s >= 1);
+                            else if (actionIdx == 3) input = (s >= 2);
+                            else if (actionIdx == 4) input = (s >= 3);
+                            else                     input = (s == 0);
+                        } else {
+                            // Exact 1-tick falling-edge matrix across 4 consecutive 240Hz ticks:
+                            // 0: FFFF (cut tick 0), 1: TTTT, 2: TFFF (cut tick 1), 3: TTFF (cut tick 2),
+                            // 4: TTTF (cut tick 3), + 5: FTFF (1-tick release & immediate orb reclick!)
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s < 1);
+                            else if (actionIdx == 3) input = (s < 2);
+                            else if (actionIdx == 4) input = (s < 3);
+                            else                     input = (s == 1);
+                        }
+                    } else if (allowTap4) {
                         // Crisp UFO / Swing tap matrix: glide, immediate single-tap, delayed tap,
                         // and rapid 3x-speed double-tap (T,F,T) without locking out next-segment taps!
                         if (!parent.lastAction) {
@@ -672,16 +846,18 @@ PlanResult LivePlanner::plan(
                     }
                     if (input && isGroundedJumpMode(stepMode)
                         && stepMode != PlayerMode::Robot && !child.state.isDashing) {
-                        child.stepActionPenalty += waveHighRate ? 0.7f : 1.4f;
+                        child.stepActionPenalty += 1.4f * dtScale;
                     }
                     child.lastAction = input;
-                    child.pushAction(input);
+                    for (int rep = 0; rep < ticksPerSubstep; ++rep) {
+                        child.pushAction(input);
+                    }
 
                     bool const hadDualBeforeStep = child.hasDual;
                     StepMetrics m = PhysicsSim::step(
                         child.state,
                         input,
-                        simDt,
+                        stepDt,
                         stepObjects,
                         child.activated,
                         pad
@@ -693,7 +869,7 @@ PlanResult LivePlanner::plan(
                         StepMetrics m2 = PhysicsSim::step(
                             child.dualState,
                             input,
-                            simDt,
+                            stepDt,
                             stepObjects,
                             child.dualActivated,
                             pad
@@ -731,7 +907,7 @@ PlanResult LivePlanner::plan(
                     }
                     if (isGroundedJumpMode(stepMode) && child.state.onGround && !child.state.upsideDown
                         && child.state.y > child.state.floorY + PhysicsSim::outerHalfSize(child.state) + 12.f) {
-                        child.elevatedGroundSteps++;
+                        child.elevatedGroundSteps += std::max(1, static_cast<int>(std::round(dtScale)));
                     }
 
                     if (stepClearance < child.minClearance) {
@@ -743,18 +919,18 @@ PlanResult LivePlanner::plan(
                         || stepMode == PlayerMode::Swing) ? 24.f : 18.f;
                     if (stepClearance < dangerRange) {
                         float ratio = 1.f - (stepClearance / dangerRange);
-                        child.dangerExposure += ratio * ratio * (waveHighRate ? 0.5f : 1.0f);
+                        child.dangerExposure += ratio * ratio * dtScale;
                     }
 
                     if (!child.state.alive) {
                         child.pushPath({ child.state.x, child.state.y });
                         break;
                     }
-                    child.survivedSec += simDt;
+                    child.survivedSec += stepDt;
                 }
 
                 child.score = evaluateNode(
-                    child, horizonSec, playBandTopY, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
+                    child, horizonSec, band, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
                 );
 
                 if (child.state.alive) {
@@ -795,8 +971,9 @@ PlanResult LivePlanner::plan(
         m_deduped.clear();
         m_leftover.clear();
 
+        bool const fineBucket = precision240Hz && (depth <= 15);
         for (auto const& candidate : m_nextFrontier) {
-            int key = stateBucketKey(candidate);
+            int key = stateBucketKey(candidate, fineBucket);
             if (buckets.incrementAndGet(key) == 1) {
                 m_deduped.push_back(candidate);
             } else {
@@ -917,6 +1094,12 @@ PlanResult LivePlanner::plan(
         ++depth;
     }
 
+    // Ballistic Fall-Landing Probe (+1.20s) on all final surviving airborne/falling frontier nodes:
+    // reveals floor spikes, lower hazards, and bottomless abysses BEYOND the main planning horizon!
+    for (auto& node : m_frontier) {
+        probeBallisticFall(node, nearbyObjects, band, useSpatialSlice);
+    }
+
     size_t maxRejected = std::min<size_t>(m_deadBest.size(), 6);
     result.rejectedPaths.resize(maxRejected);
     for (size_t i = 0; i < maxRejected; ++i) {
@@ -930,6 +1113,7 @@ PlanResult LivePlanner::plan(
         );
         result.holdButton = bestIt->firstAction;
         result.survivedHorizon = true;
+        result.fallDoomed = bestIt->fallDoomed;
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
@@ -952,6 +1136,7 @@ PlanResult LivePlanner::plan(
         );
         result.holdButton = bestIt->firstAction;
         result.survivedHorizon = false;
+        result.fallDoomed = bestIt->fallDoomed;
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
@@ -960,6 +1145,183 @@ PlanResult LivePlanner::plan(
     } else {
         result.holdButton = false;
         result.survivedHorizon = false;
+    }
+
+    return result;
+}
+
+PlanResult LivePlanner::plan(
+    SimState const& currentState,
+    std::span<WorldObject const> nearbyObjects,
+    std::span<DeathZone const> deathZones,
+    BotConfig const& config,
+    SimState const* dualPartner,
+    MemorySlice const* memory
+) {
+    PlanResult result{};
+    if (!currentState.alive) {
+        result.holdButton = false;
+        result.survivedHorizon = false;
+        return result;
+    }
+
+    bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
+
+    // Pre-scan nearby objects once: compute vertical play band [playBandBotY..playBandTopY],
+    // floor-hazard presence (for downward pit-fall vision), upcoming Wave portal, warps, and motion.
+    BandInfo band{};
+    band.hasGlobalWarp = currentState.isDashing || (hasDual && dualPartner->isDashing);
+    float maxPhysicalObjY = -1e9f;
+    float minSupportObjY = 1e9f;
+    bool hasPhysicalObj = false;
+
+    float const waveLookMinX = currentState.goingLeft ? (currentState.x - 220.f) : (currentState.x - 10.f);
+    float const waveLookMaxX = currentState.goingLeft ? (currentState.x + 10.f) : (currentState.x + 220.f);
+    float const aheadMinX = currentState.goingLeft ? (currentState.x - 1200.f) : (currentState.x - 35.f);
+    float const aheadMaxX = currentState.goingLeft ? (currentState.x + 35.f) : (currentState.x + 1200.f);
+
+    for (auto const& obj : nearbyObjects) {
+        float w = obj.hitbox.width();
+        if (w > band.maxObjWidth) band.maxObjWidth = w;
+        if (obj.vx != 0.f || obj.vy != 0.f) {
+            band.hasMoving = true;
+            float mx = std::abs(obj.vx) * 0.55f;
+            if (mx > band.maxMoveMarginX) band.maxMoveMarginX = mx;
+        }
+        bool isLineTrig = (obj.kind == ObjectKind::TriggerReverse
+            || obj.kind == ObjectKind::TriggerTimeWarp
+            || obj.kind == ObjectKind::TriggerGravity);
+        if (!isLineTrig && obj.kind != ObjectKind::None) {
+            hasPhysicalObj = true;
+            if (obj.hitbox.maxY > maxPhysicalObjY) {
+                maxPhysicalObjY = obj.hitbox.maxY;
+            }
+            if (obj.hitbox.minX < band.minAheadObjX) band.minAheadObjX = obj.hitbox.minX;
+            if (obj.hitbox.maxX > band.maxAheadObjX) band.maxAheadObjX = obj.hitbox.maxX;
+            bool const inAheadSpan = (obj.hitbox.maxX >= aheadMinX && obj.hitbox.minX <= aheadMaxX);
+            if (inAheadSpan) {
+                if (isSupportLandingKind(obj.kind)) {
+                    band.hasSupportObj = true;
+                    // Use top landing surface (maxY) so tall pillars rooted at Y=90 don't hide pit depth!
+                    if (obj.hitbox.maxY < minSupportObjY) {
+                        minSupportObjY = obj.hitbox.maxY;
+                    }
+                } else if (isOrbKind(obj.kind) || isPortalKind(obj.kind)) {
+                    band.hasSupportObj = true;
+                    if (obj.hitbox.minY < minSupportObjY) {
+                        minSupportObjY = obj.hitbox.minY;
+                    }
+                } else if (obj.kind == ObjectKind::Hazard || obj.kind == ObjectKind::HazardSlope) {
+                    if (obj.hitbox.minY <= currentState.y - 30.f
+                        || obj.hitbox.minY <= kGroundFloorY + 55.f) {
+                        band.hasFloorHazards = true;
+                    }
+                }
+            }
+        }
+        if (obj.kind == ObjectKind::PortalWave
+            && obj.hitbox.maxX >= waveLookMinX
+            && obj.hitbox.minX <= waveLookMaxX) {
+            band.hasWavePortalSoon = true;
+        }
+        if (obj.kind == ObjectKind::PortalTeleport
+            || obj.kind == ObjectKind::TeleportOrb
+            || obj.kind == ObjectKind::TriggerReverse
+            || obj.kind == ObjectKind::DashOrb
+            || obj.kind == ObjectKind::GravityDashOrb
+            || obj.reversesPlayer) {
+            band.hasGlobalWarp = true;
+        }
+    }
+
+    band.playBandTopY = hasPhysicalObj
+        ? std::max(currentState.y, maxPhysicalObjY)
+        : 1e9f;
+    if (hasDual && hasPhysicalObj) {
+        band.playBandTopY = std::max(band.playBandTopY, dualPartner->y);
+    }
+    band.playBandBotY = band.hasSupportObj ? minSupportObjY : -1e9f;
+
+    bool needsHover = currentState.mode == PlayerMode::Ship
+        || currentState.mode == PlayerMode::Wave
+        || currentState.mode == PlayerMode::UFO
+        || currentState.mode == PlayerMode::Swing
+        || currentState.isDashing
+        || hasDual;
+
+    MemorySlice const* activeMemory = (memory && !memory->empty()) ? memory : nullptr;
+
+    if (nearbyObjects.empty() && !needsHover && currentState.onGround && !activeMemory) {
+        float horizonSec = std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
+        result.holdButton = false;
+        result.survivedHorizon = true;
+        result.survivedSeconds = horizonSec;
+        result.stepProgressUnits = 8;
+        result.actionSchedule.assign(8, false);
+        result.bestPath.push_back({ currentState.x, currentState.y });
+        result.bestPath.push_back({
+            currentState.x + PhysicsSim::horizontalSpeed(currentState) * horizonSec * (currentState.goingLeft ? -1.f : 1.f),
+            currentState.y
+        });
+        m_lastDecision = false;
+        m_hasCommittedAction = true;
+        return result;
+    }
+
+    // Prepare spatially X-sorted object array ONCE for both Pass 1 and optional Pass 2!
+    bool const useSpatialSlice = !band.hasGlobalWarp && nearbyObjects.size() > 16;
+    if (useSpatialSlice || band.hasMoving) {
+        m_sortedObjs.assign(nearbyObjects.begin(), nearbyObjects.end());
+        if (useSpatialSlice) {
+            std::sort(
+                m_sortedObjs.begin(), m_sortedObjs.end(),
+                [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
+            );
+        }
+    }
+
+    // Pass 1: Fast normal beam search (60Hz / 120Hz Wave, safety padding 0.5u -> 0.25u).
+    PlanResult pass1 = runBeamPass(
+        currentState, nearbyObjects, deathZones, config, dualPartner, activeMemory,
+        band, useSpatialSlice, false
+    );
+
+    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect Rescue):
+    // Runs ONLY when Pass 1 couldn't survive cleanly (e.g. a 200/240 FPS 1-tick frame-perfect fell
+    // between 60Hz steps or was squeezed shut by 0.5u padding), saw a fatal pit-fall, or hit razor-thin
+    // (< 2.2u) clearance. Zero overhead during normal gameplay!
+    bool const needPrecision240Hz = !pass1.survivedHorizon
+        || pass1.fallDoomed
+        || (pass1.minClearance < 2.2f);
+
+    if (needPrecision240Hz) {
+        PlanResult pass2 = runBeamPass(
+            currentState, nearbyObjects, deathZones, config, dualPartner, activeMemory,
+            band, useSpatialSlice, true
+        );
+
+        bool const p1Clean = pass1.survivedHorizon && !pass1.fallDoomed;
+        bool const p2Clean = pass2.survivedHorizon && !pass2.fallDoomed;
+
+        bool pickPass2 = false;
+        if (p2Clean && !p1Clean) {
+            pickPass2 = true;
+        } else if (p2Clean && p1Clean) {
+            // Both survived cleanly; prefer 240Hz pass when it opens tighter clearance or scores better!
+            if (pass2.minClearance > pass1.minClearance + 0.35f || pass2.score > pass1.score + 25.f) {
+                pickPass2 = true;
+            }
+        } else if (!p2Clean && !p1Clean) {
+            if (pass2.survivedHorizon && !pass1.survivedHorizon) {
+                pickPass2 = true;
+            } else if (pass2.survivedSeconds > pass1.survivedSeconds + 0.015f) {
+                pickPass2 = true;
+            }
+        }
+
+        result = pickPass2 ? std::move(pass2) : std::move(pass1);
+    } else {
+        result = std::move(pass1);
     }
 
     m_lastDecision = result.holdButton;

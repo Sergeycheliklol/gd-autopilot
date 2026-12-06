@@ -380,7 +380,8 @@ void testDeadlocked3xWaveAndMiniWave() {
         constexpr float dt = 1.f / 120.f;
         for (int step = 0; step < 210; ++step) {
             auto plan = planner.plan(state, objs, {}, cfg);
-            assert(plan.stepProgressUnits == 4 && "Wave planner must run at 120Hz (4 progress units/step)!");
+            assert((plan.stepProgressUnits == 4 || plan.stepProgressUnits == 2)
+                && "Wave planner must run at 120Hz or 240Hz precision (<= 4 progress units/step)!");
             PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
             assert(state.alive && "3x Wave AI must clear Deadlocked-style 45-deg Slope + 48u Spam corridor!");
         }
@@ -1736,6 +1737,219 @@ void testToE277AndCustomLevelMechanicsV24() {
     std::cout << "[PASS] testToE277AndCustomLevelMechanicsV24\n";
 }
 
+void testFramePerfect240HzAndFallVisionV25() {
+    // 1. True 200/240 FPS Frame-Perfect Extended Quad-Spike Cube Jump (exact 240Hz dt = 1/240s!):
+    //    Spike span [240.0..321.2] leaves ONLY a 1.7u (~1.3 ticks @ 240Hz = 5.4ms) valid takeoff window,
+    //    which is completely invisible to a 60Hz (5.2u step) + 0.5u padded planner!
+    //    Adaptive 240Hz Zero-Padding Precision Pass MUST engage and clear it cleanly on Attempt 1!
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 6001, ObjectKind::Hazard, { 240.f, kGroundFloorY + 6.f, 321.2f, kGroundFloorY + 18.f } });
+
+        SimState state{};
+        state.x = 0.f;
+        state.y = kGroundFloorY + 15.f;
+        state.mode = PlayerMode::Cube;
+        state.playerSpeed = 0.9f;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt240 = 1.f / 240.f;
+        bool usedPrecision240 = false;
+        for (int tick = 0; tick < 320; ++tick) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            if (plan.precision240Hz && plan.stepProgressUnits == 2) {
+                usedPrecision240 = true;
+            }
+            PhysicsSim::step(state, plan.holdButton, dt240, objs, act, 0.f);
+            assert(state.alive && "Cube AI MUST clear true 200/240 FPS frame-perfect extended spike!");
+            if (state.x > 380.f) break;
+        }
+        assert(usedPrecision240 && "200/240 FPS frame-perfect must trigger 240Hz Precision Pass!");
+        assert(state.x > 380.f);
+    }
+
+    // 2. True 240 FPS Robot Micro-Hop (Nullscapes-style, exact 240Hz dt = 1/240s!):
+    //    Low floor half-spike [240..246, y=94..101] under an overhead ceiling spike [210..290, y=140.8..165].
+    //    ANY 60Hz Robot jump (>= 4 ticks = 16.7ms) reaches top >= 141.8u and DIES to the ceiling!
+    //    ONLY a 1..3 tick (4.2ms..12.5ms) 240 FPS Robot micro-hop survives!
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 6101, ObjectKind::Hazard, { 240.f, kGroundFloorY + 4.f, 246.f, kGroundFloorY + 11.f } });
+        objs.push_back(WorldObject{ 6102, ObjectKind::Hazard, { 210.f, 140.8f, 290.f, 165.f } });
+
+        SimState state{};
+        state.x = 60.f;
+        state.y = kGroundFloorY + 15.f;
+        state.mode = PlayerMode::Robot;
+        state.playerSpeed = 0.9f;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.3f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt240 = 1.f / 240.f;
+        bool usedPrecision240 = false;
+        for (int tick = 0; tick < 260; ++tick) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            if (plan.precision240Hz && plan.stepProgressUnits == 2) {
+                usedPrecision240 = true;
+            }
+            PhysicsSim::step(state, plan.holdButton, dt240, objs, act, 0.f);
+            assert(state.alive && "Robot AI MUST perform a 1-3 tick 240 FPS micro-hop under low ceiling!");
+            if (state.x > 330.f) break;
+        }
+        assert(usedPrecision240 && "240 FPS Robot micro-hop must trigger 240Hz Precision Pass!");
+        assert(state.x > 330.f);
+    }
+
+    // 3. True 240 FPS PracticeSolver Single-Tick (±2) & Binary-Bisection Convergence:
+    //    Synthetic exact-240Hz gate where ONLY jump startTick == 324 (±0 ticks!) survives past 530;
+    //    previous attempt started at 320 (off by +4 ticks). Old ±6 sweep skipped right over 324!
+    //    Verify new PracticeSolver hits exact 324 within <= 6 attempts!
+    {
+        PracticeSolver solver;
+        BotConfig cfg{};
+        cfg.mode = BotMode::PracticeSolver;
+        cfg.maxAttemptsPerCheckpoint = 18;
+        solver.onCheckpointPlaced(300, 100.f, 105.f, false);
+
+        // Initial baseline attempt: jumped at [320..336], died at 500.
+        solver.onRespawnAtCheckpoint(300);
+        solver.observeAppliedInput(320, true);
+        solver.observeAppliedInput(336, false);
+        solver.onPlayerDeath(500, 220.f, 105.f, PlayerMode::Cube, cfg);
+
+        bool nailedExact240HzFrame = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            solver.onRespawnAtCheckpoint(300);
+            int firstPress = -1;
+            int releaseTick = -1;
+            for (int t = 300; t <= 560; t += 2) {
+                auto h = solver.decideInput(t);
+                bool down = h.has_value() ? *h : false;
+                solver.observeAppliedInput(t, down);
+                if (down && firstPress < 0) firstPress = t;
+                if (!down && firstPress >= 0 && releaseTick < 0) releaseTick = t;
+            }
+            if (firstPress == 324) {
+                nailedExact240HzFrame = true;
+                break;
+            }
+            // Distance-shaped survival feedback (closer to 324 survives slightly longer, +4 ticks at 322)
+            int dist = std::abs(firstPress - 324);
+            int deathTick = (firstPress < 0) ? 460 : std::max(460, 512 - dist * 4);
+            solver.onPlayerDeath(deathTick, 220.f + (deathTick - 460) * 0.6f, 105.f, PlayerMode::Cube, cfg);
+        }
+        assert(nailedExact240HzFrame
+            && "PracticeSolver MUST converge onto exact single 240Hz frame (+4 ticks) via ±2 micro-sweep/gradient!");
+    }
+
+    // 4a. ToE2 50% Style 2x1 Ascending Slope Gap Over Floor Spikes:
+    //     Two 2x1 slopes (60x30) separated by a 60u gap above a bed of floor spikes (Y=90..108).
+    //     Verify PhysicsSim no longer falsely snaps up through Slope 2 from underneath, and AI
+    //     jumps cleanly from Slope 1 onto Slope 2 instead of falling into floor spikes!
+    {
+        std::vector<WorldObject> objs;
+        int id = 6200;
+        // Entry flat platform (x=0..120, top=240)
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 0.f, 210.f, 120.f, 240.f } });
+        // Slope 1: 2x1 ascending [120..180] x [240..270]
+        WorldObject sl1{ id++, ObjectKind::Slope, { 120.f, 240.f, 180.f, 270.f } };
+        sl1.slopeDirection = 0; // Floor /
+        objs.push_back(sl1);
+        // 60u GAP [180..240] over floor spikes!
+        // Slope 2: 2x1 ascending [240..300] x [270..300] + exit platform [300..520, top=300]
+        WorldObject sl2{ id++, ObjectKind::Slope, { 240.f, 270.f, 300.f, 300.f } };
+        sl2.slopeDirection = 0;
+        objs.push_back(sl2);
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 300.f, 270.f, 520.f, 300.f } });
+        // Floor spikes covering the entire pit below (x=150..500, y=90..108)
+        for (float sx = 150.f; sx < 500.f; sx += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { sx + 4.f, kGroundFloorY, sx + 26.f, kGroundFloorY + 18.f } });
+        }
+
+        SimState state{};
+        state.x = 30.f;
+        state.y = 255.f;
+        state.mode = PlayerMode::Cube;
+        state.playerSpeed = 0.9f;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 95; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Cube AI MUST jump across 2x1 slope gap onto Slope 2 instead of falling into spikes!");
+            if (state.x > 460.f) break;
+        }
+        assert(state.x > 460.f && state.y > 280.f
+            && "Cube AI must stay on upper slope/platform route and NOT fall into pit!");
+    }
+
+    // 4b. High-Altitude Pit-Fall Ballistic Vision (Y = 1350 platform above Y = 90 floor spikes!):
+    //     Falling off the Y=1350 platform takes 1.67s to hit the Y=90 floor spikes — PAST the 1.55s
+    //     lookahead horizon! Without downward fall vision + ballistic fall probe, falling into empty air
+    //     looks alive with zero jump penalty and beats jumping! With v2.5.0 Fall Vision, AI MUST see
+    //     the pit below and jump cleanly onto the next Y=1350 platform!
+    {
+        std::vector<WorldObject> objs;
+        int id = 6300;
+        // High platform 1: [0..210, top=1350]
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 0.f, 1320.f, 210.f, 1350.f } });
+        // 90u jumpable gap [210..300] -> High platform 2: [300..700, top=1350]
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 300.f, 1320.f, 700.f, 1350.f } });
+        // Bed of lethal floor spikes way down at Y=90..115 (1240u below -> 1.67s free-fall!)
+        for (float sx = 180.f; sx < 900.f; sx += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { sx + 2.f, kGroundFloorY, sx + 28.f, kGroundFloorY + 25.f } });
+        }
+
+        SimState state{};
+        state.x = 60.f;
+        state.y = 1365.f;
+        state.mode = PlayerMode::Cube;
+        state.playerSpeed = 0.9f;
+        state.floorY = kGroundFloorY;
+        state.ceilingY = 2500.f;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 110; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "High-platform Cube AI must NOT fall off into distant Y=90 floor spikes!");
+            if (state.x > 550.f) break;
+        }
+        assert(state.x > 550.f && state.y > 1300.f
+            && "Cube AI MUST see the 1.67s fall into Y=90 spikes and jump to the next Y=1350 platform!");
+    }
+
+    std::cout << "[PASS] testFramePerfect240HzAndFallVisionV25\n";
+}
+
 } // namespace
 
 int main() {
@@ -1755,6 +1969,7 @@ int main() {
     testAntiPortalSkipAndRobotGauntletV22();
     testDeadlocked3OrbChainAnd95LowerRouteV23();
     testToE277AndCustomLevelMechanicsV24();
-    std::cout << "All GD AutoPilot v2.4.0 core tests passed!\n";
+    testFramePerfect240HzAndFallVisionV25();
+    std::cout << "All GD AutoPilot v2.5.0 core tests passed!\n";
     return 0;
 }

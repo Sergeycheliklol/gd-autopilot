@@ -872,18 +872,31 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         bool robotActiveBoostReplan = (p1State.mode == PlayerMode::Robot)
             && p1State.robotBoosting
             && (m_ticksSinceReplan >= 2);
+        bool fpUrgentReplan = !m_lastPlan.survivedHorizon
+            || m_lastPlan.fallDoomed
+            || (m_lastPlan.minClearance < 4.5f);
+        bool fpCrispReplan = (m_lastPlan.precision240Hz
+            || (m_lastPlan.minClearance < 8.f)
+            || (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0 && m_lastPlan.minClearance < 16.f))
+            && (m_ticksSinceReplan >= 2);
         bool forceReplan = (m_ticksSinceReplan == 0)
             || stateTransition
             || touchingOrb
+            || fpUrgentReplan
+            || fpCrispReplan
             || waveUrgentReplan
             || shipUrgentReplan
             || ufoUrgentReplan
             || robotActiveBoostReplan;
 
-        // Adaptive cadence: relax to 60Hz ONLY when cruising cleanly at <=1x speed with >24u margin;
-        // at 2x-4x speed or near tight obstacles, keep crisp 120Hz replan precision!
-        int effectiveInterval = interval;
-        if (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 24.f
+        // Adaptive cadence:
+        // - Full 240Hz (every 4.167ms tick!) when evading frame-perfects (<4.5u), tight falls, or
+        //   no-horizon survival so a 200/240 FPS single-tick window is NEVER skipped!
+        // - Crisp 120Hz (with exact 240Hz schedule + edge-triggered replans) on solved 240Hz plans.
+        // - Relax to 60Hz ONLY when cruising cleanly at <=1x speed with >24u margin and no fall hazard!
+        int effectiveInterval = fpUrgentReplan ? 1 : interval;
+        if (!fpUrgentReplan && !m_lastPlan.precision240Hz
+            && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 24.f
             && p1State.playerSpeed <= 1.0f
             && p1State.mode != PlayerMode::Wave) {
             effectiveInterval = std::max(interval, 4);
@@ -949,10 +962,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         ++m_ticksSinceReplan;
         if (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0) {
             m_statusNote = fmt::format(
-                "AI retry #{} ({:.0f}u)",
+                "AI{} retry #{} ({:.1f}u)",
+                m_lastPlan.precision240Hz ? " 240Hz" : "",
                 m_solver.stats().currentCheckpointAttempts,
                 std::min(m_lastPlan.minClearance, 99.f)
             );
+        } else if (m_lastPlan.precision240Hz && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed) {
+            m_statusNote = fmt::format("AI 240Hz FP ({:.1f}u)", std::min(m_lastPlan.minClearance, 99.f));
+        } else if (m_lastPlan.fallDoomed) {
+            m_statusNote = "AI avoiding pit fall";
         } else {
             m_statusNote = m_lastPlan.survivedHorizon
                 ? fmt::format("AI clear ({:.0f}u)", std::min(m_lastPlan.minClearance, 99.f))
@@ -1004,19 +1022,25 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         applyButtonP2(playLayer, p2Plan.holdButton, frame);
     }
 
-    if (usePracticeSolver && !isHalfTick) {
+    if (usePracticeSolver) {
+        // Observe every applied input edge unconditionally (240Hz & half-tick / CBF exact!).
         m_solver.observeAppliedInput(frame, m_botHoldingP1);
+    }
 
-        // Place progress checkpoints when safely advancing and NOT mid-dash or escaping into open sky.
+    if (usePracticeSolver && !isHalfTick) {
+        // Place progress checkpoints when safely advancing and NOT mid-dash, escaping into sky,
+        // or plunging rapidly into an unverified pit!
         bool isSafeAir = p1State.mode == PlayerMode::Ship
             || p1State.mode == PlayerMode::Wave
             || p1State.mode == PlayerMode::UFO
             || p1State.mode == PlayerMode::Swing;
         bool escapingIntoSky = p1State.upsideDown && !p1State.hasCeiling && p1State.vy > 150.f;
+        bool plungingUnbounded = !p1State.upsideDown && !p1State.hasCeiling && !p1State.onGround && p1State.vy < -280.f;
 
         bool isStable = !p1State.isDashing
             && !escapingIntoSky
-            && (!useLiveAI || (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 2.5f))
+            && !plungingUnbounded
+            && (!useLiveAI || (m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 2.5f))
             && (p1State.onGround || isSafeAir);
 
         if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, p1State.mode, isStable, m_botHoldingP1, m_config)) {

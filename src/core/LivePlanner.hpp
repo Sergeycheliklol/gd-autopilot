@@ -33,7 +33,7 @@ public:
 
 private:
     struct BeamNode {
-        static constexpr size_t kMaxActions = 192;
+        static constexpr size_t kMaxActions = 256;
         static constexpr size_t kMaxPathPts = 56;
 
         SimState state{};
@@ -43,6 +43,7 @@ private:
         ActivatedSet dualActivated{};
         bool firstAction = false;
         bool lastAction = false;
+        bool fallDoomed = false;
         float survivedSec = 0.f;
         float minClearance = 999.f;
         float dangerExposure = 0.f;
@@ -52,8 +53,8 @@ private:
         int elevatedGroundSteps = 0;
 
         // Bit-packed actions & inline path avoid thousands of heap allocations per replan!
-        std::array<uint64_t, 3> actionBits{};
-        uint8_t actionCount = 0;
+        std::array<uint64_t, 4> actionBits{};
+        uint16_t actionCount = 0;
         std::array<Vec2, kMaxPathPts> path{};
         uint8_t pathCount = 0;
 
@@ -75,7 +76,7 @@ private:
         void exportActions(std::vector<bool>& out) const {
             out.clear();
             out.reserve(actionCount);
-            for (uint8_t i = 0; i < actionCount; ++i) {
+            for (uint16_t i = 0; i < actionCount; ++i) {
                 bool bit = ((actionBits[i >> 6] >> (i & 63)) & 1u) != 0;
                 out.push_back(bit);
             }
@@ -86,10 +87,43 @@ private:
         }
     };
 
+    struct BandInfo {
+        float playBandTopY = 1e9f;
+        float playBandBotY = -1e9f;
+        float minAheadObjX = 1e9f;
+        float maxAheadObjX = -1e9f;
+        bool hasSupportObj = false;
+        bool hasFloorHazards = false;
+        bool hasWavePortalSoon = false;
+        bool hasGlobalWarp = false;
+        bool hasMoving = false;
+        float maxObjWidth = 60.f;
+        float maxMoveMarginX = 0.f;
+    };
+
+    PlanResult runBeamPass(
+        SimState const& currentState,
+        std::span<WorldObject const> nearbyObjects,
+        std::span<DeathZone const> deathZones,
+        BotConfig const& config,
+        SimState const* dualPartner,
+        MemorySlice const* activeMemory,
+        BandInfo const& band,
+        bool useSpatialSlice,
+        bool precision240Hz
+    );
+
+    void probeBallisticFall(
+        BeamNode& node,
+        std::span<WorldObject const> nearbyObjects,
+        BandInfo const& band,
+        bool useSpatialSlice
+    ) noexcept;
+
     static float evaluateNode(
         BeamNode const& node,
         float horizonSec,
-        float playBandTopY,
+        BandInfo const& band,
         bool prevCommittedAction,
         bool hasCommittedAction,
         std::span<DeathZone const> deathZones,
@@ -101,7 +135,7 @@ private:
         std::span<WorldObject const> objects
     ) noexcept;
 
-    static int stateBucketKey(BeamNode const& node) noexcept;
+    static int stateBucketKey(BeamNode const& node, bool finePrecision) noexcept;
 
     bool m_lastDecision = false;
     bool m_hasCommittedAction = false;

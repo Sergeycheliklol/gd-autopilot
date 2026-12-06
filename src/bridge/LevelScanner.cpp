@@ -593,8 +593,12 @@ void LevelScanner::queryLookahead(
     float backMargin = m_hasReverseOrTeleport ? std::min(lookaheadDist, 450.f) : 150.f;
     float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - backMargin);
     float maxX = state.goingLeft ? (state.x + backMargin) : (state.x + lookaheadDist);
-    float minY = state.y - 750.f;
-    float maxY = state.y + 750.f;
+    // Never clip ground-floor hazards below elevated platforms (Y <= 1500), and keep a full
+    // 1050u downward fall-vision window (~2.0s free-fall) in multi-floor high-Y custom levels!
+    float minY = (state.y <= 1500.f)
+        ? std::min(kGroundFloorY - 60.f, state.y - 950.f)
+        : (state.y - 1050.f);
+    float maxY = state.y + 900.f;
     queryRange(minX, maxX, minY, maxY, isPlayer2, currentProgress, outObjects);
 }
 
@@ -610,8 +614,12 @@ void LevelScanner::queryLookaheadDual(
     float backMargin = m_hasReverseOrTeleport ? std::min(lookaheadDist, 450.f) : 150.f;
     float minX = state1.goingLeft ? (loX - lookaheadDist) : (loX - backMargin);
     float maxX = state1.goingLeft ? (hiX + backMargin) : (hiX + lookaheadDist);
-    float minY = std::min(state1.y, state2.y) - 750.f;
-    float maxY = std::max(state1.y, state2.y) + 750.f;
+    float loY = std::min(state1.y, state2.y);
+    float hiY = std::max(state1.y, state2.y);
+    float minY = (loY <= 1500.f)
+        ? std::min(kGroundFloorY - 60.f, loY - 950.f)
+        : (loY - 1050.f);
+    float maxY = hiY + 900.f;
     queryRange(minX, maxX, minY, maxY, false, currentProgress, outObjects);
 }
 

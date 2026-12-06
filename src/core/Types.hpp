@@ -228,12 +228,14 @@ struct BotConfig {
 struct PlanResult {
     bool holdButton = false;
     bool survivedHorizon = true;
+    bool fallDoomed = false;
+    bool precision240Hz = false;
     float survivedSeconds = 0.f;
     float minClearance = 999.f;
     float score = 0.f;
 
     // Planned action sequence so the engine executes crisp timings between replans.
-    // stepProgressUnits = 4 (120Hz) for Wave, 8 (60Hz) for other modes.
+    // stepProgressUnits = 2 (240Hz precision), 4 (120Hz Wave), 8 (60Hz normal).
     int stepProgressUnits = 8;
     std::vector<bool> actionSchedule;
     std::vector<Vec2> bestPath;

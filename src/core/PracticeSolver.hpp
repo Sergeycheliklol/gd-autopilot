@@ -94,6 +94,7 @@ private:
 
         int attempts = 0;
         int stagnantAttempts = 0;
+        int microProgressStreak = 0;
         int liveRecoveryUsed = 0;
         int bestTickReached = 0;
         int prevAttemptDeathTick = 0;
@@ -102,8 +103,12 @@ private:
         bool lastWasHoldingAtDeath = false;
         float lastDeathY = 0.f;
 
-        // Directional timing gradient state (follows winning shift direction instead of blind sweep).
+        // Directional 240Hz timing gradient & binary-bisection state.
+        // lastShiftTarget: 0 = shift whole interval, 1 = adjust endTick (duration), 2 = adjust startTick.
         int lastShiftDelta = 0;
+        int lastShiftTarget = 0;
+        int pendingBisectDelta = 0;
+        bool lastImproved = false;
         int gradientDir = 0;
         int gradientStep = 0;
         char const* strategyName = "Explore";
