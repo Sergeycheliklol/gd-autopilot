@@ -140,6 +140,9 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
     if (isRobot) {
         flags |= (state.robotBoosting ? 256 : 0)
             | ((state.onGround && state.holding) ? 512 : 0);
+    } else if (isUFO || isSwing) {
+        // UFO jumps & Swing flips trigger on rising edge only (holding matters, jumpBuffered does not).
+        flags |= (state.holding ? 256 : 0);
     } else if (!isShip) {
         flags |= (state.holding ? 256 : 0)
             | (state.jumpBuffered ? 512 : 0);
@@ -184,8 +187,8 @@ float LivePlanner::evaluateNode(
     //    at mode-change portals (previously Wave->Cube dropped clearance by -120 pts and caused
     //    Mini Wave to hunt frame-perfect portal-skip swag-routes!).
     float tightMargin = std::min(node.minClearance, 22.f);
-    score += tightMargin * 11.0f;
-    score -= node.dangerExposure * 90.0f;
+    score += tightMargin * 10.0f;
+    score -= node.dangerExposure * 82.0f;
 
     // 3. Per-step accumulated discipline penalties (jumps, grounded holds, mode-appropriate switches)
     //    computed in the mode active ON EACH STEP — zero retroactive penalty on portal transitions!
