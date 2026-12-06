@@ -248,16 +248,17 @@ bool AutoPilotEngine::clearMacroForCurrentLevel() {
     return true;
 }
 
-void AutoPilotEngine::onLevelEntered(PlayLayer* playLayer) {
+void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     syncConfigFromSettings();
-    m_inLevel = true;
-    m_isPlatformer = playLayer && playLayer->m_isPlatformer;
+    m_inLevel = false;
+    m_isPlatformer = level && (level->m_levelLength == 5);
     m_botUsedThisAttempt = m_config.enabled;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
     m_deathHandledThisAttempt = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
+    m_wantPlaceCheckpointAfterStep = false;
     m_currentProgress = 0;
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
@@ -275,9 +276,9 @@ void AutoPilotEngine::onLevelEntered(PlayLayer* playLayer) {
     m_scanner.clear();
     m_savedMacro.clear();
 
-    if (playLayer && playLayer->m_level) {
-        m_levelId = playLayer->m_level->m_levelID.value();
-        m_levelName = playLayer->m_level->m_levelName;
+    if (level) {
+        m_levelId = level->m_levelID.value();
+        m_levelName = level->m_levelName;
     } else {
         m_levelId = 0;
         m_levelName = "Unknown";
@@ -296,6 +297,26 @@ void AutoPilotEngine::onLevelReady(PlayLayer* playLayer) {
         "GD AutoPilot indexed '{}' (id={}): {} static, {} dynamic interactive objects",
         m_levelName, m_levelId, m_scanner.indexedStaticCount(), m_scanner.indexedDynamicCount()
     );
+
+    if (m_config.enabled) {
+        ensurePracticeModeIfNeeded(playLayer);
+    }
+}
+
+void AutoPilotEngine::onLevelInitialized(PlayLayer* playLayer) {
+    if (!playLayer) return;
+    m_inLevel = true;
+    m_isPlatformer = playLayer->m_isPlatformer;
+
+    // Fallback: if setupHasCompleted did not index yet, index now without clearing.
+    if (m_scanner.indexedStaticCount() == 0 && m_scanner.indexedDynamicCount() == 0
+        && playLayer->m_objects && playLayer->m_objects->count() > 0) {
+        m_scanner.indexLevel(playLayer);
+        log::info(
+            "GD AutoPilot fallback-indexed '{}' (id={}): {} static, {} dynamic objects",
+            m_levelName, m_levelId, m_scanner.indexedStaticCount(), m_scanner.indexedDynamicCount()
+        );
+    }
 
     if (m_config.enabled) {
         ensurePracticeModeIfNeeded(playLayer);
@@ -321,6 +342,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     if (!playLayer) return;
 
     m_deathHandledThisAttempt = false;
+    m_wantPlaceCheckpointAfterStep = false;
     m_ticksSinceReplan = 0;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
@@ -352,17 +374,21 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
         if (m_config.mode == BotMode::Replay) {
             m_savedMacro.resetReplayCursor(frame);
         } else {
-            // Synchronize recorded macro with Practice checkpoint reload:
-            // GD releases buttons on checkpoint reload, so ensure Normal Mode Replay
-            // executes the exact same release on this frame!
-            m_recordingMacro.truncateAtOrAfterTick(frame);
-            m_recordingMacro.syncCheckpointRelease(frame, static_cast<int>(PlayerButton::Jump), false);
+            // Checkpoints are placed in postUpdate (AFTER step `frame` completed),
+            // so keep events <= frame and schedule a clean release at `frame + 1`
+            // (fires on the first tick after reload, matching GD's button release!).
+            m_recordingMacro.truncateAfterTick(frame);
+            m_recordingMacro.syncCheckpointRelease(frame + 1, static_cast<int>(PlayerButton::Jump), false);
             if (playLayer->m_player1) {
+                playLayer->m_player1->releaseAllButtons();
+                playLayer->m_player1->m_jumpBuffered = false;
                 playLayer->m_player1->m_isDashing = false;
             }
             if (playLayer->m_gameState.m_isDualMode && playLayer->m_level && playLayer->m_level->m_twoPlayerMode) {
-                m_recordingMacro.syncCheckpointRelease(frame, static_cast<int>(PlayerButton::Jump), true);
+                m_recordingMacro.syncCheckpointRelease(frame + 1, static_cast<int>(PlayerButton::Jump), true);
                 if (playLayer->m_player2) {
+                    playLayer->m_player2->releaseAllButtons();
+                    playLayer->m_player2->m_jumpBuffered = false;
                     playLayer->m_player2->m_isDashing = false;
                 }
             }
@@ -382,6 +408,27 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     }
 }
 
+void AutoPilotEngine::onPostUpdate(PlayLayer* playLayer) {
+    if (!playLayer || !m_wantPlaceCheckpointAfterStep) return;
+    m_wantPlaceCheckpointAfterStep = false;
+
+    if (!m_config.enabled || m_isPlatformer || !playLayer->m_isPracticeMode) return;
+    if (!playLayer->m_player1 || playLayer->m_playerDied || playLayer->m_player1->m_isDead) return;
+    if (playLayer->m_levelEndAnimationStarted || playLayer->m_hasCompletedLevel) return;
+
+    int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
+    if (auto* cp = playLayer->markCheckpoint()) {
+        onCheckpointStored(playLayer, cp);
+        m_solver.onCheckpointPlaced(
+            frame,
+            playLayer->m_player1->m_position.x,
+            playLayer->m_player1->m_position.y,
+            m_botHoldingP1
+        );
+        m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
+    }
+}
+
 void AutoPilotEngine::onLevelQuit() {
     m_inLevel = false;
     m_isPlatformer = false;
@@ -390,6 +437,7 @@ void AutoPilotEngine::onLevelQuit() {
     m_botHoldingP2 = false;
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
+    m_wantPlaceCheckpointAfterStep = false;
     m_lastLoadedCheckpoint = nullptr;
     m_checkpointFixes.clear();
     m_scanner.clear();
@@ -525,6 +573,12 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         return;
     }
 
+    // Safety net: ensure objects are indexed even if setupHasCompleted fired unexpectedly.
+    if (m_scanner.indexedStaticCount() == 0 && m_scanner.indexedDynamicCount() == 0
+        && playLayer->m_objects && playLayer->m_objects->count() > 0) {
+        m_scanner.indexLevel(playLayer);
+    }
+
     // ---- Extract Live Player State ----
     SimState p1State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player1, m_botHoldingP1);
     m_lastPlayerMode = p1State.mode;
@@ -619,11 +673,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             && (p1State.onGround || isSafeAir);
 
         if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, isStable, m_botHoldingP1, m_config)) {
-            if (auto* cp = playLayer->markCheckpoint()) {
-                onCheckpointStored(playLayer, cp);
-                m_solver.onCheckpointPlaced(frame, p1State.x, p1State.y, m_botHoldingP1);
-                m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
-            }
+            // Defer markCheckpoint() until PlayLayer::postUpdate AFTER the full physics
+            // step finishes so m_gameState.m_currentProgress stays 100% aligned with Normal Mode!
+            m_wantPlaceCheckpointAfterStep = true;
         }
     }
 }
@@ -631,6 +683,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* player) {
     if (!m_config.enabled || !playLayer || !player || m_deathHandledThisAttempt) return;
     m_deathHandledThisAttempt = true;
+    m_wantPlaceCheckpointAfterStep = false;
 
     int deathFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     releaseBotButtons(playLayer);

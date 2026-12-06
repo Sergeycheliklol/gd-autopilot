@@ -90,11 +90,13 @@ public:
 
     [[nodiscard]] BotConfig const& config() const noexcept { return m_config; }
 
-    // PlayLayer lifecycle hooks
-    void onLevelEntered(PlayLayer* playLayer);
+    // PlayLayer lifecycle hooks (order: Entering -> Ready -> Initialized)
+    void onLevelEntering(GJGameLevel* level);
     void onLevelReady(PlayLayer* playLayer);
+    void onLevelInitialized(PlayLayer* playLayer);
     void onBeforeLevelReset(PlayLayer* playLayer);
     void onAfterLevelReset(PlayLayer* playLayer);
+    void onPostUpdate(PlayLayer* playLayer);
     void onLevelQuit();
 
     void onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp);
@@ -164,6 +166,7 @@ private:
     bool m_deathHandledThisAttempt = false;
     bool m_pendingSwitchToReplay = false;
     bool m_pendingPracticeEnable = false;
+    bool m_wantPlaceCheckpointAfterStep = false;
 
     int m_levelId = 0;
     std::string m_levelName;

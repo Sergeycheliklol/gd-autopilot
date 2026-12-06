@@ -40,11 +40,16 @@ class $modify(AutoPilotPlayLayer, PlayLayer) {
     };
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        // Initialize engine state BEFORE PlayLayer::init, because PlayLayer::init
+        // invokes setupHasCompleted() internally before returning!
+        AutoPilotEngine::get().onLevelEntering(level);
+
         if (!PlayLayer::init(level, dontCreateObjects)) {
+            AutoPilotEngine::get().onLevelQuit();
             return false;
         }
 
-        AutoPilotEngine::get().onLevelEntered(this);
+        AutoPilotEngine::get().onLevelInitialized(this);
 
         auto* hud = AutoPilotHUD::create(this);
         if (hud) {
@@ -62,6 +67,7 @@ class $modify(AutoPilotPlayLayer, PlayLayer) {
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
+        AutoPilotEngine::get().onPostUpdate(this);
         if (m_fields->m_hud) {
             m_fields->m_hud->refresh(this);
         }

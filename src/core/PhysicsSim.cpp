@@ -443,8 +443,8 @@ StepMetrics PhysicsSim::step(
                 float prevBottom = prevY - half;
                 float prevTop = prevY + half;
 
-                bool fromTop = (prevBottom >= obj.hitbox.maxY - kSnapTolerance) && (state.vy <= 15.f);
-                bool fromBottom = (prevTop <= obj.hitbox.minY + kSnapTolerance) && (state.vy >= -15.f);
+                bool fromTop = (prevBottom >= obj.hitbox.maxY - kSnapTolerance) && (state.vy <= 65.f);
+                bool fromBottom = (prevTop <= obj.hitbox.minY + kSnapTolerance) && (state.vy >= -65.f);
 
                 if (fromTop) {
                     if (!state.upsideDown || isSafeCeilingSlideMode(state.mode)) {
