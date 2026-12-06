@@ -54,10 +54,10 @@ inline int segmentStepsForMode(int depth, bool waveHighRate) noexcept {
         return 3;
     }
 
-    // Crisp near-term & mid-horizon resolution (16.7ms..33.3ms out to 0.25s ahead) so tight
-    // triple spikes, 3x Robot pillars, and portal entries ALWAYS have surviving takeoff windows.
-    if (depth <= 2) return 1;
-    if (depth <= 8) return 2;
+    // High near-term timing resolution (5.2u..10.4u) guarantees tight triple-spike windows (~17u)
+    // and 3-block Robot boost takeoffs ALWAYS have surviving branches across the lookahead horizon.
+    if (depth <= 1) return 1;
+    if (depth <= 5) return 2;
     return 3;
 }
 
@@ -492,8 +492,9 @@ PlanResult LivePlanner::plan(
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
             bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
             bool allowTap4 = parentUfoOrSwing && (steps >= 2);
-            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && (steps >= 2)
+            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && (steps >= 3)
                 && !parent.lastAction
+                && !parentRobot
                 && isGroundedJumpMode(parent.state.mode)
                 && (parent.state.onGround || orbNear);
             bool allowTap = !allowPulse4 && !allowTap4 && !allowGroundedDelayedTap && (steps >= 2)
