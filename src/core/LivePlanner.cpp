@@ -410,67 +410,94 @@ PlanResult LivePlanner::plan(
             [](BeamNode const& a, BeamNode const& b) { return a.score > b.score; }
         );
 
-        // 1. Deduplicate to the single best trajectory per state bucket (maximizes beam diversity).
-        std::vector<BeamNode> deduped;
-        deduped.reserve(nextFrontier.size());
-        std::unordered_map<int, bool> seenBuckets;
-        seenBuckets.reserve(nextFrontier.size() * 2 + 1);
-
-        for (auto& candidate : nextFrontier) {
-            int key = stateBucketKey(candidate);
-            if (seenBuckets.emplace(key, true).second) {
-                deduped.push_back(std::move(candidate));
-            }
-        }
-
-        // 2. Extreme-envelope beam pruning: keep top scoring trajectories PLUS reserve slots
-        //    for the reachable kinematic extremes (steepest dive, steepest climb, highest/lowest y,
-        //    S-curve setups, and active Robot boost) so long-horizon maneuvers are NEVER pruned!
         std::vector<BeamNode> pruned;
         pruned.reserve(static_cast<size_t>(beamWidth));
 
-        if (static_cast<int>(deduped.size()) <= beamWidth) {
-            pruned = std::move(deduped);
-        } else {
-            int const reserveSlots = std::min(8, std::max(2, beamWidth / 3));
-            int const coreCount = std::max(1, beamWidth - reserveSlots);
+        bool const useEnvelopePruning = !nextFrontier.empty()
+            && (nextFrontier.front().state.mode == PlayerMode::Ship
+                || nextFrontier.front().state.mode == PlayerMode::Robot);
 
-            for (int i = 0; i < coreCount; ++i) {
-                pruned.push_back(std::move(deduped[static_cast<size_t>(i)]));
+        if (useEnvelopePruning) {
+            // Ship & Robot have wide continuous velocity / variable-boost state spaces:
+            // deduplicate to 1 best node per bucket AND reserve extreme-envelope slots
+            // (steepest dive/climb, highest/lowest y, S-curve setups, full Robot boost)
+            // so long-horizon maneuvers are never starved by lazy/level-flight branches!
+            std::vector<BeamNode> deduped;
+            deduped.reserve(nextFrontier.size());
+            std::unordered_map<int, bool> seenBuckets;
+            seenBuckets.reserve(nextFrontier.size() * 2 + 1);
+
+            for (auto& candidate : nextFrontier) {
+                int key = stateBucketKey(candidate);
+                if (seenBuckets.emplace(key, true).second) {
+                    deduped.push_back(std::move(candidate));
+                }
             }
 
-            std::vector<bool> picked(deduped.size(), false);
-            auto pickExtreme = [&](auto&& scoreFn) {
-                if (static_cast<int>(pruned.size()) >= beamWidth) return;
-                size_t bestIdx = deduped.size();
-                float bestVal = -1e30f;
-                for (size_t i = static_cast<size_t>(coreCount); i < deduped.size(); ++i) {
-                    if (picked[i]) continue;
-                    float v = scoreFn(deduped[i]);
-                    if (v > bestVal) {
-                        bestVal = v;
-                        bestIdx = i;
+            if (static_cast<int>(deduped.size()) <= beamWidth) {
+                pruned = std::move(deduped);
+            } else {
+                int const reserveSlots = std::min(8, std::max(2, beamWidth / 3));
+                int const coreCount = std::max(1, beamWidth - reserveSlots);
+
+                for (int i = 0; i < coreCount; ++i) {
+                    pruned.push_back(std::move(deduped[static_cast<size_t>(i)]));
+                }
+
+                std::vector<bool> picked(deduped.size(), false);
+                auto pickExtreme = [&](auto&& scoreFn) {
+                    if (static_cast<int>(pruned.size()) >= beamWidth) return;
+                    size_t bestIdx = deduped.size();
+                    float bestVal = -1e30f;
+                    for (size_t i = static_cast<size_t>(coreCount); i < deduped.size(); ++i) {
+                        if (picked[i]) continue;
+                        float v = scoreFn(deduped[i]);
+                        if (v > bestVal) {
+                            bestVal = v;
+                            bestIdx = i;
+                        }
+                    }
+                    if (bestIdx < deduped.size()) {
+                        picked[bestIdx] = true;
+                        pruned.push_back(std::move(deduped[bestIdx]));
+                    }
+                };
+
+                pickExtreme([](BeamNode const& n) { return -n.state.y; });
+                pickExtreme([](BeamNode const& n) { return n.state.y; });
+                pickExtreme([](BeamNode const& n) { return -n.state.vy; });
+                pickExtreme([](BeamNode const& n) { return n.state.vy; });
+                pickExtreme([](BeamNode const& n) { return -n.state.y - 0.15f * n.state.vy; });
+                pickExtreme([](BeamNode const& n) { return n.state.y + 0.15f * n.state.vy; });
+                pickExtreme([](BeamNode const& n) { return n.state.y - 0.15f * n.state.vy; });
+                pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; });
+
+                for (size_t i = static_cast<size_t>(coreCount);
+                     i < deduped.size() && static_cast<int>(pruned.size()) < beamWidth; ++i) {
+                    if (!picked[i]) {
+                        pruned.push_back(std::move(deduped[i]));
                     }
                 }
-                if (bestIdx < deduped.size()) {
-                    picked[bestIdx] = true;
-                    pruned.push_back(std::move(deduped[bestIdx]));
+            }
+        } else {
+            // Discrete jump / Wave modes: keep up to 2 trajectories per bucket so adjacent
+            // frame takeoff timings (e.g. tight triple-spike windows) survive pruning.
+            std::unordered_map<int, int> bucketCounts;
+            for (auto& candidate : nextFrontier) {
+                if (static_cast<int>(pruned.size()) >= beamWidth) break;
+                int key = stateBucketKey(candidate);
+                int& count = bucketCounts[key];
+                if (count < 2) {
+                    ++count;
+                    pruned.push_back(std::move(candidate));
                 }
-            };
-
-            pickExtreme([](BeamNode const& n) { return -n.state.y; });
-            pickExtreme([](BeamNode const& n) { return n.state.y; });
-            pickExtreme([](BeamNode const& n) { return -n.state.vy; });
-            pickExtreme([](BeamNode const& n) { return n.state.vy; });
-            pickExtreme([](BeamNode const& n) { return -n.state.y - 0.15f * n.state.vy; });
-            pickExtreme([](BeamNode const& n) { return n.state.y + 0.15f * n.state.vy; });
-            pickExtreme([](BeamNode const& n) { return n.state.y - 0.15f * n.state.vy; });  // High + diving (S-dive!)
-            pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; }); // Low + climbing (S-climb!)
-
-            for (size_t i = static_cast<size_t>(coreCount);
-                 i < deduped.size() && static_cast<int>(pruned.size()) < beamWidth; ++i) {
-                if (!picked[i]) {
-                    pruned.push_back(std::move(deduped[i]));
+            }
+            if (static_cast<int>(pruned.size()) < beamWidth) {
+                for (auto& candidate : nextFrontier) {
+                    if (static_cast<int>(pruned.size()) >= beamWidth) break;
+                    if (!candidate.path.empty()) {
+                        pruned.push_back(std::move(candidate));
+                    }
                 }
             }
         }
