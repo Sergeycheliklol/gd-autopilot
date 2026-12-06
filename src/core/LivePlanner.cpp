@@ -54,10 +54,10 @@ inline int segmentStepsForMode(int depth, bool waveHighRate) noexcept {
         return 3;
     }
 
-    // High near-term timing resolution (5.2u..10.4u) guarantees tight triple-spike windows (~17u)
-    // ALWAYS contain multiple surviving jump branches across the entire lookahead horizon.
-    if (depth <= 1) return 1;
-    if (depth <= 5) return 2;
+    // Crisp near-term & mid-horizon resolution (16.7ms..33.3ms out to 0.25s ahead) so tight
+    // triple spikes, 3x Robot pillars, and portal entries ALWAYS have surviving takeoff windows.
+    if (depth <= 2) return 1;
+    if (depth <= 8) return 2;
     return 3;
 }
 
@@ -179,27 +179,24 @@ float LivePlanner::evaluateNode(
         score += node.survivedSec * 2000.f - (horizonSec - node.survivedSec) * 3800.f;
     }
 
-    // 2. Local hazard margin: center tightly between real slopes/walls/hazards.
-    //    Wave, Ship, UFO & Swing strongly reward staying centered inside real corridors!
-    float const marginCap = isWave ? 22.f : (isShip ? 24.f : (isUfoOrSwing ? 22.f : 18.f));
-    float const marginWeight = isWave ? 12.0f : (isShip ? 11.0f : (isUfoOrSwing ? 10.0f : 8.0f));
-    float const dangerWeight = isWave ? 95.0f : (isShip ? 90.0f : (isUfoOrSwing ? 85.0f : 65.0f));
-    float tightMargin = std::min(node.minClearance, marginCap);
-    score += tightMargin * marginWeight;
-    score -= node.dangerExposure * dangerWeight;
+    // 2. Mode-invariant hazard clearance & danger margin!
+    //    Keeping clearance weights consistent across ALL modes prevents artificial score cliffs
+    //    at mode-change portals (previously Wave->Cube dropped clearance by -120 pts and caused
+    //    Mini Wave to hunt frame-perfect portal-skip swag-routes!).
+    float tightMargin = std::min(node.minClearance, 22.f);
+    score += tightMargin * 11.0f;
+    score -= node.dangerExposure * 90.0f;
 
-    // 3. Calm, deliberate play in Cube / Robot / Ball / Spider:
-    //    - Penalize unnecessary jumps and held frames so the bot never pogo-spams on flat ground!
-    //    - Slightly reward riding safe elevated block platforms (avoids dropping into spike pits!).
-    if (isGroundedJumpMode(node.state.mode)) {
-        score -= static_cast<float>(node.jumpCount) * 34.f;
-        if (node.state.mode != PlayerMode::Robot && !node.state.isDashing) {
-            score -= static_cast<float>(node.holdSteps) * 1.4f;
-        }
-        score += static_cast<float>(std::min(node.elevatedGroundSteps, 45)) * 1.6f;
-    }
+    // 3. Per-step accumulated discipline penalties (jumps, grounded holds, mode-appropriate switches)
+    //    computed in the mode active ON EACH STEP — zero retroactive penalty on portal transitions!
+    score -= node.stepActionPenalty;
+    score += static_cast<float>(std::min(node.elevatedGroundSteps, 45)) * 1.6f;
 
-    // 4. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
+    // 4. Clean gamemode-portal entry bonus: aims straight through the center of mode portals
+    //    instead of grazing/skipping them (modest magnitude so survival & LevelMemory always win!).
+    score += std::min(node.portalBonus, 240.f);
+
+    // 5. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
     //    Keep portal-span pull mild so it never fights off-center corridors!
     if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
@@ -212,10 +209,6 @@ float LivePlanner::evaluateNode(
             score -= std::abs(node.state.vy) * 0.085f;
         }
     }
-
-    // 5. Switch penalty: light in Wave/Ship/UFO/Swing so crisp spam & double-taps stay responsive!
-    float const switchCost = isWave ? 0.25f : (isShip ? 0.55f : (isUfoOrSwing ? 0.65f : 2.2f));
-    score -= static_cast<float>(node.switches) * switchCost;
 
     // 6. Small plan continuity bonus prevents oscillation on equal-value frames.
     if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
@@ -499,14 +492,20 @@ PlanResult LivePlanner::plan(
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
             bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
             bool allowTap4 = parentUfoOrSwing && (steps >= 2);
-            bool allowTap = !allowPulse4 && !allowTap4 && (steps >= 2)
+            bool allowGroundedDelayedTap = !allowPulse4 && !allowTap4 && (steps >= 2)
+                && !parent.lastAction
+                && isGroundedJumpMode(parent.state.mode)
+                && (parent.state.onGround || orbNear);
+            bool allowTap = !allowPulse4 && !allowTap4 && !allowGroundedDelayedTap && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
                     || orbNear);
 
             int const numActions = allowPulse4
                 ? 4
-                : (allowTap4 ? ((steps == 2 && parent.lastAction) ? 3 : 4) : (allowTap ? 3 : 2));
+                : (allowTap4
+                    ? ((steps == 2 && parent.lastAction) ? 3 : 4)
+                    : (allowGroundedDelayedTap ? 4 : (allowTap ? 3 : 2)));
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
@@ -542,6 +541,13 @@ PlanResult LivePlanner::plan(
                                 else                     input = (s == 2);
                             }
                         }
+                    } else if (allowGroundedDelayedTap) {
+                        // Grounded/orb Cube/Robot/Ball/Spider 4-action set:
+                        // 0: F..F, 1: T..T (hold/boost), 2: T,F.. (immediate tap), 3: F,T,F (delayed tap!)
+                        if (actionIdx == 0)      input = false;
+                        else if (actionIdx == 1) input = true;
+                        else if (actionIdx == 2) input = (s == 0);
+                        else                     input = (s == 1);
                     } else if (actionIdx == 0) {
                         input = false;
                     } else if (actionIdx == 1) {
@@ -558,14 +564,21 @@ PlanResult LivePlanner::plan(
                         }
                     }
 
+                    PlayerMode const stepMode = child.state.mode;
                     if (depth == 0 && s == 0) {
                         child.firstAction = input;
                     }
                     if (input != child.lastAction) {
-                        child.switches++;
+                        float stepSwCost = (stepMode == PlayerMode::Wave)
+                            ? 0.25f
+                            : ((stepMode == PlayerMode::Ship)
+                                ? 0.55f
+                                : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing) ? 0.65f : 2.0f));
+                        child.stepActionPenalty += stepSwCost;
                     }
-                    if (input) {
-                        child.holdSteps++;
+                    if (input && isGroundedJumpMode(stepMode)
+                        && stepMode != PlayerMode::Robot && !child.state.isDashing) {
+                        child.stepActionPenalty += waveHighRate ? 0.7f : 1.4f;
                     }
                     child.lastAction = input;
                     child.pushAction(input);
@@ -612,8 +625,13 @@ PlanResult LivePlanner::plan(
                         child.hasDual = false;
                     }
 
-                    if (m.jumped) {
-                        child.jumpCount++;
+                    if (m.jumped && isGroundedJumpMode(stepMode)) {
+                        child.stepActionPenalty += 34.f;
+                    }
+                    if (m.hitGamemodePortal) {
+                        // Reward cleanly passing near the vertical center of gamemode portals
+                        // so Mini Wave / Ship never hunts frame-perfect portal-skip swag-routes!
+                        child.portalBonus += 115.f - std::min(m.portalCenterError, 45.f) * 1.2f;
                     }
                     if (child.state.onGround && !child.state.upsideDown
                         && child.state.y > child.state.floorY + PhysicsSim::outerHalfSize(child.state) + 12.f) {
@@ -623,7 +641,10 @@ PlanResult LivePlanner::plan(
                     if (stepClearance < child.minClearance) {
                         child.minClearance = stepClearance;
                     }
-                    float const dangerRange = (parentWave || parentShip || parentUfoOrSwing) ? 24.f : 18.f;
+                    float const dangerRange = (stepMode == PlayerMode::Wave
+                        || stepMode == PlayerMode::Ship
+                        || stepMode == PlayerMode::UFO
+                        || stepMode == PlayerMode::Swing) ? 24.f : 18.f;
                     if (stepClearance < dangerRange) {
                         float ratio = 1.f - (stepClearance / dangerRange);
                         child.dangerExposure += ratio * ratio * (waveHighRate ? 0.5f : 1.0f);

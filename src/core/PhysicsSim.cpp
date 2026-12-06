@@ -1055,11 +1055,26 @@ StepMetrics PhysicsSim::step(
                     state.goingLeft = !state.goingLeft;
                 }
 
+                PlayerMode const prevMode = state.mode;
+                bool const wasWave = (prevMode == PlayerMode::Wave);
+                bool const wasMini = state.mini;
+                auto applyWaveExitDamping = [&]() {
+                    if (wasWave) {
+                        // Exact GD PlayerObject::toggleDartMode(false):
+                        // In GD, Wave m_yVelocity = ±(playerSpeed * 5.77) regardless of mini size
+                        // (mini only doubles dy/dt), and toggleDartMode(false) halves m_yVelocity!
+                        // Converting our stored Wave vy back to GD's real exit velocity prevents
+                        // Mini Wave -> Cube portals from falsely launching the Cube at ±936 u/s!
+                        state.vy *= wasMini ? 0.22f : 0.44f;
+                    }
+                };
+
                 auto setBoundedMode = [&](PlayerMode m, float spanHeight) {
                     // Exact GD toggleFlyMode / toggleDartMode / toggleRollMode / toggleBirdMode:
                     // switching into a bounded vehicle halves vertical velocity (m_yVelocity *= 0.5),
                     // critical for clean Mini-Wave -> Ship transitions (Deadlocked 69%/79%)!
                     if (state.mode != m) {
+                        applyWaveExitDamping();
                         state.vy *= 0.5f;
                     }
                     state.mode = m;
@@ -1072,12 +1087,14 @@ StepMetrics PhysicsSim::step(
 
                 switch (obj.kind) {
                     case ObjectKind::PortalCube:
+                        if (state.mode != PlayerMode::Cube) applyWaveExitDamping();
                         state.mode = PlayerMode::Cube;
                         state.hasCeiling = false;
                         state.floorY = kGroundFloorY;
                         state.ceilingY = 3000.f;
                         break;
                     case ObjectKind::PortalRobot:
+                        if (state.mode != PlayerMode::Robot) applyWaveExitDamping();
                         state.mode = PlayerMode::Robot;
                         state.hasCeiling = false;
                         state.floorY = kGroundFloorY;
@@ -1170,6 +1187,10 @@ StepMetrics PhysicsSim::step(
                         break;
                     default:
                         break;
+                }
+                if (state.mode != prevMode) {
+                    metrics.hitGamemodePortal = true;
+                    metrics.portalCenterError = std::abs(state.y - obj.hitbox.centerY());
                 }
                 break;
             }

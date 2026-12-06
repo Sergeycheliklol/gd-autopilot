@@ -842,7 +842,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     if (solverOverride.has_value()) {
         desiredHoldP1 = *solverOverride;
         m_ticksSinceReplan = 0; // Immediately replan on handoff back to Live AI
-        m_statusNote = "Solver exploring timing variation";
+        m_statusNote = fmt::format("Solver: {}", m_solver.activeStrategyName());
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
         bool isOnePlayerDual = playLayer->m_gameState.m_isDualMode
@@ -875,10 +875,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || ufoUrgentReplan
             || robotActiveBoostReplan;
 
-        // Adaptive cadence: when cruising safely with ample clearance, follow the precomputed
-        // 60Hz actionSchedule and replan every 4 ticks (60Hz) instead of 120Hz to save ~50% CPU!
+        // Adaptive cadence: relax to 60Hz ONLY when cruising cleanly at <=1x speed with >24u margin;
+        // at 2x-4x speed or near tight obstacles, keep crisp 120Hz replan precision!
         int effectiveInterval = interval;
-        if (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 16.f
+        if (m_lastPlan.survivedHorizon && m_lastPlan.minClearance > 24.f
+            && p1State.playerSpeed <= 1.0f
             && p1State.mode != PlayerMode::Wave) {
             effectiveInterval = std::max(interval, 4);
         }
@@ -931,14 +932,27 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / stepUnits));
         if (schedIdx < m_lastPlan.actionSchedule.size()) {
             desiredHoldP1 = m_lastPlan.actionSchedule[schedIdx];
+            // Trigger fresh replan right before a planned button edge so jumps/clicks fire on exact state!
+            if (schedIdx + 1 < m_lastPlan.actionSchedule.size()
+                && m_lastPlan.actionSchedule[schedIdx + 1] != desiredHoldP1) {
+                m_ticksSinceReplan = std::max(m_ticksSinceReplan, effectiveInterval - 1);
+            }
         } else {
             desiredHoldP1 = m_lastPlan.holdButton;
         }
 
         ++m_ticksSinceReplan;
-        m_statusNote = m_lastPlan.survivedHorizon
-            ? fmt::format("AI clear ({:.0f}u)", std::min(m_lastPlan.minClearance, 99.f))
-            : "AI evading tight obstacle";
+        if (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0) {
+            m_statusNote = fmt::format(
+                "AI retry #{} ({:.0f}u)",
+                m_solver.stats().currentCheckpointAttempts,
+                std::min(m_lastPlan.minClearance, 99.f)
+            );
+        } else {
+            m_statusNote = m_lastPlan.survivedHorizon
+                ? fmt::format("AI clear ({:.0f}u)", std::min(m_lastPlan.minClearance, 99.f))
+                : "AI evading tight obstacle";
+        }
     } else {
         desiredHoldP1 = false;
         m_statusNote = "Practice Solver probing";

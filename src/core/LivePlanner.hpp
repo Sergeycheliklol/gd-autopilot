@@ -46,10 +46,9 @@ private:
         float survivedSec = 0.f;
         float minClearance = 999.f;
         float dangerExposure = 0.f;
+        float stepActionPenalty = 0.f;
+        float portalBonus = 0.f;
         float score = 0.f;
-        int switches = 0;
-        int jumpCount = 0;
-        int holdSteps = 0;
         int elevatedGroundSteps = 0;
 
         // Bit-packed actions & inline path avoid thousands of heap allocations per replan!

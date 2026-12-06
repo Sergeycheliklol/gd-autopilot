@@ -76,9 +76,15 @@ public:
     [[nodiscard]] std::vector<DeathZone> const& deathZones() const noexcept { return m_deathZones; }
     [[nodiscard]] BacktrackMemoryInfo const& lastBacktrackInfo() const noexcept { return m_lastBacktrackInfo; }
     [[nodiscard]] std::vector<Vec2> const& lastSafeSegment() const noexcept { return m_lastSafeSegment; }
+    [[nodiscard]] char const* activeStrategyName() const noexcept;
     [[nodiscard]] SolverStats stats() const noexcept;
 
 private:
+    struct EliteGenome {
+        int bestTick = 0;
+        std::vector<HoldInterval> intervals;
+    };
+
     struct CheckpointNode {
         int tick = 0;
         float x = 0.f;
@@ -88,11 +94,21 @@ private:
 
         int attempts = 0;
         int stagnantAttempts = 0;
+        int liveRecoveryUsed = 0;
         int bestTickReached = 0;
+        int prevAttemptDeathTick = 0;
         float bestXReached = 0.f;
         PlayerMode lastDeathMode = PlayerMode::Cube;
+        bool lastWasHoldingAtDeath = false;
+
+        // Directional timing gradient state (follows winning shift direction instead of blind sweep).
+        int lastShiftDelta = 0;
+        int gradientDir = 0;
+        int gradientStep = 0;
+        char const* strategyName = "Explore";
 
         std::vector<HoldInterval> bestGenome;
+        std::vector<EliteGenome> elites;
         std::vector<HoldInterval> activeTrial;
         std::vector<Vec2> entryBreadcrumbs;
         int trialEndTick = -1;
@@ -101,6 +117,8 @@ private:
     void beginAttemptFromTop();
     void finalizeCurrentAttemptIntervals(int endTick);
     void buildNextTrial(CheckpointNode& node, int lastDeathTick);
+    static void recordElite(CheckpointNode& node, int deathTick, std::vector<HoldInterval> const& genome);
+    static int genomeDistance(std::vector<HoldInterval> const& a, std::vector<HoldInterval> const& b) noexcept;
     static void normalizeIntervals(std::vector<HoldInterval>& intervals, int minTick);
     static void invertWindow(std::vector<HoldInterval>& intervals, int winStart, int winEnd);
     static bool isHoldingInIntervals(std::vector<HoldInterval> const& intervals, int tick) noexcept;

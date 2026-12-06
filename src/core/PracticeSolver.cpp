@@ -287,6 +287,7 @@ SolverAction PracticeSolver::onPlayerDeath(
     auto& top = m_stack.back();
     ++top.attempts;
     top.lastDeathMode = modeAtDeath;
+    top.lastWasHoldingAtDeath = wasHoldingAtDeath;
 
     if (deathProgress > m_bestTickOverall) {
         m_bestTickOverall = deathProgress;
@@ -295,21 +296,45 @@ SolverAction PracticeSolver::onPlayerDeath(
         m_bestXOverall = deathX;
     }
 
-    // Hill-climbing acceptance: only adopt a genome that meaningfully cleared past our best
-    // (+24 progress units = 50ms / 15.6u) so micro-jitter on the same spike doesn't reset the sweep!
-    if (deathProgress > top.bestTickReached + 24 || top.bestTickReached <= top.tick) {
+    std::vector<HoldInterval> normalizedAttempt = m_currentAttemptIntervals;
+    normalizeIntervals(normalizedAttempt, top.tick);
+    recordElite(top, deathProgress, normalizedAttempt);
+
+    // Directional gradient learning: if our last timing shift improved survival even slightly
+    // (+4 ticks = ~8ms), remember the winning direction so we immediately step further along it!
+    if (top.lastShiftDelta != 0 && top.prevAttemptDeathTick > top.tick) {
+        if (deathProgress > top.prevAttemptDeathTick + 4) {
+            top.gradientDir = (top.lastShiftDelta < 0) ? -1 : 1;
+        } else {
+            top.gradientDir = 0;
+            top.gradientStep = 0;
+        }
+    }
+
+    bool const wasLiveAttempt = (top.trialEndTick < top.tick);
+    bool const firstOrProgress = (deathProgress > top.bestTickReached + 12 || top.bestTickReached <= top.tick);
+    if (firstOrProgress) {
+        int const prevBest = top.bestTickReached;
         top.bestTickReached = std::max(top.bestTickReached, deathProgress);
         top.bestXReached = std::max(top.bestXReached, deathX);
-        top.bestGenome = m_currentAttemptIntervals;
-        normalizeIntervals(top.bestGenome, top.tick);
+        top.bestGenome = std::move(normalizedAttempt);
         top.stagnantAttempts = 0;
+        // Grant fresh Live AI recovery when Live AI itself advanced or Solver broke cleanly
+        // past the obstacle (>= 0.20s further), without interrupting Solver mid-sequence!
+        if (wasLiveAttempt || (prevBest > top.tick && deathProgress >= prevBest + 96)) {
+            top.liveRecoveryUsed = 0;
+        }
     } else {
         ++top.stagnantAttempts;
     }
+    top.prevAttemptDeathTick = deathProgress;
 
-    // Fast dead-checkpoint backtracking if stuck or dying immediately after spawn.
+    // Fast dead-checkpoint backtracking if stuck or dying almost immediately after spawn.
     int maxBeforeBacktrack = std::max(4, config.maxAttemptsPerCheckpoint);
-    bool diedImmediately = (deathProgress - top.tick < 48) && (top.stagnantAttempts >= 3);
+    if (top.bestTickReached - top.tick > 360) {
+        maxBeforeBacktrack += 4; // Extra patience when deep into a hard conquered segment.
+    }
+    bool diedImmediately = (deathProgress - top.tick < 36) && (top.stagnantAttempts >= 2);
 
     if (!top.isRoot && (top.stagnantAttempts >= maxBeforeBacktrack || diedImmediately)) {
         m_blacklistedCheckpointX.push_back(top.x);
@@ -336,19 +361,45 @@ SolverAction PracticeSolver::onPlayerDeath(
             auto& parent = m_stack.back();
             ++parent.stagnantAttempts;
             parent.lastDeathMode = modeAtDeath;
+            parent.gradientDir = 0;
+            parent.gradientStep = 0;
+            parent.lastShiftDelta = 0;
             if (config.mode == BotMode::Hybrid) {
                 // Hand control straight back to LivePlanner + newly updated LevelMemory on respawn
                 // so the AI immediately takes the alternate fork instead of replaying the doomed genome!
                 if (parent.bestXReached >= doomedX - 30.f) {
                     parent.bestGenome.clear();
+                    parent.elites.clear();
                 }
+                parent.liveRecoveryUsed = 0;
                 parent.activeTrial.clear();
                 parent.trialEndTick = -1;
+                parent.strategyName = "AI fork retry";
             } else {
                 buildNextTrial(parent, deathProgress);
             }
         }
         return SolverAction::BacktrackPopCheckpoint;
+    }
+
+    // Smart Hybrid Handoff:
+    // Let Live AI self-correct first (up to 2 retries armed with the new DeathZone + LevelMemory
+    // / trap-orb memory) before engaging PracticeSolver, AND periodically give Live AI a fresh
+    // global retry once DeathZone pressure escalates!
+    bool const allowLiveRetry = (config.mode == BotMode::Hybrid)
+        && (deathProgress - top.tick >= 48)
+        && (top.liveRecoveryUsed < 2
+            || (top.stagnantAttempts >= 6 && (top.stagnantAttempts % 5 == 1)));
+
+    if (allowLiveRetry) {
+        if (top.liveRecoveryUsed < 2) {
+            ++top.liveRecoveryUsed;
+        }
+        top.lastShiftDelta = 0;
+        top.activeTrial.clear();
+        top.trialEndTick = -1;
+        top.strategyName = "AI self-correct";
+        return SolverAction::None;
     }
 
     buildNextTrial(top, deathProgress);
@@ -372,6 +423,58 @@ void PracticeSolver::beginAttemptFromTop() {
     m_currentHoldStart = activeCheckpointTick();
 }
 
+int PracticeSolver::genomeDistance(
+    std::vector<HoldInterval> const& a,
+    std::vector<HoldInterval> const& b
+) noexcept {
+    int dist = std::abs(static_cast<int>(a.size()) - static_cast<int>(b.size())) * 40;
+    size_t n = std::min(a.size(), b.size());
+    size_t start = (n > 4) ? (n - 4) : 0;
+    for (size_t i = start; i < n; ++i) {
+        dist += std::abs(a[i].startTick - b[i].startTick)
+              + std::abs(a[i].endTick - b[i].endTick);
+    }
+    return dist;
+}
+
+void PracticeSolver::recordElite(
+    CheckpointNode& node,
+    int deathTick,
+    std::vector<HoldInterval> const& genome
+) {
+    if (deathTick <= node.tick) return;
+    for (auto& e : node.elites) {
+        if (genomeDistance(e.intervals, genome) < 24) {
+            if (deathTick > e.bestTick) {
+                e.bestTick = deathTick;
+                e.intervals = genome;
+            }
+            std::sort(
+                node.elites.begin(), node.elites.end(),
+                [](EliteGenome const& lhs, EliteGenome const& rhs) {
+                    return lhs.bestTick > rhs.bestTick;
+                }
+            );
+            return;
+        }
+    }
+
+    if (node.elites.size() < 3) {
+        node.elites.push_back(EliteGenome{ deathTick, genome });
+    } else if (deathTick > node.elites.back().bestTick) {
+        node.elites.back() = EliteGenome{ deathTick, genome };
+    } else {
+        return;
+    }
+
+    std::sort(
+        node.elites.begin(), node.elites.end(),
+        [](EliteGenome const& lhs, EliteGenome const& rhs) {
+            return lhs.bestTick > rhs.bestTick;
+        }
+    );
+}
+
 void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     int anchorTick = std::max(node.bestTickReached, lastDeathTick);
     if (anchorTick <= node.tick) {
@@ -380,9 +483,14 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
 
     std::vector<HoldInterval> trial = node.bestGenome;
     int k = node.stagnantAttempts;
-    bool isWaveMode = (node.lastDeathMode == PlayerMode::Wave);
-    bool isFlightMode = (node.lastDeathMode == PlayerMode::Ship
-        || node.lastDeathMode == PlayerMode::Swing);
+    PlayerMode const mode = node.lastDeathMode;
+    bool const isWaveMode = (mode == PlayerMode::Wave);
+    bool const isShipMode = (mode == PlayerMode::Ship);
+    bool const isSwingMode = (mode == PlayerMode::Swing);
+    bool const isUfoMode = (mode == PlayerMode::UFO);
+    bool const isFlipMode = (mode == PlayerMode::Ball || mode == PlayerMode::Spider);
+    bool const isRobotMode = (mode == PlayerMode::Robot);
+    node.lastShiftDelta = 0;
 
     auto clearWindow = [](std::vector<HoldInterval>& ivs, int ws, int we) {
         if (we <= ws) return;
@@ -399,18 +507,37 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         ivs = std::move(out);
     };
 
-    // Find last hold interval near the death window (~0.9s = 432 progress units).
+    // Find last hold interval near the death window (~0.95s = 456 progress units).
     int lastIdx = -1;
     for (int i = static_cast<int>(trial.size()) - 1; i >= 0; --i) {
-        if (trial[i].startTick <= anchorTick && anchorTick - trial[i].endTick <= 432) {
+        if (trial[i].startTick <= anchorTick && anchorTick - trial[i].endTick <= 456) {
             lastIdx = i;
             break;
         }
     }
 
+    // Phase 0: Directional Gradient Follow — if our previous timing shift moved us further past
+    // the obstacle, step aggressively in that exact direction before trying opposite shifts!
+    if (node.gradientDir != 0 && lastIdx >= 0 && std::abs(node.gradientStep) < 72
+        && !isWaveMode && !isShipMode) {
+        int step = node.gradientDir * 10;
+        node.gradientStep += step;
+        trial[lastIdx].startTick += node.gradientStep;
+        trial[lastIdx].endTick += node.gradientStep;
+        node.lastShiftDelta = step;
+        node.strategyName = "Gradient tune";
+        normalizeIntervals(trial, node.tick);
+        node.activeTrial = std::move(trial);
+        node.trialEndTick = anchorTick + 48;
+        return;
+    }
+
+    // Offset k relative to when Solver actually started so Phase A covers all cases cleanly!
+    int const sk = std::max(0, k - node.liveRecoveryUsed);
+
     // Gamemode-aware Phase A sweeps (scaled to m_currentProgress: 480 units/sec).
-    if (isWaveMode && k <= 10) {
-        // High-precision 3x Wave & Mini Wave sweeps (crisp 12..32 unit spam + tight bend pivots).
+    if (isWaveMode && sk <= 11) {
+        node.strategyName = "Wave sweep";
         auto applyZigZag = [&](int ws, int we, int period, int phase) {
             clearWindow(trial, ws, we);
             int halfP = std::max(4, period / 2);
@@ -418,130 +545,272 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 trial.push_back({ t, std::min(we, t + halfP) });
             }
         };
-        switch (k) {
+        switch (sk) {
             case 0:
-                invertWindow(trial, std::max(node.tick, anchorTick - 36), anchorTick + 12);
+                invertWindow(trial, std::max(node.tick, anchorTick - 28), anchorTick + 8);
                 break;
             case 1:
-                invertWindow(trial, std::max(node.tick, anchorTick - 64), anchorTick + 12);
+                invertWindow(trial, std::max(node.tick, anchorTick - 56), anchorTick + 10);
                 break;
             case 2:
-                invertWindow(trial, std::max(node.tick, anchorTick - 104), std::max(node.tick, anchorTick - 24));
+                invertWindow(trial, std::max(node.tick, anchorTick - 96), std::max(node.tick, anchorTick - 20));
                 break;
             case 3:
-                applyZigZag(std::max(node.tick, anchorTick - 140), anchorTick + 8, 20, 0);
+                applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 0);
                 break;
             case 4:
-                applyZigZag(std::max(node.tick, anchorTick - 140), anchorTick + 8, 20, 10);
+                applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 16, 8);
                 break;
             case 5:
                 applyZigZag(std::max(node.tick, anchorTick - 120), anchorTick + 8, 12, 0);
                 break;
             case 6:
-                applyZigZag(std::max(node.tick, anchorTick - 180), anchorTick + 8, 32, 0);
+                applyZigZag(std::max(node.tick, anchorTick - 168), anchorTick + 8, 24, 0);
                 break;
             case 7:
-                trial.push_back({ std::max(node.tick, anchorTick - 112), anchorTick + 16 });
+                trial.push_back({ std::max(node.tick, anchorTick - 108), anchorTick + 14 });
                 break;
             case 8:
-                clearWindow(trial, std::max(node.tick, anchorTick - 112), anchorTick + 16);
+                clearWindow(trial, std::max(node.tick, anchorTick - 108), anchorTick + 14);
                 break;
             case 9:
-                invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 12);
+                invertWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 10);
                 break;
             case 10:
-                invertWindow(trial, std::max(node.tick, anchorTick - 216), std::max(node.tick, anchorTick - 56));
+                invertWindow(trial, std::max(node.tick, anchorTick - 220), std::max(node.tick, anchorTick - 56));
+                break;
+            case 11:
+                applyZigZag(std::max(node.tick, anchorTick - 200), anchorTick + 8, 32, 0);
                 break;
             default:
                 break;
         }
-    } else if (isFlightMode && k <= 8) {
-        switch (k) {
-            case 0:
-                invertWindow(trial, std::max(node.tick, anchorTick - 96), anchorTick + 16);
-                break;
-            case 1:
-                invertWindow(trial, std::max(node.tick, anchorTick - 168), anchorTick + 16);
-                break;
-            case 2:
-                invertWindow(trial, std::max(node.tick, anchorTick - 240), std::max(node.tick, anchorTick - 64));
-                break;
-            case 3:
-                // Tight straight-fly pulses (28 units = 58ms period) before death
-                clearWindow(trial, std::max(node.tick, anchorTick - 196), anchorTick);
-                for (int t = std::max(node.tick, anchorTick - 196); t < anchorTick; t += 28) {
-                    trial.push_back({ t, t + 14 });
-                }
-                break;
-            case 4:
-                // Opposite-phase tight straight-fly pulses
-                clearWindow(trial, std::max(node.tick, anchorTick - 196), anchorTick);
-                for (int t = std::max(node.tick, anchorTick - 182); t < anchorTick; t += 28) {
-                    trial.push_back({ t, t + 14 });
-                }
-                break;
-            case 5:
-                // Medium straight-fly pulses (48 units = 100ms period)
-                clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
-                for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 48) {
-                    trial.push_back({ t, t + 24 });
-                }
-                break;
-            case 6:
-                // Hold full climb before death
-                trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 24 });
-                break;
-            case 7:
-                // Full drop before death
-                clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 24);
-                break;
-            case 8:
-                // Early entry correction
-                invertWindow(trial, std::max(node.tick, anchorTick - 320), std::max(node.tick, anchorTick - 120));
-                break;
-            default:
-                break;
+    } else if ((isShipMode || isSwingMode) && sk <= 9) {
+        node.strategyName = isSwingMode ? "Swing sweep" : "Ship sweep";
+        if (isSwingMode && sk >= 3 && sk <= 6) {
+            // Crisp Swing flip pulses (single flip or double flip before death).
+            int lead = (sk == 3) ? 44 : ((sk == 4) ? 88 : ((sk == 5) ? 136 : 168));
+            int s = std::max(node.tick, anchorTick - lead);
+            clearWindow(trial, s, anchorTick + 12);
+            trial.push_back({ s, s + 14 });
+            if (sk == 6) {
+                int s2 = std::min(anchorTick - 20, s + 76);
+                if (s2 > s + 24) trial.push_back({ s2, s2 + 14 });
+            }
+        } else {
+            switch (sk) {
+                case 0:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
+                    break;
+                case 1:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 148), anchorTick + 14);
+                    break;
+                case 2:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 228), std::max(node.tick, anchorTick - 56));
+                    break;
+                case 3:
+                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                    for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 24) {
+                        trial.push_back({ t, t + 12 });
+                    }
+                    break;
+                case 4:
+                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                    for (int t = std::max(node.tick, anchorTick - 180); t < anchorTick; t += 24) {
+                        trial.push_back({ t, t + 12 });
+                    }
+                    break;
+                case 5:
+                    clearWindow(trial, std::max(node.tick, anchorTick - 192), anchorTick);
+                    for (int t = std::max(node.tick, anchorTick - 192); t < anchorTick; t += 40) {
+                        trial.push_back({ t, t + 20 });
+                    }
+                    break;
+                case 6:
+                    trial.push_back({ std::max(node.tick, anchorTick - 216), anchorTick + 20 });
+                    break;
+                case 7:
+                    clearWindow(trial, std::max(node.tick, anchorTick - 216), anchorTick + 20);
+                    break;
+                case 8:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 310), std::max(node.tick, anchorTick - 110));
+                    break;
+                case 9:
+                    invertWindow(trial, std::max(node.tick, anchorTick - 400), std::max(node.tick, anchorTick - 180));
+                    break;
+                default:
+                    break;
+            }
         }
-    } else if (lastIdx >= 0 && k <= 12) {
-        // Fine-to-coarse bidirectional timing sweep: ±8, ±16, ±26, ±40, ±56 progress units
-        // (±17ms..±117ms) guaranteed to hit even a tight 26-unit triple-spike window!
+    } else if (isUfoMode && sk <= 10) {
+        node.strategyName = "UFO tap sweep";
+        auto shiftLast = [&](int d) {
+            if (lastIdx >= 0) {
+                trial[lastIdx].startTick += d;
+                trial[lastIdx].endTick = trial[lastIdx].startTick + 14;
+                node.lastShiftDelta = d;
+            }
+        };
+        auto insertTap = [&](int lead) {
+            int s = std::max(node.tick, anchorTick - lead);
+            clearWindow(trial, std::max(node.tick, s - 8), s + 22);
+            trial.push_back({ s, s + 14 });
+        };
+        if (node.lastWasHoldingAtDeath && sk == 0 && lastIdx >= 0) {
+            // Bonked ceiling while tapping: suppress last tap first!
+            trial.erase(trial.begin() + lastIdx);
+        } else {
+            switch (sk) {
+                case 0: insertTap(48); break;
+                case 1: insertTap(88); break;
+                case 2: if (lastIdx >= 0) shiftLast(-12); else insertTap(128); break;
+                case 3: if (lastIdx >= 0) shiftLast(+12); else insertTap(168); break;
+                case 4: // Rapid 3x UFO double-tap climb!
+                    clearWindow(trial, std::max(node.tick, anchorTick - 132), anchorTick + 8);
+                    trial.push_back({ std::max(node.tick, anchorTick - 112), std::max(node.tick, anchorTick - 98) });
+                    trial.push_back({ std::max(node.tick, anchorTick - 68),  std::max(node.tick, anchorTick - 54) });
+                    break;
+                case 5: // Earlier 3x UFO double-tap!
+                    clearWindow(trial, std::max(node.tick, anchorTick - 180), std::max(node.tick, anchorTick - 40));
+                    trial.push_back({ std::max(node.tick, anchorTick - 160), std::max(node.tick, anchorTick - 146) });
+                    trial.push_back({ std::max(node.tick, anchorTick - 108), std::max(node.tick, anchorTick - 94) });
+                    break;
+                case 6: if (lastIdx >= 0) trial.erase(trial.begin() + lastIdx); else insertTap(32); break;
+                case 7: if (lastIdx >= 0) shiftLast(-26); else insertTap(68); break;
+                case 8: if (lastIdx >= 0) shiftLast(+26); else insertTap(108); break;
+                case 9: insertTap(152); break;
+                case 10: if (lastIdx >= 0) shiftLast(-42); else insertTap(200); break;
+                default: break;
+            }
+        }
+    } else if (isFlipMode && sk <= 10) {
+        node.strategyName = (mode == PlayerMode::Ball) ? "Ball flip" : "Spider flip";
+        auto insertFlip = [&](int lead) {
+            int s = std::max(node.tick, anchorTick - lead);
+            clearWindow(trial, std::max(node.tick, s - 8), s + 24);
+            trial.push_back({ s, s + 16 });
+        };
+        if (lastIdx >= 0) {
+            auto& iv = trial[lastIdx];
+            switch (sk) {
+                case 0: iv.startTick -= 8;  iv.endTick = iv.startTick + 16; node.lastShiftDelta = -8;  break;
+                case 1: iv.startTick += 8;  iv.endTick = iv.startTick + 16; node.lastShiftDelta = +8;  break;
+                case 2: iv.startTick -= 18; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -18; break;
+                case 3: iv.startTick += 18; iv.endTick = iv.startTick + 16; node.lastShiftDelta = +18; break;
+                case 4: trial.erase(trial.begin() + lastIdx); break; // Suppress premature flip
+                case 5: insertFlip(52); break;
+                case 6: iv.startTick -= 32; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -32; break;
+                case 7: iv.startTick += 32; iv.endTick = iv.startTick + 16; node.lastShiftDelta = +32; break;
+                case 8: // Double-flip recovery
+                    clearWindow(trial, std::max(node.tick, anchorTick - 156), anchorTick + 8);
+                    trial.push_back({ std::max(node.tick, anchorTick - 140), std::max(node.tick, anchorTick - 124) });
+                    trial.push_back({ std::max(node.tick, anchorTick - 64),  std::max(node.tick, anchorTick - 48) });
+                    break;
+                case 9: iv.startTick -= 48; iv.endTick = iv.startTick + 16; node.lastShiftDelta = -48; break;
+                case 10: insertFlip(108); break;
+                default: break;
+            }
+        } else {
+            static constexpr int kFlipLeads[] = { 36, 64, 96, 132, 172, 216, 48, 80, 116, 152, 196 };
+            insertFlip(kFlipLeads[sk % 11]);
+        }
+    } else if (isRobotMode && sk <= 11) {
+        node.strategyName = "Robot boost";
+        if (lastIdx >= 0) {
+            auto& iv = trial[lastIdx];
+            // Diagnose whether we over-boosted (holding at death) vs under-boosted!
+            if (sk == 0) {
+                iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 20 : 140);
+            } else if (sk == 1) {
+                iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 64 : 84);
+            } else {
+                switch (sk) {
+                    case 2:  iv.startTick -= 10; iv.endTick -= 10; node.lastShiftDelta = -10; break;
+                    case 3:  iv.startTick += 10; iv.endTick += 10; node.lastShiftDelta = +10; break;
+                    case 4:  iv.startTick -= 16; iv.endTick = iv.startTick + 140; node.lastShiftDelta = -16; break;
+                    case 5:  iv.startTick -= 12; iv.endTick = iv.startTick + 20;  node.lastShiftDelta = -12; break;
+                    case 6:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
+                    case 7:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
+                    case 8:  trial.erase(trial.begin() + lastIdx); break;
+                    case 9:  iv.startTick -= 40; iv.endTick = iv.startTick + 136; node.lastShiftDelta = -40; break;
+                    case 10: iv.startTick += 40; iv.endTick = iv.startTick + 72;  node.lastShiftDelta = +40; break;
+                    case 11: iv.endTick = iv.startTick + 104; break;
+                    default: break;
+                }
+            }
+        } else {
+            static constexpr int kLeadRob[] = { 36, 60, 84, 112, 144, 180, 216, 48, 72, 100, 132, 168 };
+            static constexpr int kDurRob[]  = { 136, 136, 72, 136, 20, 136, 72, 20, 104, 136, 64, 136 };
+            int start = std::max(node.tick, anchorTick - kLeadRob[sk % 12]);
+            trial.push_back({ start, start + kDurRob[sk % 12] });
+        }
+    } else if (lastIdx >= 0 && sk <= 12) {
+        node.strategyName = "Cube sweep";
+        // Fine-to-coarse bidirectional timing sweep: ±6, ±12, ±22, ±34, ±50 progress units,
+        // diagnosis-ordered when player died while holding (fake orb / early hold!).
         auto& iv = trial[lastIdx];
-        switch (k) {
-            case 0:  iv.startTick -= 8;  iv.endTick -= 8;  break;
-            case 1:  iv.startTick += 8;  iv.endTick += 8;  break;
-            case 2:  iv.startTick -= 16; iv.endTick -= 16; break;
-            case 3:  iv.startTick += 16; iv.endTick += 16; break;
-            case 4:  iv.startTick -= 26; iv.endTick -= 26; break;
-            case 5:  iv.startTick += 26; iv.endTick += 26; break;
-            case 6:  iv.startTick -= 40; iv.endTick -= 40; break;
-            case 7:  iv.startTick += 40; iv.endTick += 40; break;
-            case 8:  iv.endTick += 64; break; // Extend hold (Robot / Dash orb)
-            case 9:  iv.endTick = iv.startTick + 16; break; // Crisp short tap
-            case 10: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
-            case 11: iv.startTick -= 56; iv.endTick -= 56; break;
-            case 12: iv.startTick += 56; iv.endTick += 56; break;
-            default: break;
+        if (node.lastWasHoldingAtDeath && sk == 2) {
+            trial.erase(trial.begin() + lastIdx); // Prioritize suppressing fake-orb / ceiling hold!
+        } else {
+            switch (sk) {
+                case 0:  iv.startTick -= 6;  iv.endTick -= 6;  node.lastShiftDelta = -6;  break;
+                case 1:  iv.startTick += 6;  iv.endTick += 6;  node.lastShiftDelta = +6;  break;
+                case 2:  iv.startTick -= 14; iv.endTick -= 14; node.lastShiftDelta = -14; break;
+                case 3:  iv.startTick += 14; iv.endTick += 14; node.lastShiftDelta = +14; break;
+                case 4:  iv.startTick -= 24; iv.endTick -= 24; node.lastShiftDelta = -24; break;
+                case 5:  iv.startTick += 24; iv.endTick += 24; node.lastShiftDelta = +24; break;
+                case 6:  iv.startTick -= 36; iv.endTick -= 36; node.lastShiftDelta = -36; break;
+                case 7:  iv.startTick += 36; iv.endTick += 36; node.lastShiftDelta = +36; break;
+                case 8:  iv.endTick += 64; break; // Extend hold (Dash orb / continuous jump)
+                case 9:  iv.endTick = iv.startTick + 16; break; // Crisp short tap
+                case 10: trial.erase(trial.begin() + lastIdx); break; // Suppress jump (fake orb / auto pad)
+                case 11: iv.startTick -= 52; iv.endTick -= 52; node.lastShiftDelta = -52; break;
+                case 12: iv.startTick += 52; iv.endTick += 52; node.lastShiftDelta = +52; break;
+                default: break;
+            }
         }
-    } else if (k <= 12) {
-        // No nearby jump in genome: sweep fresh jump lead distances every ~20 units (13u) before death!
-        // For Robot, mix short taps (24) and full-boost holds (136 = 0.28s) to clear tall pillars!
-        static constexpr int kLeadOffsets[]   = { 32, 52, 72, 92, 114, 138, 164, 192, 224, 62, 102, 150, 208 };
-        static constexpr int kDurationsCube[] = { 24, 24, 24, 24,  24,  28,  28,  32,  32, 80,  80,  96,  96 };
-        static constexpr int kDurationsRob[]  = { 132, 132, 72, 132, 24, 136, 72, 136, 24, 136, 100, 136, 136 };
-        int idx = k % 13;
+    } else if (sk <= 12) {
+        node.strategyName = "Jump probe";
+        static constexpr int kLeadOffsets[]   = { 28, 48, 68, 88, 110, 134, 160, 188, 220, 58, 98, 146, 204 };
+        static constexpr int kDurationsCube[] = { 22, 22, 22, 22,  24,  26,  28,  30,  32, 76, 80,  96,  96 };
+        int idx = sk % 13;
         int start = std::max(node.tick, anchorTick - kLeadOffsets[idx]);
-        int dur = (node.lastDeathMode == PlayerMode::Robot) ? kDurationsRob[idx] : kDurationsCube[idx];
-        trial.push_back({ start, start + dur });
+        trial.push_back({ start, start + kDurationsCube[idx] });
     } else {
-        // Phase B: Guided evolutionary mutation — progressively widens lookback when stuck
-        // on tough transitions / moving boss obstacles so earlier alignment gets corrected too!
-        int baseWindow = isWaveMode ? 280 : 480;
-        if (k >= 16) {
-            baseWindow = isWaveMode ? 440 : 660;
-        }
+        // Phase B: Multi-Elite Crossover + Guided Evolutionary Mutation
+        node.strategyName = "Elite evo";
+        int baseWindow = isWaveMode ? 280 : 460;
+        if (sk >= 16) baseWindow = isWaveMode ? 440 : 680;
+        if (sk >= 22) baseWindow = isWaveMode ? 620 : 900;
         int windowStart = std::max(node.tick, anchorTick - baseWindow);
         int windowEnd = anchorTick + 24;
+
+        // Pick parent from Elite Archive (or single-point crossover between top-2 elites!).
+        if (node.elites.size() >= 2) {
+            unsigned r = m_rng() % 100;
+            if (r < 25) {
+                // Single-point crossover combining elite[0] prefix + elite[1] suffix!
+                int span = std::max(24, windowEnd - windowStart);
+                int cutTick = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
+                std::vector<HoldInterval> child;
+                for (auto const& iv : node.elites[0].intervals) {
+                    if (iv.endTick <= cutTick) child.push_back(iv);
+                    else if (iv.startTick < cutTick) child.push_back({ iv.startTick, cutTick });
+                }
+                for (auto const& iv : node.elites[1].intervals) {
+                    if (iv.startTick >= cutTick) child.push_back(iv);
+                    else if (iv.endTick > cutTick) child.push_back({ cutTick, iv.endTick });
+                }
+                trial = std::move(child);
+            } else if (r < 50) {
+                trial = node.elites[1].intervals;
+            } else if (node.elites.size() >= 3 && r < 62) {
+                trial = node.elites[2].intervals;
+            }
+        }
+
         int mutations = 1 + static_cast<int>(m_rng() % 3);
+        bool const tapLikeMode = isUfoMode || isFlipMode || isSwingMode;
 
         for (int m = 0; m < mutations; ++m) {
             int op = static_cast<int>(m_rng() % 5);
@@ -553,10 +822,10 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 if (!candidates.empty()) {
                     size_t pick = candidates[m_rng() % candidates.size()];
                     int shift = isWaveMode
-                        ? (static_cast<int>(m_rng() % 49) - 24)
-                        : (static_cast<int>(m_rng() % 129) - 64);
-                    int deltaDur = isWaveMode
-                        ? (static_cast<int>(m_rng() % 33) - 16)
+                        ? (static_cast<int>(m_rng() % 41) - 20)
+                        : (static_cast<int>(m_rng() % 113) - 56);
+                    int deltaDur = (isWaveMode || tapLikeMode)
+                        ? (static_cast<int>(m_rng() % 25) - 12)
                         : (static_cast<int>(m_rng() % 97) - 48);
                     trial[pick].startTick += shift;
                     trial[pick].endTick += shift + deltaDur;
@@ -577,7 +846,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                     continue;
                 }
             }
-            if (op == 2) {
+            if (op == 2 && !tapLikeMode) {
                 int span = std::max(24, windowEnd - windowStart);
                 int a = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
                 int len = isWaveMode
@@ -589,10 +858,14 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             int span = std::max(24, windowEnd - windowStart);
             int start = windowStart + static_cast<int>(m_rng() % static_cast<unsigned>(span));
             int dur = isWaveMode
-                ? (8 + static_cast<int>(m_rng() % 32))
-                : ((m_rng() % 2 == 0)
-                    ? (12 + static_cast<int>(m_rng() % 32))
-                    : (48 + static_cast<int>(m_rng() % 140)));
+                ? (8 + static_cast<int>(m_rng() % 30))
+                : (tapLikeMode
+                    ? (12 + static_cast<int>(m_rng() % 12))
+                    : (isRobotMode
+                        ? (18 + static_cast<int>(m_rng() % 126))
+                        : ((m_rng() % 2 == 0)
+                            ? (12 + static_cast<int>(m_rng() % 30))
+                            : (48 + static_cast<int>(m_rng() % 136)))));
             trial.push_back({ start, start + dur });
         }
     }
@@ -604,6 +877,10 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
 
 int PracticeSolver::activeCheckpointTick() const noexcept {
     return m_stack.empty() ? 0 : m_stack.back().tick;
+}
+
+char const* PracticeSolver::activeStrategyName() const noexcept {
+    return m_stack.empty() ? "Explore" : m_stack.back().strategyName;
 }
 
 SolverStats PracticeSolver::stats() const noexcept {

@@ -1052,6 +1052,136 @@ void testMemoryBrainAndMechanicsV2() {
     std::cout << "[PASS] testMemoryBrainAndMechanicsV2\n";
 }
 
+void testDeadlockedMiniWaveCubePortalAndSmartSolverV21() {
+    // 1. Exact Wave-exit vy damping: Mini Wave (+936 u/s) entering PortalCube must damp to ~206 u/s!
+    {
+        WorldObject cp{ 3001, ObjectKind::PortalCube, { 100.f, 150.f, 128.f, 240.f } };
+        std::vector<WorldObject> objs{ cp };
+        SimState mw{};
+        mw.x = 104.f;
+        mw.y = 195.f;
+        mw.mode = PlayerMode::Wave;
+        mw.mini = true;
+        mw.playerSpeed = 1.3f;
+        mw.hasCeiling = true;
+        mw.floorY = kGroundFloorY;
+        mw.ceilingY = kGroundFloorY + 300.f;
+        ActivatedSet act{};
+        StepMetrics m = PhysicsSim::step(mw, true, 1.f / 120.f, objs, act, 0.f);
+        assert(m.hitGamemodePortal && mw.mode == PlayerMode::Cube);
+        assert(mw.vy > 150.f && mw.vy < 280.f
+            && "Mini Wave exiting into Cube Portal must damp vy to ~206 u/s (never +936 u/s)!");
+    }
+
+    // 2. Deadlocked 19% First 3x Mini Wave -> Cube Portal (Anti-Frame-Perfect Portal-Skip Test!):
+    //    Leaves a real 30u mini-wave gap ABOVE the Cube Portal where a 6u Mini Wave could squeeze
+    //    past and skip becoming Cube; AI MUST cleanly enter the Cube Portal and become a Cube!
+    {
+        std::vector<WorldObject> objs;
+        int id = 3010;
+        // Mini-wave approach corridor (x = 90..240, y = 125..275)
+        for (int i = 0; i < 5; ++i) {
+            float x = 90.f + i * 30.f;
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 30.f, 125.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 275.f, x + 30.f, kGroundFloorY + 300.f } });
+        }
+        // Cube Portal + Regular Size + 1x Speed at x = 270..298, y = 160..245
+        // Deliberate 30u Mini-Wave skip gap exists at y = 245..275 right above the portal!
+        int const cubePortalId = id++;
+        objs.push_back(WorldObject{ cubePortalId, ObjectKind::PortalCube, { 270.f, 160.f, 298.f, 245.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalRegular,      { 270.f, 160.f, 298.f, 245.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::PortalSpeedNormal,  { 270.f, 160.f, 298.f, 245.f } });
+        // Low ceiling above the transition (y = 275..390) + post-transition Cube spike at x = 490!
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid,  { 255.f, 275.f, 360.f, kGroundFloorY + 300.f } });
+        objs.push_back(WorldObject{ id++, ObjectKind::Hazard, { 490.f, kGroundFloorY + 6.f, 496.f, kGroundFloorY + 18.f } });
+
+        SimState state{};
+        state.x = 50.f;
+        state.y = 235.f; // Starts high — right near the temptation of the top skip gap!
+        state.mode = PlayerMode::Wave;
+        state.mini = true;
+        state.playerSpeed = 1.3f;
+        state.hasCeiling = true;
+        state.floorY = kGroundFloorY;
+        state.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        for (int step = 0; step < 170; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            float dt = (plan.stepProgressUnits == 4) ? (1.f / 120.f) : (1.f / 60.f);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Mini Wave -> Cube Portal transition must stay alive!");
+            if (state.x > 620.f) break;
+        }
+        assert(act.contains(cubePortalId) && "Mini Wave AI MUST enter the Cube Portal, not frame-perfect skip it!");
+        assert(state.mode == PlayerMode::Cube && !state.mini && "Player must become regular Cube after portal!");
+        assert(state.x > 580.f);
+    }
+
+    // 3. Hybrid Live-AI Self-Correction BEFORE Solver Fallback + Smart Mode-Specific Solver Strategies:
+    {
+        PracticeSolver solver;
+        BotConfig cfg{};
+        cfg.mode = BotMode::Hybrid;
+        cfg.checkpointIntervalSec = 0.5f;
+        cfg.maxAttemptsPerCheckpoint = 16;
+
+        solver.onCheckpointPlaced(300, 300.f, kGroundFloorY + 15.f, false);
+
+        // Death #1 (far past CP): Live AI should stay in charge for self-correction retry #1!
+        solver.onRespawnAtCheckpoint(300);
+        solver.observeAppliedInput(420, true);
+        solver.observeAppliedInput(444, false);
+        assert(solver.onPlayerDeath(520, 520.f, kGroundFloorY + 15.f, PlayerMode::Cube, cfg) == SolverAction::None);
+        assert(!solver.decideInput(400).has_value() && "Hybrid mode should let Live AI self-correct on retry #1!");
+
+        // Death #2 at same obstacle: Live AI gets retry #2 armed with DeathZone weight 2 / trap orb!
+        solver.onRespawnAtCheckpoint(300);
+        solver.observeAppliedInput(420, true);
+        solver.observeAppliedInput(444, false);
+        assert(solver.onPlayerDeath(520, 520.f, kGroundFloorY + 15.f, PlayerMode::Cube, cfg) == SolverAction::None);
+        assert(!solver.decideInput(400).has_value() && "Hybrid mode should let Live AI self-correct on retry #2!");
+
+        // Death #3 at same obstacle: NOW Smart Solver engages with mode-specific strategy!
+        solver.onRespawnAtCheckpoint(300);
+        solver.observeAppliedInput(420, true);
+        solver.observeAppliedInput(444, false);
+        assert(solver.onPlayerDeath(520, 520.f, kGroundFloorY + 15.f, PlayerMode::UFO, cfg) == SolverAction::None);
+        assert(solver.decideInput(400).has_value() && "Solver must engage after Live AI fails twice at same spot!");
+        assert(std::string(solver.activeStrategyName()) == "UFO tap sweep");
+
+        // Verify directional gradient follow on Cube timing improvement!
+        PracticeSolver gradSolver;
+        BotConfig pureCfg{};
+        pureCfg.mode = BotMode::PracticeSolver;
+        pureCfg.maxAttemptsPerCheckpoint = 18;
+        gradSolver.onCheckpointPlaced(300, 300.f, kGroundFloorY + 15.f, false);
+
+        // Initial death with jump at [420..444] -> case 0 shifts -6 to [414..438]!
+        gradSolver.onRespawnAtCheckpoint(300);
+        gradSolver.observeAppliedInput(420, true);
+        gradSolver.observeAppliedInput(444, false);
+        gradSolver.onPlayerDeath(500, 500.f, kGroundFloorY + 15.f, PlayerMode::Cube, pureCfg);
+        assert(gradSolver.decideInput(415).value_or(false) && "Case 0 should shift jump earlier to 414!");
+
+        // That earlier shift improved survival by +8 ticks (500 -> 508, sub-threshold < +12) ->
+        // Solver must detect winning negative gradient and step further earlier ("Gradient tune")!
+        gradSolver.onRespawnAtCheckpoint(300);
+        gradSolver.observeAppliedInput(414, true);
+        gradSolver.observeAppliedInput(438, false);
+        gradSolver.onPlayerDeath(508, 508.f, kGroundFloorY + 15.f, PlayerMode::Cube, pureCfg);
+        assert(std::string(gradSolver.activeStrategyName()) == "Gradient tune"
+            && "Solver must follow winning timing gradient instead of blindly flipping sign!");
+    }
+
+    std::cout << "[PASS] testDeadlockedMiniWaveCubePortalAndSmartSolverV21\n";
+}
+
 } // namespace
 
 int main() {
@@ -1067,6 +1197,7 @@ int main() {
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
     testMemoryBrainAndMechanicsV2();
-    std::cout << "All GD AutoPilot v2.0.0 core tests passed!\n";
+    testDeadlockedMiniWaveCubePortalAndSmartSolverV21();
+    std::cout << "All GD AutoPilot v2.1.0 core tests passed!\n";
     return 0;
 }
