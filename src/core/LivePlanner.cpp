@@ -59,7 +59,8 @@ inline bool isOrbKind(ObjectKind k) noexcept {
         || k == ObjectKind::BlackOrb
         || k == ObjectKind::SpiderOrb
         || k == ObjectKind::DashOrb
-        || k == ObjectKind::GravityDashOrb;
+        || k == ObjectKind::GravityDashOrb
+        || k == ObjectKind::TeleportOrb;
 }
 
 } // namespace
@@ -91,7 +92,9 @@ int LivePlanner::stateBucketKey(SimState const& state) noexcept {
         | (state.upsideDown ? 8 : 0)
         | (state.holding ? 16 : 0)
         | (state.onGround ? 32 : 0)
-        | (state.isDashing ? 64 : 0);
+        | (state.isDashing ? 64 : 0)
+        | (state.jumpBuffered ? 128 : 0)
+        | (state.goingLeft ? 256 : 0);
     return (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
 }
 

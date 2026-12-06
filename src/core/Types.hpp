@@ -74,6 +74,7 @@ enum class ObjectKind : uint8_t {
     SpiderOrb,
     DashOrb,
     GravityDashOrb,
+    TeleportOrb,
 
     // Gamemode portals
     PortalCube,
@@ -85,12 +86,14 @@ enum class ObjectKind : uint8_t {
     PortalSpider,
     PortalSwing,
 
-    // Physics / size / speed portals
+    // Physics / size / speed / teleport / reverse portals & triggers
     PortalGravityNormal,
     PortalGravityInverse,
     PortalGravityToggle,
     PortalMini,
     PortalRegular,
+    PortalTeleport,
+    TriggerReverse,
     PortalSpeedSlow,
     PortalSpeedNormal,
     PortalSpeedFast,
@@ -106,6 +109,15 @@ struct WorldObject {
     int slopeDirection = 0; // GD m_slopeDirection: 0=/ (up-right), 1=\ (down-right), 2=ceiling \, 3=ceiling /
     bool passable = false;
     bool alreadyActivated = false;
+    bool isMultiActivate = false;
+    bool facingDown = false;
+    bool reversesPlayer = false;
+    bool hasTeleportTarget = false;
+    float teleportX = 0.f;
+    float teleportY = 0.f;
+    bool teleportIgnoreX = false;
+    bool teleportIgnoreY = false;
+    int teleportGravityMode = 0; // 0=keep, 1=normal, 2=upsideDown, 3=flip
 };
 
 inline constexpr float kGroundFloorY = 90.0f;

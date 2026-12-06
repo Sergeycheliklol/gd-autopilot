@@ -60,6 +60,7 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::SpiderOrb:       return ObjectKind::SpiderOrb;
         case GameObjectType::DashRing:        return ObjectKind::DashOrb;
         case GameObjectType::GravityDashRing: return ObjectKind::GravityDashOrb;
+        case GameObjectType::TeleportOrb:     return ObjectKind::TeleportOrb;
 
         case GameObjectType::CubePortal:   return ObjectKind::PortalCube;
         case GameObjectType::ShipPortal:   return ObjectKind::PortalShip;
@@ -75,6 +76,7 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::GravityTogglePortal:  return ObjectKind::PortalGravityToggle;
         case GameObjectType::MiniSizePortal:       return ObjectKind::PortalMini;
         case GameObjectType::RegularSizePortal:    return ObjectKind::PortalRegular;
+        case GameObjectType::TeleportPortal:       return ObjectKind::PortalTeleport;
 
         case GameObjectType::Modifier: {
             switch (obj->m_objectID) {
@@ -83,6 +85,7 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
                 case 202:  return ObjectKind::PortalSpeedFast;
                 case 203:  return ObjectKind::PortalSpeedFaster;
                 case 1334: return ObjectKind::PortalSpeedFastest;
+                case 1917: return ObjectKind::TriggerReverse;
                 default:   return ObjectKind::None;
             }
         }
@@ -160,11 +163,14 @@ SimState LevelScanner::extractPlayerState(
     s.goingLeft = player->m_isGoingLeft;
     s.onGround = player->m_isOnGround;
     s.holding = currentlyHolding;
-    s.jumpBuffered = player->m_jumpBuffered;
+    // Match GD's PlayerObject::ringJump: an orb can ONLY trigger while BOTH jump is buffered
+    // AND m_stateRingJump is true (holding after a ground jump clears m_stateRingJump!).
+    s.jumpBuffered = player->m_jumpBuffered && player->m_stateRingJump;
 
     s.isDashing = player->m_isDashing;
-    s.dashAngleRad = static_cast<float>(player->m_dashAngle);
-    s.dashSpeed = std::max(PhysicsSim::horizontalSpeed(s) * 1.15f, 450.f);
+    // PlayerObject::m_dashAngle is stored in DEGREES (converted via * 0.017453f in startDashing).
+    s.dashAngleRad = static_cast<float>(player->m_dashAngle) * (3.14159265358979323846f / 180.f);
+    s.dashSpeed = PhysicsSim::horizontalSpeed(s);
 
     s.alive = !player->m_isDead;
 
@@ -195,6 +201,7 @@ void LevelScanner::appendIfLiveInWindow(
     float maxX,
     float minY,
     float maxY,
+    bool isPlayer2,
     std::vector<WorldObject>& outObjects
 ) {
     GameObject* obj = entry.ptr;
@@ -225,6 +232,18 @@ void LevelScanner::appendIfLiveInWindow(
         objMaxY = r.origin.y + r.size.height;
     }
 
+    // Non-touch, non-spawn X-line Reverse Triggers (ID 1917 in Dash) fire across any Y!
+    if (entry.kind == ObjectKind::TriggerReverse) {
+        auto* eff = typeinfo_cast<EffectGameObject*>(obj);
+        if (!eff || eff->m_isSpawnTriggered) {
+            return;
+        }
+        if (!eff->m_isTouchTriggered) {
+            objMinY = minY;
+            objMaxY = maxY;
+        }
+    }
+
     if (objMaxX < minX || objMinX > maxX || objMaxY < minY || objMinY > maxY) {
         return;
     }
@@ -234,23 +253,61 @@ void LevelScanner::appendIfLiveInWindow(
     wo.kind = entry.kind;
     wo.hitbox = Rect{ objMinX, objMinY, objMaxX, objMaxY };
     wo.rotationDeg = obj->getObjectRotation();
+    if (obj->isFlipX()) {
+        wo.rotationDeg += 180.f;
+    }
     wo.slopeDirection = obj->m_slopeDirection;
     wo.passable = obj->m_isPassable;
-    wo.alreadyActivated = obj->m_isActivated;
+    wo.facingDown = obj->isFacingDown();
+
+    // CRITICAL: GameObject::m_isActivated means "currently visible in viewport", NOT "already used"!
+    // Real player activation state lives on EnhancedGameObject::m_activatedByPlayer1 / 2!
+    if (auto* eobj = typeinfo_cast<EnhancedGameObject*>(obj)) {
+        wo.isMultiActivate = eobj->m_isMultiActivate;
+        wo.alreadyActivated = !eobj->m_isMultiActivate
+            && (isPlayer2 ? eobj->m_activatedByPlayer2 : eobj->m_activatedByPlayer1);
+    }
+
+    if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
+        wo.reversesPlayer = eff->m_isReverse;
+    }
+
+    if (entry.kind == ObjectKind::PortalTeleport || entry.kind == ObjectKind::TeleportOrb) {
+        if (auto* tp = typeinfo_cast<TeleportPortalObject*>(obj)) {
+            if (tp->m_orangePortal) {
+                CCPoint dst = tp->m_orangePortal->getRealPosition();
+                wo.hasTeleportTarget = true;
+                wo.teleportX = dst.x;
+                wo.teleportY = dst.y;
+                wo.teleportIgnoreX = tp->m_ignoreX || (obj->m_objectID == 747);
+                wo.teleportIgnoreY = tp->m_ignoreY;
+                wo.teleportGravityMode = tp->m_gravityMode;
+            } else if (tp->m_teleportPosition.x != 0.f || tp->m_teleportPosition.y != 0.f) {
+                wo.hasTeleportTarget = true;
+                wo.teleportX = tp->m_teleportPosition.x;
+                wo.teleportY = tp->m_teleportPosition.y;
+                wo.teleportIgnoreX = tp->m_ignoreX;
+                wo.teleportIgnoreY = tp->m_ignoreY;
+                wo.teleportGravityMode = tp->m_gravityMode;
+            }
+        }
+    }
+
     outObjects.push_back(wo);
 }
 
 void LevelScanner::queryLookahead(
     SimState const& state,
     float lookaheadDist,
-    std::vector<WorldObject>& outObjects
+    std::vector<WorldObject>& outObjects,
+    bool isPlayer2
 ) const {
     outObjects.clear();
 
-    float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - 75.f);
-    float maxX = state.goingLeft ? (state.x + 75.f) : (state.x + lookaheadDist);
-    float minY = state.y - 420.f;
-    float maxY = state.y + 420.f;
+    float minX = state.goingLeft ? (state.x - lookaheadDist) : (state.x - 150.f);
+    float maxX = state.goingLeft ? (state.x + 150.f) : (state.x + lookaheadDist);
+    float minY = state.y - 750.f;
+    float maxY = state.y + 750.f;
 
     // 1. Binary search static objects sorted by X.
     auto it = std::lower_bound(
@@ -260,12 +317,12 @@ void LevelScanner::queryLookahead(
     );
     for (; it != m_staticObjects.end(); ++it) {
         if (it->sortX > maxX + 90.f) break;
-        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, outObjects);
+        appendIfLiveInWindow(*it, minX, maxX, minY, maxY, isPlayer2, outObjects);
     }
 
     // 2. Check grouped/dynamic objects (can move anywhere via Move triggers).
     for (auto const& entry : m_dynamicObjects) {
-        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, outObjects);
+        appendIfLiveInWindow(entry, minX, maxX, minY, maxY, isPlayer2, outObjects);
     }
 }
 

@@ -179,6 +179,7 @@ private:
     int m_ticksSinceReplan = 0;
     int m_planStartProgress = 0;
     bool m_prevOnGround = true;
+    bool m_prevUpsideDown = false;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
     float m_currentPercent = 0.f;
     PlayerMode m_lastPlayerMode = PlayerMode::Cube;

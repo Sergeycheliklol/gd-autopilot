@@ -27,7 +27,8 @@ public:
     void queryLookahead(
         SimState const& state,
         float lookaheadDist,
-        std::vector<WorldObject>& outObjects
+        std::vector<WorldObject>& outObjects,
+        bool isPlayer2 = false
     ) const;
 
     [[nodiscard]] size_t indexedStaticCount() const noexcept { return m_staticObjects.size(); }
@@ -47,6 +48,7 @@ private:
         float maxX,
         float minY,
         float maxY,
+        bool isPlayer2,
         std::vector<WorldObject>& outObjects
     );
 

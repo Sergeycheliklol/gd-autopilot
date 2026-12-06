@@ -399,7 +399,6 @@ StepMetrics PhysicsSim::step(
     state.holding = holdButton;
 
     bool landedThisStep = false;
-    float const curGravSign = state.upsideDown ? -1.f : 1.f;
 
     // 2. Floor and ceiling constraints.
     float minAllowedY = state.floorY + half;
@@ -573,7 +572,7 @@ StepMetrics PhysicsSim::step(
                 break;
             }
 
-            // ---- Jump Pads (automatic on touch) ----
+            // ---- Jump Pads (automatic on touch — exact GD 2.2091 getBumpMod + propellPlayer) ----
             case ObjectKind::YellowPad:
             case ObjectKind::PinkPad:
             case ObjectKind::RedPad:
@@ -581,29 +580,60 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::SpiderPad: {
                 if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox)) break;
-                activated.insert(obj.uniqueId);
+
+                // GravityPad ONLY activates when player gravity matches pad orientation!
+                if (obj.kind == ObjectKind::GravityPad && state.upsideDown != obj.facingDown) {
+                    break;
+                }
+
+                if (!obj.isMultiActivate) {
+                    activated.insert(obj.uniqueId);
+                }
                 metrics.hitOrbOrPad = true;
                 landedThisStep = false;
                 state.onGround = false;
 
+                if (obj.reversesPlayer) {
+                    state.goingLeft = !state.goingLeft;
+                }
+
+                float const gSign = state.upsideDown ? -1.f : 1.f;
+                float const vehicleScale = state.mini ? 0.8f : 1.0f;
+                float const padModeScale = (state.mode == PlayerMode::Ball
+                    || state.mode == PlayerMode::Spider
+                    || state.mode == PlayerMode::Swing) ? 0.6f : 1.0f;
+                constexpr float kPadBaseVel = 864.0f; // 16.0 * 54.0
+
                 if (obj.kind == ObjectKind::YellowPad) {
-                    state.vy = (state.mini ? 690.f : 800.f) * curGravSign;
+                    state.vy = 1.0f * kPadBaseVel * vehicleScale * padModeScale * gSign;
                 } else if (obj.kind == ObjectKind::PinkPad) {
-                    state.vy = (state.mini ? 530.f : 610.f) * curGravSign;
+                    float mod = 0.65f;
+                    if (state.mode == PlayerMode::Ship) mod = 0.35f;
+                    else if (state.mode == PlayerMode::UFO) mod = 0.40f;
+                    else if (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider) mod = 0.70f;
+                    state.vy = mod * kPadBaseVel * vehicleScale * padModeScale * gSign;
                 } else if (obj.kind == ObjectKind::RedPad) {
-                    state.vy = (state.mini ? 890.f : 1030.f) * curGravSign;
+                    float mod = 1.25f;
+                    if (state.mode == PlayerMode::Ship) mod = state.mini ? 0.95f : 0.63f;
+                    else if (state.mode == PlayerMode::UFO) mod = state.mini ? 0.98f : 0.60f;
+                    state.vy = mod * kPadBaseVel * vehicleScale * padModeScale * gSign;
                 } else if (obj.kind == ObjectKind::GravityPad) {
+                    // Propel in OLD gravity direction FIRST (launches toward opposite surface!), THEN flip!
+                    state.vy = 0.8f * kPadBaseVel * vehicleScale * padModeScale * gSign;
                     state.upsideDown = !state.upsideDown;
-                    float ng = state.upsideDown ? -1.f : 1.f;
-                    state.vy = 320.f * ng;
                 } else if (obj.kind == ObjectKind::SpiderPad) {
+                    if (state.upsideDown != obj.facingDown) {
+                        state.upsideDown = !state.upsideDown;
+                    }
                     performSpiderTeleport(state, objects, hazardPadding);
                     if (!state.alive) return metrics;
+                    pOuter = outerRect(state);
+                    pInner = innerRect(state);
                 }
                 break;
             }
 
-            // ---- Jump Orbs (activated on rising edge or buffered press) ----
+            // ---- Jump Orbs (activated on rising edge or buffered press — exact PlayerObject::ringJump) ----
             case ObjectKind::YellowOrb:
             case ObjectKind::PinkOrb:
             case ObjectKind::RedOrb:
@@ -612,64 +642,119 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::BlackOrb:
             case ObjectKind::SpiderOrb:
             case ObjectKind::DashOrb:
-            case ObjectKind::GravityDashOrb: {
+            case ObjectKind::GravityDashOrb:
+            case ObjectKind::TeleportOrb: {
                 if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox.expanded(4.f))) break;
                 if (!(risingEdge || state.jumpBuffered)) break;
 
-                activated.insert(obj.uniqueId);
+                if (!obj.isMultiActivate) {
+                    activated.insert(obj.uniqueId);
+                }
                 state.jumpBuffered = false;
                 metrics.hitOrbOrPad = true;
                 landedThisStep = false;
                 state.onGround = false;
 
+                if (obj.reversesPlayer) {
+                    state.goingLeft = !state.goingLeft;
+                }
+
+                float const gSign = state.upsideDown ? -1.f : 1.f;
+                float const yJump = cubeJumpVelocity(state); // Already includes speed tier & mini 0.8x!
+                float const orbModeScale = (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider)
+                    ? 0.7f
+                    : (state.mode == PlayerMode::Swing ? 0.6f : 1.0f);
+
                 switch (obj.kind) {
-                    case ObjectKind::YellowOrb:
-                        state.vy = (state.mini ? 495.f : 575.f) * curGravSign;
+                    case ObjectKind::YellowOrb: {
+                        float mod = (state.mode == PlayerMode::Robot) ? 0.9f : 1.0f;
+                        state.vy = yJump * mod * orbModeScale * gSign;
                         break;
-                    case ObjectKind::PinkOrb:
-                        state.vy = (state.mini ? 380.f : 445.f) * curGravSign;
+                    }
+                    case ObjectKind::PinkOrb: {
+                        float mod = 0.72f;
+                        if (state.mode == PlayerMode::Ship) mod = 0.37f;
+                        else if (state.mode == PlayerMode::UFO) mod = 0.42f;
+                        else if (state.mode == PlayerMode::Ball) mod = 0.77f;
+                        state.vy = yJump * mod * orbModeScale * gSign;
                         break;
-                    case ObjectKind::RedOrb:
-                        state.vy = (state.mini ? 680.f : 795.f) * curGravSign;
+                    }
+                    case ObjectKind::RedOrb: {
+                        float mod = 1.38f;
+                        if (state.mode == PlayerMode::Ship) mod = state.mini ? 1.40f : 1.0f;
+                        else if (state.mode == PlayerMode::UFO) mod = state.mini ? 1.36f : 1.02f;
+                        else if (state.mode == PlayerMode::Ball) mod = 1.34f;
+                        else if (state.mode == PlayerMode::Robot) mod = 1.28f;
+                        else if (state.mode == PlayerMode::Spider) mod = 1.0f;
+                        state.vy = yJump * mod * orbModeScale * gSign;
                         break;
+                    }
                     case ObjectKind::BlueOrb: {
+                        // Exact GD 2.2: set vy in OLD gravity direction FIRST (launches toward ceiling!), THEN flip!
+                        state.vy = yJump * 0.8f * orbModeScale * gSign;
                         state.upsideDown = !state.upsideDown;
-                        float ng = state.upsideDown ? -1.f : 1.f;
-                        state.vy = 180.f * ng;
                         break;
                     }
                     case ObjectKind::GreenOrb: {
+                        // Exact GD 2.2: flip gravity FIRST, THEN jump in NEW gravity direction!
                         state.upsideDown = !state.upsideDown;
-                        float ng = state.upsideDown ? -1.f : 1.f;
-                        state.vy = (state.mini ? 485.f : 565.f) * ng;
+                        float const ng = state.upsideDown ? -1.f : 1.f;
+                        float mod = (state.mode == PlayerMode::Ship) ? 0.7f : 1.0f;
+                        state.vy = yJump * mod * orbModeScale * ng;
                         break;
                     }
-                    case ObjectKind::BlackOrb:
-                        state.vy = -920.f * curGravSign;
+                    case ObjectKind::BlackOrb: {
+                        bool flying = (state.mode == PlayerMode::Ship || state.mode == PlayerMode::UFO
+                            || state.mode == PlayerMode::Wave || state.mode == PlayerMode::Swing);
+                        float dropUnits = flying
+                            ? (-14.0f * (state.mode == PlayerMode::UFO ? 0.8f : 1.0f))
+                            : (-15.0f * (state.mode == PlayerMode::Spider ? 1.1f : 1.0f));
+                        state.vy = dropUnits * 54.0f * gSign;
                         break;
-                    case ObjectKind::SpiderOrb:
+                    }
+                    case ObjectKind::SpiderOrb: {
+                        if (state.upsideDown != obj.facingDown) {
+                            state.upsideDown = !state.upsideDown;
+                        }
                         performSpiderTeleport(state, objects, hazardPadding);
                         if (!state.alive) return metrics;
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
                         break;
-                    case ObjectKind::DashOrb:
+                    }
+                    case ObjectKind::DashOrb: {
                         state.isDashing = true;
                         state.dashAngleRad = -obj.rotationDeg * kDegToRad;
-                        state.dashSpeed = std::max(vx * 1.15f, 450.f);
+                        state.dashSpeed = vx;
                         break;
-                    case ObjectKind::GravityDashOrb:
+                    }
+                    case ObjectKind::GravityDashOrb: {
                         state.upsideDown = !state.upsideDown;
                         state.isDashing = true;
                         state.dashAngleRad = -obj.rotationDeg * kDegToRad;
-                        state.dashSpeed = std::max(vx * 1.15f, 450.f);
+                        state.dashSpeed = vx;
                         break;
+                    }
+                    case ObjectKind::TeleportOrb: {
+                        if (obj.hasTeleportTarget) {
+                            if (!obj.teleportIgnoreX) state.x = obj.teleportX;
+                            if (!obj.teleportIgnoreY) state.y = obj.teleportY;
+                            if (obj.teleportGravityMode == 1) state.upsideDown = false;
+                            else if (obj.teleportGravityMode == 2) state.upsideDown = true;
+                            else if (obj.teleportGravityMode == 3) state.upsideDown = !state.upsideDown;
+                            pOuter = outerRect(state);
+                            pInner = innerRect(state);
+                        }
+                        break;
+                    }
                     default:
                         break;
                 }
                 break;
             }
 
-            // ---- Gamemode / Gravity / Size / Speed Portals ----
+            // ---- Gamemode / Gravity / Size / Speed / Teleport Portals & Reverse Triggers ----
             case ObjectKind::PortalCube:
             case ObjectKind::PortalShip:
             case ObjectKind::PortalBall:
@@ -683,15 +768,23 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::PortalGravityToggle:
             case ObjectKind::PortalMini:
             case ObjectKind::PortalRegular:
+            case ObjectKind::PortalTeleport:
+            case ObjectKind::TriggerReverse:
             case ObjectKind::PortalSpeedSlow:
             case ObjectKind::PortalSpeedNormal:
             case ObjectKind::PortalSpeedFast:
             case ObjectKind::PortalSpeedFaster:
             case ObjectKind::PortalSpeedFastest: {
-                if (activated.contains(obj.uniqueId)) break;
+                if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox)) break;
-                activated.insert(obj.uniqueId);
+                if (!obj.isMultiActivate) {
+                    activated.insert(obj.uniqueId);
+                }
                 metrics.hitPortal = true;
+
+                if (obj.reversesPlayer) {
+                    state.goingLeft = !state.goingLeft;
+                }
 
                 auto setBoundedMode = [&](PlayerMode m, float spanHeight) {
                     state.mode = m;
@@ -747,6 +840,20 @@ StepMetrics PhysicsSim::step(
                         break;
                     case ObjectKind::PortalRegular:
                         state.mini = false;
+                        break;
+                    case ObjectKind::PortalTeleport:
+                        if (obj.hasTeleportTarget) {
+                            if (!obj.teleportIgnoreX) state.x = obj.teleportX;
+                            if (!obj.teleportIgnoreY) state.y = obj.teleportY;
+                            if (obj.teleportGravityMode == 1) state.upsideDown = false;
+                            else if (obj.teleportGravityMode == 2) state.upsideDown = true;
+                            else if (obj.teleportGravityMode == 3) state.upsideDown = !state.upsideDown;
+                            pOuter = outerRect(state);
+                            pInner = innerRect(state);
+                        }
+                        break;
+                    case ObjectKind::TriggerReverse:
+                        state.goingLeft = !state.goingLeft;
                         break;
                     case ObjectKind::PortalSpeedSlow:
                         state.playerSpeed = 0.7f;

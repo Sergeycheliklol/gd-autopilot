@@ -294,6 +294,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
     m_prevOnGround = true;
+    m_prevUpsideDown = false;
     m_prevPlayerMode = PlayerMode::Cube;
     m_currentPercent = 0.f;
     m_statusNote.clear();
@@ -709,9 +710,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = "Solver exploring timing variation";
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
-        bool stateTransition = (p1State.onGround != m_prevOnGround) || (p1State.mode != m_prevPlayerMode);
+        bool stateTransition = (p1State.onGround != m_prevOnGround)
+            || (p1State.mode != m_prevPlayerMode)
+            || (p1State.upsideDown != m_prevUpsideDown);
+        bool touchingOrb = (playLayer->m_player1->m_touchingRings
+            && playLayer->m_player1->m_touchingRings->count() > 0);
         bool forceReplan = (m_ticksSinceReplan == 0)
             || stateTransition
+            || touchingOrb
             || (p1State.mode == PlayerMode::Wave && m_ticksSinceReplan >= 1);
 
         if (forceReplan || m_ticksSinceReplan >= interval) {
@@ -748,6 +754,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     }
 
     m_prevOnGround = p1State.onGround;
+    m_prevUpsideDown = p1State.upsideDown;
     m_prevPlayerMode = p1State.mode;
 
     cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();
@@ -774,7 +781,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             280.f,
             PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.12f)
         );
-        m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch);
+        m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch, true);
         auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config);
         applyButtonP2(playLayer, p2Plan.holdButton, frame);
     }

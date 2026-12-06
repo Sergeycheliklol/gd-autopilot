@@ -85,6 +85,112 @@ void testCubeClearsStereoMadnessTripleSpike() {
     std::cout << "[PASS] testCubeClearsStereoMadnessTripleSpike (reached x=" << state.x << ")\n";
 }
 
+void testCubeUsesOrbsPadsAndDash() {
+    // 1. Back On Track Yellow Pad over a wide 5-spike pit + Polargeist Yellow Orb over a second pit!
+    {
+        std::vector<WorldObject> objs;
+        // Yellow Pad at x=150..178 on floor
+        objs.push_back(WorldObject{ 201, ObjectKind::YellowPad, { 150.f, kGroundFloorY, 178.f, kGroundFloorY + 6.f } });
+        // 5 spikes right after the pad (x=190..340) — impossible with normal jump, requires riding Yellow Pad!
+        for (int i = 0; i < 5; ++i) {
+            float sx = 202.f + i * 30.f;
+            objs.push_back(WorldObject{ 210 + i, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
+        }
+        // Wide pit (spikes from x=460..700) with a Yellow Orb suspended mid-air at (560, 155)!
+        for (int i = 0; i < 8; ++i) {
+            float sx = 472.f + i * 30.f;
+            objs.push_back(WorldObject{ 230 + i, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
+        }
+        objs.push_back(WorldObject{ 250, ObjectKind::YellowOrb, { 542.f, kGroundFloorY + 52.f, 578.f, kGroundFloorY + 88.f } });
+
+        SimState state{};
+        state.x = 0.f;
+        state.y = kGroundFloorY + 15.f;
+        state.mode = PlayerMode::Cube;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 170; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Cube AI must ride Yellow Pad and click Yellow Orb cleanly!");
+        }
+        assert(act.contains(201) && "Yellow Pad should have activated!");
+        assert(act.contains(250) && "Yellow Orb should have been clicked by AI!");
+        assert(state.x > 740.f);
+    }
+
+    // 2. Verify Blue Gravity Orb & Gravity Pad launch UPWARD when flipping from normal -> upside-down!
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 301, ObjectKind::BlueOrb, { 90.f, kGroundFloorY + 30.f, 126.f, kGroundFloorY + 66.f } });
+        SimState st{};
+        st.x = 100.f;
+        st.y = kGroundFloorY + 48.f;
+        st.vy = -50.f;
+        st.onGround = false;
+        st.holding = false;
+        st.upsideDown = false;
+        ActivatedSet act{};
+        PhysicsSim::step(st, true, 1.f / 60.f, objs, act, 0.f);
+        assert(act.contains(301) && st.upsideDown && st.vy > 300.f && "Blue Orb must launch UPWARD into inverted gravity!");
+
+        std::vector<WorldObject> padObjs;
+        WorldObject gpad{ 302, ObjectKind::GravityPad, { 90.f, kGroundFloorY, 120.f, kGroundFloorY + 8.f } };
+        gpad.facingDown = false;
+        padObjs.push_back(gpad);
+        SimState st2{};
+        st2.x = 100.f;
+        st2.y = kGroundFloorY + 15.f;
+        st2.vy = 0.f;
+        st2.onGround = true;
+        st2.upsideDown = false;
+        ActivatedSet act2{};
+        PhysicsSim::step(st2, false, 1.f / 60.f, padObjs, act2, 0.f);
+        assert(act2.contains(302) && st2.upsideDown && st2.vy > 500.f && "Gravity Pad must launch UPWARD into inverted gravity!");
+    }
+
+    // 3. Fingerdash Dash Orb glide across a 10-spike pit!
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 401, ObjectKind::DashOrb, { 160.f, kGroundFloorY + 38.f, 196.f, kGroundFloorY + 74.f } });
+        for (int i = 0; i < 10; ++i) {
+            float sx = 182.f + i * 30.f;
+            objs.push_back(WorldObject{ 410 + i, ObjectKind::Hazard, { sx, kGroundFloorY + 6.f, sx + 6.f, kGroundFloorY + 18.f } });
+        }
+        SimState state{};
+        state.x = 0.f;
+        state.y = kGroundFloorY + 15.f;
+        state.mode = PlayerMode::Cube;
+        state.floorY = kGroundFloorY;
+        state.onGround = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 120; ++step) {
+            auto plan = planner.plan(state, objs, {}, cfg);
+            PhysicsSim::step(state, plan.holdButton, dt, objs, act, 0.f);
+            assert(state.alive && "Cube AI must hold Dash Orb across huge spike pit!");
+        }
+        assert(act.contains(401) && "Dash Orb should have been triggered!");
+        assert(state.x > 520.f);
+    }
+
+    std::cout << "[PASS] testCubeUsesOrbsPadsAndDash\n";
+}
+
 void testShipFliesThroughCorridor() {
     std::vector<WorldObject> objs;
     int id = 10;
@@ -208,10 +314,11 @@ void testMacroCheckpointReleaseSync() {
 int main() {
     testCubeJumpsOverStereoMadnessSpikes();
     testCubeClearsStereoMadnessTripleSpike();
+    testCubeUsesOrbsPadsAndDash();
     testShipFliesThroughCorridor();
     testWaveNavigatesTunnel();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.5.0 core tests passed!\n";
+    std::cout << "All GD AutoPilot v1.6.0 core tests passed!\n";
     return 0;
 }
