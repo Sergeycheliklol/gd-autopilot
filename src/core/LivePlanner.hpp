@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/LevelMemory.hpp"
 #include "core/PhysicsSim.hpp"
 #include "core/Types.hpp"
 
@@ -24,7 +25,8 @@ public:
         std::span<WorldObject const> nearbyObjects,
         std::span<DeathZone const> deathZones,
         BotConfig const& config,
-        SimState const* dualPartner = nullptr
+        SimState const* dualPartner = nullptr,
+        MemorySlice const* memory = nullptr
     );
 
     [[nodiscard]] bool lastDecision() const noexcept { return m_lastDecision; }
@@ -90,7 +92,8 @@ private:
         float horizonSec,
         bool prevCommittedAction,
         bool hasCommittedAction,
-        std::span<DeathZone const> deathZones
+        std::span<DeathZone const> deathZones,
+        MemorySlice const* memory
     ) noexcept;
 
     static bool hasNearbyOrb(

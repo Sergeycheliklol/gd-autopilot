@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bridge/LevelScanner.hpp"
+#include "core/LevelMemory.hpp"
 #include "core/LivePlanner.hpp"
 #include "core/MacroManager.hpp"
 #include "core/PracticeSolver.hpp"
@@ -25,6 +26,7 @@ struct HudSnapshot {
     PlayerMode playerMode = PlayerMode::Cube;
     int currentTick = 0;
     float currentPercent = 0.f;
+    size_t memoryNodes = 0;
     SolverStats solverStats{};
     std::string statusNote;
 };
@@ -128,12 +130,18 @@ public:
         return m_config.safeMode && (m_config.enabled || m_botUsedThisAttempt);
     }
 
-    // Macro file operations
+    // Macro & Memory file operations
     bool loadMacroForCurrentLevel();
     bool saveMacroForCurrentLevel();
     bool clearMacroForCurrentLevel();
+    bool loadMemoryForCurrentLevel();
+    bool saveMemoryForCurrentLevel();
+    bool clearMemoryForCurrentLevel();
     [[nodiscard]] bool hasSavedMacroForCurrentLevel() const noexcept {
         return m_savedMacro.hasCompletedMacro();
+    }
+    [[nodiscard]] size_t memoryEntryCount() const noexcept {
+        return m_memory.dangerZoneCount() + m_memory.safeWaypointCount() + m_memory.trapOrbCount();
     }
 
     // Quick actions from Pause popup
@@ -156,12 +164,14 @@ private:
     void releaseBotButtons(PlayLayer* playLayer);
     void ensurePracticeModeIfNeeded(PlayLayer* playLayer);
     [[nodiscard]] asp::fs::Path macroPathForLevel(int levelId, std::string const& levelName) const;
+    [[nodiscard]] asp::fs::Path memoryPathForLevel(int levelId, std::string const& levelName) const;
 
     BotConfig m_config{};
     LevelScanner m_scanner{};
     LivePlanner m_planner{};
     LivePlanner m_plannerP2{};
     PracticeSolver m_solver{};
+    LevelMemory m_memory{};
 
     MacroManager m_recordingMacro{};
     MacroManager m_savedMacro{};
@@ -197,6 +207,10 @@ private:
     std::unordered_map<CheckpointObject*, CheckpointFixData> m_checkpointFixes;
     std::vector<WorldObject> m_nearbyScratch;
     std::vector<MacroEvent> m_replayEventsScratch;
+    MemorySlice m_memorySliceScratch{};
+    std::vector<Vec2> m_runBreadcrumbs;
+    int m_lastClickedOrbId = 0;
+    int m_lastClickedOrbProgress = -1;
     PlanResult m_lastPlan{};
 };
 

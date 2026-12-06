@@ -48,6 +48,8 @@ bool LevelScanner::kindNeedsActivation(ObjectKind kind) noexcept {
         case ObjectKind::BlockD:
         case ObjectKind::BlockH:
         case ObjectKind::BlockS:
+        case ObjectKind::BlockJ:
+        case ObjectKind::BlockF:
             return false;
         default:
             return true;
@@ -87,6 +89,7 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::DashRing:        return ObjectKind::DashOrb;
         case GameObjectType::GravityDashRing: return ObjectKind::GravityDashOrb;
         case GameObjectType::TeleportOrb:     return ObjectKind::TeleportOrb;
+        case GameObjectType::CustomRing:      return ObjectKind::TriggerOrb;
 
         case GameObjectType::CubePortal:   return ObjectKind::PortalCube;
         case GameObjectType::ShipPortal:   return ObjectKind::PortalShip;
@@ -102,6 +105,8 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::GravityTogglePortal:  return ObjectKind::PortalGravityToggle;
         case GameObjectType::MiniSizePortal:       return ObjectKind::PortalMini;
         case GameObjectType::RegularSizePortal:    return ObjectKind::PortalRegular;
+        case GameObjectType::DualPortal:           return ObjectKind::PortalDual;
+        case GameObjectType::SoloPortal:           return ObjectKind::PortalSolo;
         case GameObjectType::TeleportPortal:       return ObjectKind::PortalTeleport;
 
         case GameObjectType::Special: {
@@ -109,6 +114,8 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
                 case 1755: return ObjectKind::BlockD;
                 case 1859: return ObjectKind::BlockH;
                 case 1829: return ObjectKind::BlockS;
+                case 1813: return ObjectKind::BlockJ;
+                case 2866: return ObjectKind::BlockF;
                 default:   return ObjectKind::None;
             }
         }
@@ -296,6 +303,11 @@ SimState LevelScanner::extractPlayerState(
     s.dashSpeed = PhysicsSim::horizontalSpeed(s);
     s.dartSlide = (player->m_stateDartSlide > 0);
     s.hitHeadSafe = (player->m_stateHitHead > 0);
+    s.noAutoJump = (player->m_stateNoAutoJump > 0);
+    s.flipGravityOnHead = (player->m_stateFlipGravity > 0);
+    s.forceAccelY = (player->m_stateForce > 0)
+        ? (player->m_stateForceVector.y * 2916.0f)
+        : 0.f;
 
     s.alive = !player->m_isDead;
 

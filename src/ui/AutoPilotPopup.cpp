@@ -124,7 +124,7 @@ bool AutoPilotPopup::init() {
     auto* clearSpr = ButtonSprite::create("Clear", 56, true, "goldFont.fnt", "GJ_button_06.png", 28.f, 0.58f);
     auto* clearBtn = Button::createWithNode(clearSpr, [this](Button*) {
         AutoPilotEngine::get().clearMacroForCurrentLevel();
-        Notification::create("Saved macro cleared", NotificationIcon::Info, 1.5f)->show();
+        Notification::create("Saved macro & level memory cleared", NotificationIcon::Info, 1.5f)->show();
         this->refreshStateLabels();
     });
     clearBtn->setPosition({ 254.f, 32.f });
@@ -157,9 +157,19 @@ void AutoPilotPopup::refreshStateLabels() {
     }
 
     if (m_macroStatusLabel) {
+        size_t memCount = engine.memoryEntryCount();
         if (engine.hasSavedMacroForCurrentLevel()) {
-            m_macroStatusLabel->setText("Saved 100% macro available for this level!");
+            m_macroStatusLabel->setText(
+                memCount > 0
+                    ? fmt::format("Saved 100% macro + {} memory entries!", memCount)
+                    : "Saved 100% macro available for this level!"
+            );
             m_macroStatusLabel->setColor(ccc3(105, 255, 150));
+        } else if (memCount > 0) {
+            m_macroStatusLabel->setText(
+                fmt::format("Level memory active ({} learned nodes) - no 100% macro yet", memCount)
+            );
+            m_macroStatusLabel->setColor(ccc3(145, 215, 255));
         } else {
             m_macroStatusLabel->setText("No 100% macro saved yet - run Solve Now or Hybrid Mode");
             m_macroStatusLabel->setColor(ccc3(210, 220, 235));

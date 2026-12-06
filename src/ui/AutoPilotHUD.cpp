@@ -103,20 +103,25 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         m_titleLabel->setColor(titleColor);
 
         std::string detailText;
+        std::string memTag = (snap.memoryNodes > 0)
+            ? fmt::format(" M:{}", snap.memoryNodes)
+            : std::string{};
         if (snap.mode == BotMode::Hybrid || snap.mode == BotMode::PracticeSolver) {
             detailText = fmt::format(
-                "{} | CP:{} Try:{} BT:{} | {:.1f}%",
+                "{} | CP:{} Try:{} BT:{}{} | {:.1f}%",
                 playerModeToString(snap.playerMode),
                 snap.solverStats.activeCheckpoints,
                 snap.solverStats.totalAttempts,
                 snap.solverStats.backtracks,
+                memTag,
                 snap.currentPercent
             );
         } else {
             detailText = fmt::format(
-                "{} | Tick:{} | {:.1f}%{}",
+                "{} | Tick:{}{} | {:.1f}%{}",
                 playerModeToString(snap.playerMode),
                 snap.currentTick,
+                memTag,
                 snap.currentPercent,
                 snap.hasSavedMacro ? " | Macro OK" : ""
             );

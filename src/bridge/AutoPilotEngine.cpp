@@ -244,6 +244,25 @@ asp::fs::Path AutoPilotEngine::macroPathForLevel(int levelId, std::string const&
     return dir / fmt::format("local_{}.json", safeName);
 }
 
+asp::fs::Path AutoPilotEngine::memoryPathForLevel(int levelId, std::string const& levelName) const {
+    auto dir = Mod::get()->getSaveDir() / "memory";
+    if (levelId > 0) {
+        return dir / fmt::format("level_{}.json", levelId);
+    }
+
+    std::string safeName;
+    safeName.reserve(levelName.size());
+    for (char c : levelName) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') {
+            safeName.push_back(c);
+        } else if (c == ' ') {
+            safeName.push_back('_');
+        }
+    }
+    if (safeName.empty()) safeName = "local_level";
+    return dir / fmt::format("local_{}.json", safeName);
+}
+
 bool AutoPilotEngine::loadMacroForCurrentLevel() {
     auto path = macroPathForLevel(m_levelId, m_levelName);
     auto readRes = utils::file::readString(path);
@@ -289,7 +308,44 @@ bool AutoPilotEngine::clearMacroForCurrentLevel() {
     m_savedMacro.clear();
     auto path = macroPathForLevel(m_levelId, m_levelName);
     (void)asp::fs::remove(path);
-    m_statusNote = "Macro cleared";
+    (void)clearMemoryForCurrentLevel();
+    m_statusNote = "Macro & memory cleared";
+    return true;
+}
+
+bool AutoPilotEngine::loadMemoryForCurrentLevel() {
+    auto path = memoryPathForLevel(m_levelId, m_levelName);
+    auto readRes = utils::file::readString(path);
+    if (!readRes) return false;
+    if (!m_memory.deserializeJson(readRes.unwrap())) {
+        return false;
+    }
+    log::info(
+        "GD AutoPilot loaded memory for '{}': {} danger zones, {} safe waypoints, {} trap orbs",
+        m_levelName, m_memory.dangerZoneCount(), m_memory.safeWaypointCount(), m_memory.trapOrbCount()
+    );
+    return true;
+}
+
+bool AutoPilotEngine::saveMemoryForCurrentLevel() {
+    if (!m_memory.isDirty()) return true;
+    auto dir = Mod::get()->getSaveDir() / "memory";
+    (void)utils::file::createDirectoryAll(dir);
+    auto path = memoryPathForLevel(m_levelId, m_levelName);
+    auto res = utils::file::writeString(path, m_memory.serializeJson());
+    if (!res) {
+        log::warn("AutoPilot failed to save level memory: {}", res.unwrapErr().toString());
+        return false;
+    }
+    m_memory.markClean();
+    return true;
+}
+
+bool AutoPilotEngine::clearMemoryForCurrentLevel() {
+    m_memory.clear();
+    m_runBreadcrumbs.clear();
+    auto path = memoryPathForLevel(m_levelId, m_levelName);
+    (void)asp::fs::remove(path);
     return true;
 }
 
@@ -322,6 +378,10 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_solver.reset();
     m_scanner.clear();
     m_savedMacro.clear();
+    m_memory.clear();
+    m_runBreadcrumbs.clear();
+    m_lastClickedOrbId = 0;
+    m_lastClickedOrbProgress = -1;
 
     if (level) {
         m_levelId = level->m_levelID.value();
@@ -333,6 +393,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
 
     m_recordingMacro.startRecording(m_levelId, m_levelName);
     (void)loadMacroForCurrentLevel();
+    (void)loadMemoryForCurrentLevel();
 }
 
 void AutoPilotEngine::onLevelReady(PlayLayer* playLayer) {
@@ -401,6 +462,8 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     ++m_planVersion;
     m_scanner.resetDynamicMotionTracking();
     m_prevDualMode = false;
+    m_lastClickedOrbId = 0;
+    m_lastClickedOrbProgress = -1;
 
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
@@ -470,6 +533,12 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
                 }
             }
             m_lastAnchorProgress = nextTick;
+            if (playLayer->m_player1) {
+                float restoredX = playLayer->m_player1->getPosition().x;
+                std::erase_if(m_runBreadcrumbs, [restoredX](Vec2 const& pt) {
+                    return pt.x > restoredX + 20.f;
+                });
+            }
             m_solver.onRespawnAtCheckpoint(frame);
         }
     } else {
@@ -477,6 +546,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
         m_lastAnchorProgress = 0;
         m_planStartProgress = 0;
         m_botUsedThisAttempt = m_config.enabled;
+        m_runBreadcrumbs.clear();
 
         if (m_config.mode == BotMode::Replay) {
             m_savedMacro.resetReplayCursor(0);
@@ -493,6 +563,7 @@ void AutoPilotEngine::onPostUpdate(PlayLayer* /*playLayer*/) {
 }
 
 void AutoPilotEngine::onLevelQuit() {
+    (void)saveMemoryForCurrentLevel();
     m_inLevel = false;
     m_isPlatformer = false;
     m_botUsedThisAttempt = false;
@@ -507,6 +578,10 @@ void AutoPilotEngine::onLevelQuit() {
     m_planner.reset();
     m_plannerP2.reset();
     m_solver.reset();
+    m_memory.clear();
+    m_runBreadcrumbs.clear();
+    m_lastClickedOrbId = 0;
+    m_lastClickedOrbProgress = -1;
     m_lastPlan = PlanResult{};
 }
 
@@ -527,6 +602,9 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
             ? playLayer->m_player1->getPosition()
             : cocos2d::CCPoint{ 0.f, kGroundFloorY + 15.f };
         m_solver.onCheckpointPlaced(frame, pos.x, pos.y, m_botHoldingP1);
+        if (m_solver.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0) {
+            m_memory.recordSafePath(m_solver.lastSafeSegment());
+        }
         m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
     }
 }
@@ -715,6 +793,45 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         && playLayer->m_isPracticeMode;
     bool useLiveAI = (m_config.mode == BotMode::Hybrid || m_config.mode == BotMode::LiveAI);
 
+    // Record breadcrumbs & track recently clicked orbs for persistent LevelMemory learning.
+    if (!isHalfTick) {
+        if (usePracticeSolver) {
+            m_solver.observePosition(p1State.x, p1State.y);
+        }
+        if (m_runBreadcrumbs.size() < 2048) {
+            if (m_runBreadcrumbs.empty()) {
+                m_runBreadcrumbs.push_back({ p1State.x, p1State.y });
+            } else {
+                Vec2 const& lastPt = m_runBreadcrumbs.back();
+                float dx = p1State.x - lastPt.x;
+                float dy = p1State.y - lastPt.y;
+                if (dx * dx + dy * dy >= 70.f * 70.f) {
+                    m_runBreadcrumbs.push_back({ p1State.x, p1State.y });
+                }
+            }
+        }
+    }
+
+    auto inspectUsedRings = [&](PlayerObject* p) {
+        if (!p || p->m_usedRings.empty()) return;
+        for (int ringId : p->m_usedRings) {
+            if (ringId != 0 && ringId != m_lastClickedOrbId) {
+                m_lastClickedOrbId = ringId;
+                m_lastClickedOrbProgress = frame;
+            }
+        }
+    };
+    inspectUsedRings(playLayer->m_player1);
+    if (playLayer->m_gameState.m_isDualMode && playLayer->m_player2
+        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode)) {
+        inspectUsedRings(playLayer->m_player2);
+    }
+    if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 408) {
+        // Survived >= 0.85s cleanly past the orb: exonerate it from fake/trap suspicion!
+        m_memory.recordOrbSucceeded(m_lastClickedOrbId);
+        m_lastClickedOrbId = 0;
+    }
+
     std::optional<bool> solverOverride;
     if (usePracticeSolver) {
         solverOverride = m_solver.decideInput(frame);
@@ -745,6 +862,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 10.f)));
         bool shipUrgentReplan = (p1State.mode == PlayerMode::Ship)
             && ((!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f) && m_ticksSinceReplan >= 2);
+        bool ufoUrgentReplan = (p1State.mode == PlayerMode::UFO || p1State.mode == PlayerMode::Swing)
+            && ((!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f) && m_ticksSinceReplan >= 2);
         bool robotActiveBoostReplan = (p1State.mode == PlayerMode::Robot)
             && p1State.robotBoosting
             && (m_ticksSinceReplan >= 2);
@@ -753,6 +872,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || touchingOrb
             || waveUrgentReplan
             || shipUrgentReplan
+            || ufoUrgentReplan
             || robotActiveBoostReplan;
 
         // Adaptive cadence: when cruising safely with ample clearance, follow the precomputed
@@ -771,6 +891,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 320.f,
                 PhysicsSim::horizontalSpeed(p1State) * (effLookaheadSec + 0.18f)
             );
+            float memMinX = p1State.goingLeft ? (p1State.x - lookaheadDist - 120.f) : (p1State.x - 120.f);
+            float memMaxX = p1State.goingLeft ? (p1State.x + 120.f) : (p1State.x + lookaheadDist + 120.f);
+            m_memory.queryWindow(memMinX, memMaxX, m_memorySliceScratch);
+            MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+
             if (isOnePlayerDual) {
                 SimState p2State = LevelScanner::extractPlayerState(
                     playLayer, playLayer->m_player2, m_botHoldingP1
@@ -781,7 +906,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                     m_nearbyScratch,
                     m_solver.deathZones(),
                     m_config,
-                    &p2State
+                    &p2State,
+                    memPtr
                 );
             } else {
                 m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch, false, frame);
@@ -789,7 +915,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                     p1State,
                     m_nearbyScratch,
                     m_solver.deathZones(),
-                    m_config
+                    m_config,
+                    nullptr,
+                    memPtr
                 );
             }
             ++m_planVersion;
@@ -849,7 +977,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.12f)
         );
         m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch, true, frame);
-        auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config);
+        float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDist - 120.f) : (p2State.x - 120.f);
+        float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDist + 120.f);
+        m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
+        MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+        auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr);
         applyButtonP2(playLayer, p2Plan.holdButton, frame);
     }
 
@@ -890,6 +1022,14 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
+    // Feed persistent LevelMemory: record death point & blame any orb clicked <= 0.55s ago!
+    m_memory.recordDeath(deathPos.x, deathPos.y);
+    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 264) {
+        m_memory.recordOrbLedToDeath(m_lastClickedOrbId);
+    }
+    m_lastClickedOrbId = 0;
+    m_lastClickedOrbProgress = -1;
+
     SolverAction action = m_solver.onPlayerDeath(
         deathFrame,
         deathPos.x,
@@ -899,9 +1039,12 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     );
 
     if (action == SolverAction::BacktrackPopCheckpoint && playLayer->m_isPracticeMode) {
+        auto const& btInfo = m_solver.lastBacktrackInfo();
+        m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
+
         if (playLayer->m_checkpointArray && playLayer->m_checkpointArray->count() > 0) {
             playLayer->removeCheckpoint(false);
-            m_statusNote = fmt::format("Backtracked (#{})", m_solver.stats().backtracks);
+            m_statusNote = fmt::format("Memorized dead-end (BT #{})", m_solver.stats().backtracks);
         }
     }
 }
@@ -914,6 +1057,9 @@ void AutoPilotEngine::onLevelComplete(PlayLayer* playLayer) {
     if (!m_config.enabled) return;
 
     if (m_config.mode != BotMode::Replay) {
+        m_memory.recordSafePath(m_runBreadcrumbs);
+        (void)saveMemoryForCurrentLevel();
+
         m_recordingMacro.markCompleted(finalFrame);
         m_savedMacro.loadMacro(m_recordingMacro.data());
         bool saved = saveMacroForCurrentLevel();
@@ -987,6 +1133,7 @@ HudSnapshot AutoPilotEngine::hudSnapshot() const {
     snap.playerMode = m_lastPlayerMode;
     snap.currentTick = m_currentProgress;
     snap.currentPercent = m_currentPercent;
+    snap.memoryNodes = memoryEntryCount();
     snap.solverStats = m_solver.stats();
     snap.statusNote = m_statusNote;
     return snap;

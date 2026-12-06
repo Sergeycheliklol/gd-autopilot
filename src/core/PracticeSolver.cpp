@@ -16,6 +16,9 @@ void PracticeSolver::reset() {
     m_currentAttemptIntervals.clear();
     m_blacklistedCheckpointX.clear();
     m_deathZones.clear();
+    m_attemptBreadcrumbs.clear();
+    m_lastSafeSegment.clear();
+    m_lastBacktrackInfo = BacktrackMemoryInfo{};
 
     CheckpointNode root{};
     root.tick = 0;
@@ -135,6 +138,20 @@ void PracticeSolver::observeAppliedInput(int currentProgress, bool holding) {
     }
 }
 
+void PracticeSolver::observePosition(float x, float y) {
+    if (m_attemptBreadcrumbs.size() >= 256) return;
+    if (m_attemptBreadcrumbs.empty()) {
+        m_attemptBreadcrumbs.push_back({ x, y });
+        return;
+    }
+    Vec2 const& last = m_attemptBreadcrumbs.back();
+    float dx = x - last.x;
+    float dy = y - last.y;
+    if (dx * dx + dy * dy >= 42.f * 42.f) {
+        m_attemptBreadcrumbs.push_back({ x, y });
+    }
+}
+
 void PracticeSolver::finalizeCurrentAttemptIntervals(int endTick) {
     if (m_trackingHold && endTick > m_currentHoldStart) {
         m_currentAttemptIntervals.push_back({ m_currentHoldStart, endTick });
@@ -216,10 +233,20 @@ void PracticeSolver::onCheckpointPlaced(int progress, float playerX, float playe
     node.bestXReached = playerX;
     node.trialEndTick = -1;
 
+    if (m_attemptBreadcrumbs.empty()
+        || std::abs(m_attemptBreadcrumbs.back().x - playerX) > 10.f
+        || std::abs(m_attemptBreadcrumbs.back().y - playerY) > 10.f) {
+        m_attemptBreadcrumbs.push_back({ playerX, playerY });
+    }
+    node.entryBreadcrumbs = m_attemptBreadcrumbs;
+    m_lastSafeSegment = m_attemptBreadcrumbs;
+
     m_stack.push_back(std::move(node));
     ++m_checkpointsPlaced;
 
     m_currentAttemptIntervals.clear();
+    m_attemptBreadcrumbs.clear();
+    m_attemptBreadcrumbs.push_back({ playerX, playerY });
     m_trackingHold = isHolding;
     m_currentHoldStart = progress;
 }
@@ -289,6 +316,19 @@ SolverAction PracticeSolver::onPlayerDeath(
         if (m_blacklistedCheckpointX.size() > 32) {
             m_blacklistedCheckpointX.erase(m_blacklistedCheckpointX.begin());
         }
+
+        // Capture full doomed-corridor breadcrumbs from parent fork -> doomed checkpoint -> death
+        // so LevelMemory can backpropagate the dead-end all the way back to the fork!
+        m_lastBacktrackInfo.doomedX = top.x;
+        m_lastBacktrackInfo.doomedY = top.y;
+        m_lastBacktrackInfo.forkX = (m_stack.size() >= 2) ? m_stack[m_stack.size() - 2].x : 0.f;
+        m_lastBacktrackInfo.doomedPath = top.entryBreadcrumbs;
+        m_lastBacktrackInfo.doomedPath.push_back({ top.x, top.y });
+        if (deathX > top.x + 20.f) {
+            m_lastBacktrackInfo.doomedPath.push_back({ deathX, deathY });
+        }
+
+        float const doomedX = top.x;
         m_stack.pop_back();
         ++m_backtracks;
 
@@ -296,7 +336,17 @@ SolverAction PracticeSolver::onPlayerDeath(
             auto& parent = m_stack.back();
             ++parent.stagnantAttempts;
             parent.lastDeathMode = modeAtDeath;
-            buildNextTrial(parent, deathProgress);
+            if (config.mode == BotMode::Hybrid) {
+                // Hand control straight back to LivePlanner + newly updated LevelMemory on respawn
+                // so the AI immediately takes the alternate fork instead of replaying the doomed genome!
+                if (parent.bestXReached >= doomedX - 30.f) {
+                    parent.bestGenome.clear();
+                }
+                parent.activeTrial.clear();
+                parent.trialEndTick = -1;
+            } else {
+                buildNextTrial(parent, deathProgress);
+            }
         }
         return SolverAction::BacktrackPopCheckpoint;
     }
@@ -314,6 +364,10 @@ void PracticeSolver::onRespawnAtCheckpoint(int restoredProgress) {
 
 void PracticeSolver::beginAttemptFromTop() {
     m_currentAttemptIntervals.clear();
+    m_attemptBreadcrumbs.clear();
+    if (!m_stack.empty()) {
+        m_attemptBreadcrumbs.push_back({ m_stack.back().x, m_stack.back().y });
+    }
     m_trackingHold = false;
     m_currentHoldStart = activeCheckpointTick();
 }

@@ -1,3 +1,4 @@
+#include "core/LevelMemory.hpp"
 #include "core/LivePlanner.hpp"
 #include "core/MacroManager.hpp"
 #include "core/PhysicsSim.hpp"
@@ -765,6 +766,273 @@ void testMacroCheckpointReleaseSync() {
     std::cout << "[PASS] testMacroCheckpointReleaseSync\n";
 }
 
+void testMemoryBrainAndMechanicsV2() {
+    // 1. Persistent Memory Fork Backpropagation + JSON Roundtrip:
+    //    Upper corridor looks wider & closer inside the 1.0s lookahead, but has a hidden dead-end
+    //    wall far ahead at x = 840. Without memory AI takes Upper; after recordDoomedPath + JSON
+    //    roundtrip, AI immediately steers into Lower and clears x = 900!
+    {
+        std::vector<WorldObject> objs;
+        int id = 2000;
+        // Upper ceiling wall (y = 340..390) & lower floor wall (y = 90..110)
+        // Divider wall (y = 200..230) from x = 180..900 -> Upper = [230..340] (110u), Lower = [110..200] (90u)
+        for (float x = 180.f; x < 900.f; x += 30.f) {
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 340.f, x + 30.f, 390.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 200.f, x + 30.f, 230.f } });
+            objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, 90.f,  x + 30.f, 110.f } });
+        }
+        // Hidden dead-end wall closing Upper corridor well past 1.0s lookahead (~311u)!
+        objs.push_back(WorldObject{ id++, ObjectKind::Solid, { 840.f, 230.f, 870.f, 340.f } });
+
+        SimState initShip{};
+        initShip.x = 0.f;
+        initShip.y = 245.f;
+        initShip.mode = PlayerMode::Ship;
+        initShip.playerSpeed = 0.9f;
+        initShip.hasCeiling = true;
+        initShip.floorY = kGroundFloorY;
+        initShip.ceilingY = kGroundFloorY + 300.f;
+
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.0f;
+        cfg.beamWidth = 28;
+        constexpr float dt = 1.f / 60.f;
+
+        // Pass A: Without LevelMemory -> Ship enters the wider Upper dead-end corridor!
+        {
+            SimState st = initShip;
+            LivePlanner planner;
+            ActivatedSet act{};
+            for (int step = 0; step < 55; ++step) {
+                auto plan = planner.plan(st, objs, {}, cfg);
+                PhysicsSim::step(st, plan.holdButton, dt, objs, act, 0.f);
+                assert(st.alive);
+            }
+            assert(st.x > 250.f && st.y > 230.f && "Without memory, Ship should enter the wider Upper corridor!");
+        }
+
+        // Record backtracked Upper dead-end corridor & verified Lower safe route, then serialize/deserialize JSON!
+        LevelMemory mem;
+        std::vector<Vec2> doomedUpper = {
+            { 40.f, 248.f }, { 100.f, 265.f }, { 160.f, 280.f },
+            { 220.f, 285.f }, { 300.f, 285.f }, { 400.f, 285.f },
+            { 500.f, 285.f }, { 600.f, 285.f }
+        };
+        mem.recordDoomedPath(doomedUpper, 30.f, 600.f, 285.f);
+        std::vector<Vec2> safeLower = {
+            { 140.f, 165.f }, { 220.f, 155.f }, { 320.f, 155.f }, { 450.f, 155.f }
+        };
+        mem.recordSafePath(safeLower);
+
+        std::string json = mem.serializeJson();
+        LevelMemory loaded;
+        assert(loaded.deserializeJson(json) && "LevelMemory JSON roundtrip must succeed!");
+        assert(loaded.dangerZoneCount() >= 4 && loaded.safeWaypointCount() >= 3);
+
+        // Pass B: With persisted LevelMemory -> Ship immediately dives into Lower corridor and beats the fork!
+        {
+            SimState st = initShip;
+            LivePlanner planner;
+            ActivatedSet act{};
+            MemorySlice slice;
+            for (int step = 0; step < 185; ++step) {
+                loaded.queryWindow(st.x - 100.f, st.x + 420.f, slice);
+                auto plan = planner.plan(st, objs, {}, cfg, nullptr, &slice);
+                PhysicsSim::step(st, plan.holdButton, dt, objs, act, 0.f);
+                assert(st.alive && "With LevelMemory, Ship must avoid doomed Upper fork and survive!");
+            }
+            assert(st.x > 900.f && st.y < 200.f && "Ship must take memorized Lower corridor cleanly past x=900!");
+        }
+    }
+
+    // 2. Fake / Trap Orb Learning & Self-Healing Exoneration:
+    {
+        std::vector<WorldObject> objs;
+        objs.push_back(WorldObject{ 2050, ObjectKind::YellowOrb, { 135.f, kGroundFloorY + 27.f, 171.f, kGroundFloorY + 63.f } });
+        // Elevated platform rewards clicking the orb when not marked as a trap.
+        objs.push_back(WorldObject{ 2051, ObjectKind::Solid, { 230.f, kGroundFloorY + 60.f, 600.f, kGroundFloorY + 90.f } });
+
+        SimState st{};
+        st.x = 150.f;
+        st.y = kGroundFloorY + 45.f;
+        st.vy = -40.f;
+        st.mode = PlayerMode::Cube;
+        st.floorY = kGroundFloorY;
+        st.onGround = false;
+        st.holding = false;
+
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.2f;
+        cfg.beamWidth = 28;
+
+        LivePlanner planner;
+        auto planNoMem = planner.plan(st, objs, {}, cfg);
+        assert(planNoMem.holdButton && "Without trap memory, AI should click Yellow Orb to ride elevated platform!");
+
+        LevelMemory mem;
+        mem.recordOrbLedToDeath(2050);
+        mem.recordOrbLedToDeath(2050);
+        MemorySlice slice;
+        mem.queryWindow(0.f, 700.f, slice);
+        assert(slice.trapOrbIds.size() == 1 && slice.trapOrbIds[0] == 2050);
+
+        planner.reset();
+        auto planTrap = planner.plan(st, objs, {}, cfg, nullptr, &slice);
+        assert(!planTrap.holdButton && "With trap orb memory, AI MUST skip the fake orb!");
+
+        mem.recordOrbSucceeded(2050);
+        assert(mem.trapOrbCount() == 0 && "Surviving past an orb must exonerate it from trap memory!");
+    }
+
+    // 3. Deadlocked 88% & GD 2.2 Mechanics: One-Way Passable Platform, J-Block, F-Block, Force, Dual/Solo, Spider!
+    {
+        constexpr float dt = 1.f / 60.f;
+
+        // 3a. One-way Passable platform: jump UP through underside, then land cleanly on top!
+        WorldObject passPlat{ 2100, ObjectKind::Solid, { 110.f, kGroundFloorY + 42.f, 360.f, kGroundFloorY + 54.f } };
+        passPlat.passable = true;
+        std::vector<WorldObject> passObjs{ passPlat };
+        SimState cube{};
+        cube.x = 135.f;
+        cube.y = kGroundFloorY + 15.f;
+        cube.mode = PlayerMode::Cube;
+        cube.floorY = kGroundFloorY;
+        cube.onGround = true;
+        ActivatedSet act{};
+        bool landedOnPassable = false;
+        for (int s = 0; s < 35; ++s) {
+            PhysicsSim::step(cube, s == 0, dt, passObjs, act, 0.f);
+            assert(cube.alive && "Cube jumping UP through a one-way Passable platform must survive!");
+            if (cube.onGround && cube.y > kGroundFloorY + 60.f) {
+                landedOnPassable = true;
+            }
+        }
+        assert(landedOnPassable && "Cube must land cleanly on top of a one-way Passable platform!");
+
+        // 3b. J-Block disables Cube auto-jump while holding!
+        std::vector<WorldObject> jObjs{
+            WorldObject{ 2101, ObjectKind::BlockJ, { 80.f, kGroundFloorY, 200.f, kGroundFloorY + 60.f } }
+        };
+        SimState jCube{};
+        jCube.x = 110.f;
+        jCube.y = kGroundFloorY + 18.f;
+        jCube.vy = -240.f;
+        jCube.mode = PlayerMode::Cube;
+        jCube.floorY = kGroundFloorY;
+        jCube.onGround = false;
+        jCube.holding = true;
+        ActivatedSet jAct{};
+        PhysicsSim::step(jCube, true, dt, jObjs, jAct, 0.f); // touches floor + J-block
+        PhysicsSim::step(jCube, true, dt, jObjs, jAct, 0.f); // continues holding
+        assert(jCube.alive && jCube.noAutoJump && jCube.onGround && jCube.vy == 0.f
+            && "J-Block must prevent Cube auto-jump while holding!");
+
+        // 3c. F-Block survives ceiling headbonk & flips gravity!
+        std::vector<WorldObject> fObjs{
+            WorldObject{ 2102, ObjectKind::BlockF, { 80.f, kGroundFloorY, 200.f, kGroundFloorY + 90.f } },
+            WorldObject{ 2103, ObjectKind::Solid,  { 80.f, kGroundFloorY + 60.f, 200.f, kGroundFloorY + 90.f } }
+        };
+        SimState fCube{};
+        fCube.x = 110.f;
+        fCube.y = kGroundFloorY + 42.f;
+        fCube.vy = 360.f;
+        fCube.mode = PlayerMode::Cube;
+        fCube.floorY = kGroundFloorY;
+        fCube.onGround = false;
+        ActivatedSet fAct{};
+        PhysicsSim::step(fCube, false, dt, fObjs, fAct, 0.f);
+        assert(fCube.alive && fCube.upsideDown && "F-Block must let Cube flip gravity on ceiling impact!");
+
+        // 3d. Force Block modifies vertical acceleration!
+        std::vector<WorldObject> empty;
+        ActivatedSet forceAct{};
+        SimState baseSt{};
+        baseSt.mode = PlayerMode::Cube;
+        baseSt.y = 200.f;
+        baseSt.onGround = false;
+        SimState forcedSt = baseSt;
+        forcedSt.forceAccelY = 1800.f;
+        PhysicsSim::step(baseSt, false, dt, empty, forceAct, 0.f);
+        PhysicsSim::step(forcedSt, false, dt, empty, forceAct, 0.f);
+        assert(forcedSt.vy > baseSt.vy + 20.f && "Force Block vertical acceleration must accelerate player!");
+
+        // 3e. Dual / Solo Portal metrics & Spider teleport onto Passable ceiling!
+        std::vector<WorldObject> portalObjs{
+            WorldObject{ 2104, ObjectKind::PortalDual, { 100.f, 90.f, 130.f, 240.f } },
+            WorldObject{ 2105, ObjectKind::PortalSolo, { 160.f, 90.f, 190.f, 240.f } }
+        };
+        SimState pSt{};
+        pSt.x = 110.f;
+        pSt.y = 120.f;
+        pSt.onGround = true;
+        ActivatedSet pAct{};
+        StepMetrics dm = PhysicsSim::step(pSt, false, dt, portalObjs, pAct, 0.f);
+        assert(dm.enteredDualPortal && "PortalDual must signal enteredDualPortal!");
+        pSt.x = 170.f;
+        StepMetrics sm = PhysicsSim::step(pSt, false, dt, portalObjs, pAct, 0.f);
+        assert(sm.exitedDualPortal && "PortalSolo must signal exitedDualPortal!");
+
+        WorldObject spiderCeil{ 2106, ObjectKind::Solid, { 90.f, kGroundFloorY + 150.f, 240.f, kGroundFloorY + 162.f } };
+        spiderCeil.passable = true;
+        std::vector<WorldObject> spiderObjs{ spiderCeil };
+        SimState spider{};
+        spider.x = 140.f;
+        spider.y = kGroundFloorY + 15.f;
+        spider.mode = PlayerMode::Spider;
+        spider.floorY = kGroundFloorY;
+        spider.ceilingY = kGroundFloorY + 300.f;
+        spider.onGround = true;
+        ActivatedSet spAct{};
+        PhysicsSim::step(spider, true, dt, spiderObjs, spAct, 0.f);
+        assert(spider.alive && spider.upsideDown && spider.onGround
+            && std::abs(spider.y - (kGroundFloorY + 135.f)) < 1.f
+            && "Spider must teleport and land cleanly on a Passable ceiling platform!");
+    }
+
+    // 4. Deadlocked 89%-95% 3x Speed UFO Gauntlet (rapid alternating high/low barriers with double-tap)!
+    {
+        std::vector<WorldObject> objs;
+        int id = 2200;
+        auto addGate = [&](float x, float gapLo, float gapHi) {
+            if (gapLo > kGroundFloorY + 2.f) {
+                objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, kGroundFloorY, x + 36.f, gapLo } });
+            }
+            if (gapHi < kGroundFloorY + 298.f) {
+                objs.push_back(WorldObject{ id++, ObjectKind::Solid, { x, gapHi, x + 36.f, kGroundFloorY + 300.f } });
+            }
+        };
+        addGate(220.f, 125.f, 230.f); // Low gate
+        addGate(420.f, 235.f, 340.f); // High gate (requires rapid climb!)
+        addGate(630.f, 125.f, 230.f); // Low gate (drop & catch!)
+        addGate(820.f, 230.f, 335.f); // Second high gate!
+
+        SimState ufo{};
+        ufo.x = 0.f;
+        ufo.y = 180.f;
+        ufo.mode = PlayerMode::UFO;
+        ufo.playerSpeed = 1.3f; // 3x Deadlocked UFO speed (468 u/s)!
+        ufo.hasCeiling = true;
+        ufo.floorY = kGroundFloorY;
+        ufo.ceilingY = kGroundFloorY + 300.f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+
+        ActivatedSet act{};
+        constexpr float dt = 1.f / 60.f;
+        for (int step = 0; step < 120; ++step) {
+            auto plan = planner.plan(ufo, objs, {}, cfg);
+            PhysicsSim::step(ufo, plan.holdButton, dt, objs, act, 0.f);
+            assert(ufo.alive && "3x UFO AI must clear rapid alternating high/low barriers!");
+        }
+        assert(ufo.x > 880.f);
+    }
+
+    std::cout << "[PASS] testMemoryBrainAndMechanicsV2\n";
+}
+
 } // namespace
 
 int main() {
@@ -779,6 +1047,7 @@ int main() {
     testDeadlocked69TransitionsAndPerf();
     testPracticeSolverBacktracks();
     testMacroCheckpointReleaseSync();
-    std::cout << "All GD AutoPilot v1.9.0 core tests passed!\n";
+    testMemoryBrainAndMechanicsV2();
+    std::cout << "All GD AutoPilot v2.0.0 core tests passed!\n";
     return 0;
 }

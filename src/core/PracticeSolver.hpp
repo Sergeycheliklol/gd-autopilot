@@ -30,6 +30,13 @@ struct SolverStats {
     bool usingMutatedTrial = false;
 };
 
+struct BacktrackMemoryInfo {
+    float forkX = 0.f;
+    float doomedX = 0.f;
+    float doomedY = 0.f;
+    std::vector<Vec2> doomedPath;
+};
+
 // Brain 2: Practice-Mode Exact-Physics Backtrack & Gamemode-Aware Evolutionary Solver.
 // Synchronized directly with GD 2.2's m_gameState.m_currentProgress (480 units/sec).
 class PracticeSolver {
@@ -42,6 +49,7 @@ public:
 
     std::optional<bool> decideInput(int currentProgress) const noexcept;
     void observeAppliedInput(int currentProgress, bool holding);
+    void observePosition(float x, float y);
 
     [[nodiscard]] bool shouldPlaceCheckpoint(
         int currentProgress,
@@ -66,6 +74,8 @@ public:
 
     [[nodiscard]] int activeCheckpointTick() const noexcept;
     [[nodiscard]] std::vector<DeathZone> const& deathZones() const noexcept { return m_deathZones; }
+    [[nodiscard]] BacktrackMemoryInfo const& lastBacktrackInfo() const noexcept { return m_lastBacktrackInfo; }
+    [[nodiscard]] std::vector<Vec2> const& lastSafeSegment() const noexcept { return m_lastSafeSegment; }
     [[nodiscard]] SolverStats stats() const noexcept;
 
 private:
@@ -84,6 +94,7 @@ private:
 
         std::vector<HoldInterval> bestGenome;
         std::vector<HoldInterval> activeTrial;
+        std::vector<Vec2> entryBreadcrumbs;
         int trialEndTick = -1;
     };
 
@@ -101,6 +112,9 @@ private:
 
     std::vector<float> m_blacklistedCheckpointX;
     std::vector<DeathZone> m_deathZones;
+    std::vector<Vec2> m_attemptBreadcrumbs;
+    std::vector<Vec2> m_lastSafeSegment;
+    BacktrackMemoryInfo m_lastBacktrackInfo{};
 
     int m_totalAttempts = 0;
     int m_checkpointsPlaced = 0;

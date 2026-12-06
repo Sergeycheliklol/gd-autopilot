@@ -232,11 +232,27 @@ void PhysicsSim::performSpiderTeleport(
         ? (state.hasCeiling ? (state.ceilingY - half) : (state.y + 300.f))
         : (state.floorY + half);
 
-    // Search for the nearest solid surface directly above/below player X.
+    // Search for the nearest solid/slope surface directly above/below player X.
     for (auto const& obj : objects) {
-        if (obj.kind != ObjectKind::Solid && obj.kind != ObjectKind::Breakable) continue;
-        if (obj.passable) continue;
+        if (obj.kind != ObjectKind::Solid
+            && obj.kind != ObjectKind::Breakable
+            && obj.kind != ObjectKind::Slope) {
+            continue;
+        }
         if (state.x + half * 0.8f < obj.hitbox.minX || state.x - half * 0.8f > obj.hitbox.maxX) {
+            continue;
+        }
+        if (obj.kind == ObjectKind::Slope) {
+            bool ceilSlope = isSlopeCeiling(obj.slopeDirection);
+            if (goingUp != ceilSlope) continue;
+            float sy = evalSlopeSurfaceY(obj, state.x);
+            if (goingUp) {
+                float candidate = sy - half;
+                if (candidate >= state.y && candidate < targetY) targetY = candidate;
+            } else {
+                float candidate = sy + half;
+                if (candidate <= state.y && candidate > targetY) targetY = candidate;
+            }
             continue;
         }
         if (goingUp) {
@@ -316,7 +332,11 @@ StepMetrics PhysicsSim::step(
 
         switch (state.mode) {
             case PlayerMode::Cube: {
-                if (state.onGround && holdButton) {
+                // J-Block (ID 1813 / m_stateNoAutoJump): disables Cube auto-jump on continued hold!
+                bool const canCubeJump = state.noAutoJump
+                    ? (risingEdge || state.jumpBuffered)
+                    : holdButton;
+                if (state.onGround && canCubeJump) {
                     state.vy = cubeJumpVelocity(state) * gravSign;
                     startVy = state.vy;
                     state.onGround = false;
@@ -484,6 +504,21 @@ StepMetrics PhysicsSim::step(
             }
         }
 
+        // Apply live GD 2.2 Force Block vertical acceleration when active (exact modeForceScale).
+        if (std::abs(state.forceAccelY) > 1.f && state.mode != PlayerMode::Wave) {
+            float modeForceScale = 1.0f;
+            switch (state.mode) {
+                case PlayerMode::Ship:  modeForceScale = state.mini ? 0.5875f : 0.47f; break;
+                case PlayerMode::UFO:   modeForceScale = state.mini ? 0.725f : 0.58f; break;
+                case PlayerMode::Swing: modeForceScale = state.mini ? 0.615f : 0.40f; break;
+                case PlayerMode::Ball:
+                case PlayerMode::Spider: modeForceScale = 0.60f; break;
+                case PlayerMode::Robot: modeForceScale = 0.90f; break;
+                default: break;
+            }
+            state.vy += state.forceAccelY * modeForceScale * dt;
+        }
+
         state.x += vx * dirX * dt;
         state.y += 0.5f * (startVy + state.vy) * dt;
     }
@@ -526,10 +561,12 @@ StepMetrics PhysicsSim::step(
     Rect pInner = innerRect(state);
     constexpr float kSnapTolerance = 11.5f;
 
-    // Pre-pass: Special modifier blocks (D-block Wave slide, H-block safe headbonk, S-block dash stop)
+    // Pre-pass: Special modifier blocks (D / H / S / J / F blocks)
     // are processed before Solid/Slope collisions in GD's collisionCheckObjects.
     bool touchedDBlock = false;
     bool touchedHBlock = false;
+    bool touchedJBlock = false;
+    bool touchedFBlock = false;
     for (auto const& obj : objects) {
         if (obj.kind == ObjectKind::BlockD) {
             if (pOuter.intersects(obj.hitbox)) {
@@ -545,6 +582,16 @@ StepMetrics PhysicsSim::step(
             if (pOuter.intersects(obj.hitbox)) {
                 state.isDashing = false;
             }
+        } else if (obj.kind == ObjectKind::BlockJ) {
+            if (pOuter.intersects(obj.hitbox)) {
+                touchedJBlock = true;
+                state.noAutoJump = true;
+            }
+        } else if (obj.kind == ObjectKind::BlockF) {
+            if (pOuter.intersects(obj.hitbox)) {
+                touchedFBlock = true;
+                state.flipGravityOnHead = true;
+            }
         }
     }
 
@@ -559,6 +606,8 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::BlockD:
             case ObjectKind::BlockH:
             case ObjectKind::BlockS:
+            case ObjectKind::BlockJ:
+            case ObjectKind::BlockF:
                 break;
 
             case ObjectKind::Hazard: {
@@ -601,10 +650,8 @@ StepMetrics PhysicsSim::step(
 
             case ObjectKind::Solid:
             case ObjectKind::Breakable: {
-                if (obj.passable) break;
-
-                // Wave dies on touching any Solid block unless currently protected by a D-block!
-                if (state.mode == PlayerMode::Wave && !state.dartSlide) {
+                // Wave dies on touching any non-passable Solid block unless protected by a D-block!
+                if (state.mode == PlayerMode::Wave && !state.dartSlide && !obj.passable) {
                     float dist = rectDistance(pOuter, obj.hitbox);
                     if (dist < metrics.nearestHazardDist) {
                         metrics.nearestHazardDist = dist;
@@ -617,12 +664,12 @@ StepMetrics PhysicsSim::step(
                 }
 
                 if (!pOuter.intersects(obj.hitbox)) {
-                    // In flying modes (Ship/UFO/Swing), track clearance to solid pillars/walls
+                    // In flying modes (Ship/UFO/Swing), track clearance to non-passable solid walls
                     // so the planner naturally centers inside gaps instead of skimming block corners.
                     bool flyingMode = (state.mode == PlayerMode::Ship
                         || state.mode == PlayerMode::UFO
                         || state.mode == PlayerMode::Swing);
-                    if (flyingMode) {
+                    if (flyingMode && !obj.passable) {
                         float dist = rectDistance(pOuter, obj.hitbox);
                         if (dist < metrics.nearestHazardDist) {
                             metrics.nearestHazardDist = dist;
@@ -632,6 +679,8 @@ StepMetrics PhysicsSim::step(
                 }
 
                 // Determine whether we are landing on top, hitting underside, or crashing into side.
+                // CRITICAL: `obj.passable == true` in GD means ONE-WAY PLATFORM (landable from above in
+                // normal gravity or below in inverted gravity, harmlessly passable from underneath/sides!).
                 float prevBottom = prevY - half;
                 float prevTop = prevY + half;
 
@@ -645,6 +694,9 @@ StepMetrics PhysicsSim::step(
                     || (state.mode == PlayerMode::Wave && state.dartSlide);
 
                 if (fromTop) {
+                    if (obj.passable && state.upsideDown) {
+                        break; // Pass straight through one-way platform from top when inverted.
+                    }
                     if (!state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.maxY + half;
                         if (state.vy < 0.f) state.vy = 0.f;
@@ -659,12 +711,23 @@ StepMetrics PhysicsSim::step(
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                    } else if (state.flipGravityOnHead) {
+                        // F-Block (ID 2866): survive headbonk and flip gravity!
+                        state.y = obj.hitbox.maxY + half;
+                        state.vy = 0.f;
+                        state.upsideDown = false;
+                        landedThisStep = true;
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
                     } else {
                         // Upside-down Cube/Robot hitting head on top surface of a block.
                         state.alive = false;
                         return metrics;
                     }
                 } else if (fromBottom) {
+                    if (obj.passable && !state.upsideDown) {
+                        break; // Jump straight up through one-way platform from underneath!
+                    }
                     if (state.upsideDown || canSlideCeiling) {
                         state.y = obj.hitbox.minY - half;
                         if (state.vy > 0.f) state.vy = 0.f;
@@ -679,6 +742,14 @@ StepMetrics PhysicsSim::step(
                         }
                         pOuter = outerRect(state);
                         pInner = innerRect(state);
+                    } else if (state.flipGravityOnHead) {
+                        // F-Block (ID 2866): survive ceiling headbonk and flip to upside-down!
+                        state.y = obj.hitbox.minY - half;
+                        state.vy = 0.f;
+                        state.upsideDown = true;
+                        landedThisStep = true;
+                        pOuter = outerRect(state);
+                        pInner = innerRect(state);
                     } else if (obj.kind == ObjectKind::Breakable) {
                         // Normal Cube/Robot breaks breakable block on headbonk instead of dying.
                         state.vy = -80.f;
@@ -687,7 +758,7 @@ StepMetrics PhysicsSim::step(
                         state.alive = false;
                         return metrics;
                     }
-                } else if (pInner.intersects(obj.hitbox)) {
+                } else if (!obj.passable && pInner.intersects(obj.hitbox)) {
                     // Inner crush hitbox hit the front/interior of a solid block.
                     state.alive = false;
                     return metrics;
@@ -821,7 +892,8 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::SpiderOrb:
             case ObjectKind::DashOrb:
             case ObjectKind::GravityDashOrb:
-            case ObjectKind::TeleportOrb: {
+            case ObjectKind::TeleportOrb:
+            case ObjectKind::TriggerOrb: {
                 if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox.expanded(4.f))) break;
                 if (!(risingEdge || state.jumpBuffered)) break;
@@ -940,6 +1012,9 @@ StepMetrics PhysicsSim::step(
                         }
                         break;
                     }
+                    case ObjectKind::TriggerOrb:
+                        // CustomRing / Toggle Orb: triggers group effects without altering velocity.
+                        break;
                     default:
                         break;
                 }
@@ -960,6 +1035,8 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::PortalGravityToggle:
             case ObjectKind::PortalMini:
             case ObjectKind::PortalRegular:
+            case ObjectKind::PortalDual:
+            case ObjectKind::PortalSolo:
             case ObjectKind::PortalTeleport:
             case ObjectKind::TriggerReverse:
             case ObjectKind::PortalSpeedSlow:
@@ -1041,6 +1118,12 @@ StepMetrics PhysicsSim::step(
                     case ObjectKind::PortalRegular:
                         state.mini = false;
                         break;
+                    case ObjectKind::PortalDual:
+                        metrics.enteredDualPortal = true;
+                        break;
+                    case ObjectKind::PortalSolo:
+                        metrics.exitedDualPortal = true;
+                        break;
                     case ObjectKind::PortalTeleport:
                         if (obj.hasTeleportTarget) {
                             if (!obj.teleportIgnoreX) {
@@ -1093,9 +1176,11 @@ StepMetrics PhysicsSim::step(
         }
     }
 
-    // Refresh D-block / H-block temporary flags so they only persist while touching those blocks.
+    // Refresh temporary modifier block flags so they only persist while touching those blocks.
     state.dartSlide = touchedDBlock;
     state.hitHeadSafe = touchedHBlock;
+    state.noAutoJump = touchedJBlock;
+    state.flipGravityOnHead = touchedFBlock;
 
     if (landedThisStep) {
         state.onGround = true;

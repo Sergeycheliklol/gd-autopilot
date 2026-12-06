@@ -16,6 +16,7 @@ jobs:
         run: |
           g++ -std=c++23 -O2 -Wall -Wextra -Isrc \
             src/core/PhysicsSim.cpp \
+            src/core/LevelMemory.cpp \
             src/core/LivePlanner.cpp \
             src/core/PracticeSolver.cpp \
             src/core/MacroManager.cpp \

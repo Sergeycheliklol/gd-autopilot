@@ -90,7 +90,8 @@ inline bool isOrbKind(ObjectKind k) noexcept {
         || k == ObjectKind::SpiderOrb
         || k == ObjectKind::DashOrb
         || k == ObjectKind::GravityDashOrb
-        || k == ObjectKind::TeleportOrb;
+        || k == ObjectKind::TeleportOrb
+        || k == ObjectKind::TriggerOrb;
 }
 
 } // namespace
@@ -119,14 +120,17 @@ int LivePlanner::stateBucketKey(BeamNode const& node) noexcept {
     SimState const& state = node.state;
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
+    bool const isUFO = (state.mode == PlayerMode::UFO);
+    bool const isSwing = (state.mode == PlayerMode::Swing);
     bool const isRobot = (state.mode == PlayerMode::Robot);
-    float const yStep = isWave ? 6.f : (isShip ? 12.f : (isRobot ? 14.f : 11.f));
+    float const yStep = isWave ? 6.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f));
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
     // Use std::round for vy so vy == 0 sits centered in bucket 0 (prevents vy=-1 from trapping
-    // accelerating Ship dives inside the same bucket as level flight!).
+    // accelerating Ship/UFO/Swing dives inside the same bucket as level flight!).
+    float const vyStep = isShip ? 38.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f));
     int vyBucket = isWave
         ? (state.holding ? 1 : 0)
-        : static_cast<int>(std::round(state.vy / (isShip ? 38.f : (isRobot ? 120.f : 90.f))));
+        : static_cast<int>(std::round(state.vy / vyStep));
     int flags = (static_cast<int>(state.mode) & 7)
         | (state.upsideDown ? 8 : 0)
         | (state.mini ? 16 : 0)
@@ -154,13 +158,19 @@ float LivePlanner::evaluateNode(
     float horizonSec,
     bool prevCommittedAction,
     bool hasCommittedAction,
-    std::span<DeathZone const> deathZones
+    std::span<DeathZone const> deathZones,
+    MemorySlice const* memory
 ) noexcept {
     float score = 0.f;
     bool const isWave = (node.state.mode == PlayerMode::Wave)
         || (node.hasDual && node.dualState.mode == PlayerMode::Wave);
     bool const isShip = !isWave && (node.state.mode == PlayerMode::Ship
         || (node.hasDual && node.dualState.mode == PlayerMode::Ship));
+    bool const isUfoOrSwing = !isWave && !isShip && (
+        node.state.mode == PlayerMode::UFO
+        || node.state.mode == PlayerMode::Swing
+        || (node.hasDual && (node.dualState.mode == PlayerMode::UFO || node.dualState.mode == PlayerMode::Swing))
+    );
 
     // 1. Survival is the #1 invariant.
     if (node.state.alive) {
@@ -170,10 +180,10 @@ float LivePlanner::evaluateNode(
     }
 
     // 2. Local hazard margin: center tightly between real slopes/walls/hazards.
-    //    Wave & Ship strongly reward staying centered inside real corridors!
-    float const marginCap = isWave ? 22.f : (isShip ? 24.f : 18.f);
-    float const marginWeight = isWave ? 12.0f : (isShip ? 11.0f : 8.0f);
-    float const dangerWeight = isWave ? 95.0f : (isShip ? 90.0f : 65.0f);
+    //    Wave, Ship, UFO & Swing strongly reward staying centered inside real corridors!
+    float const marginCap = isWave ? 22.f : (isShip ? 24.f : (isUfoOrSwing ? 22.f : 18.f));
+    float const marginWeight = isWave ? 12.0f : (isShip ? 11.0f : (isUfoOrSwing ? 10.0f : 8.0f));
+    float const dangerWeight = isWave ? 95.0f : (isShip ? 90.0f : (isUfoOrSwing ? 85.0f : 65.0f));
     float tightMargin = std::min(node.minClearance, marginCap);
     score += tightMargin * marginWeight;
     score -= node.dangerExposure * dangerWeight;
@@ -190,12 +200,12 @@ float LivePlanner::evaluateNode(
     }
 
     // 4. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
-    //    Keep portal-span pull mild in Wave & Ship so it never fights off-center corridors!
+    //    Keep portal-span pull mild so it never fights off-center corridors!
     if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
         float halfSpan = std::max(0.5f * (node.state.ceilingY - node.state.floorY), 30.f);
         float normDist = std::abs(node.state.y - midY) / halfSpan;
-        float spanPull = isWave ? 8.f : (isShip ? 12.f : 42.f);
+        float spanPull = isWave ? 8.f : (isShip ? 12.f : (isUfoOrSwing ? 14.f : 42.f));
         score -= normDist * spanPull;
 
         if (node.state.mode == PlayerMode::Ship || node.state.mode == PlayerMode::Swing) {
@@ -203,13 +213,13 @@ float LivePlanner::evaluateNode(
         }
     }
 
-    // 5. Switch penalty: light in Wave/Ship so crisp spam and straight-fly stay responsive!
-    float const switchCost = isWave ? 0.25f : (isShip ? 0.55f : 2.2f);
+    // 5. Switch penalty: light in Wave/Ship/UFO/Swing so crisp spam & double-taps stay responsive!
+    float const switchCost = isWave ? 0.25f : (isShip ? 0.55f : (isUfoOrSwing ? 0.65f : 2.2f));
     score -= static_cast<float>(node.switches) * switchCost;
 
     // 6. Small plan continuity bonus prevents oscillation on equal-value frames.
     if (hasCommittedAction && node.firstAction == prevCommittedAction && node.state.alive) {
-        score += isWave ? 1.0f : (isShip ? 2.0f : 4.0f);
+        score += isWave ? 1.0f : (isShip ? 2.0f : (isUfoOrSwing ? 1.5f : 4.0f));
     }
 
     // 7. Escalating real-engine DeathZone avoidance:
@@ -234,6 +244,56 @@ float LivePlanner::evaluateNode(
         }
     }
 
+    // 8. Persistent LevelMemory guidance:
+    //    - Strongly steer away from backpropagated dead-end memory corridors BEFORE entering the fork!
+    //    - Gently reward following memorized verified safe waypoints.
+    //    - Strongly avoid clicking proven fake/trap orbs!
+    if (memory && !memory->empty()) {
+        if (node.pathCount > 0) {
+            float backtrackPenaltyTotal = 0.f;
+            for (auto const& dz : memory->dangerZones) {
+                float const r2 = dz.radius * dz.radius;
+                for (uint8_t i = 0; i < node.pathCount; ++i) {
+                    float dx = node.path[i].x - dz.x;
+                    float dy = node.path[i].y - dz.y;
+                    if (dx * dx + dy * dy < r2) {
+                        if (dz.fromBacktrack) {
+                            backtrackPenaltyTotal += 4200.f + 450.f * static_cast<float>(std::min(dz.weight, 8));
+                        } else {
+                            score -= 180.f * static_cast<float>(std::min(dz.weight, 8));
+                        }
+                        break;
+                    }
+                }
+            }
+            // Cap backtrack corridor penalty below survival delta (20000) so an alive path still
+            // beats frame-1 suicide if all visible options are penalized, while any clean fork
+            // corridor wins effortlessly by >6000 pts!
+            score -= std::min(backtrackPenaltyTotal, 14000.f);
+
+            float safeBonusTotal = 0.f;
+            constexpr float kSafeWpRadius2 = 44.f * 44.f;
+            for (auto const& wp : memory->safeWaypoints) {
+                for (uint8_t i = 0; i < node.pathCount; ++i) {
+                    float dx = node.path[i].x - wp.x;
+                    float dy = node.path[i].y - wp.y;
+                    if (dx * dx + dy * dy < kSafeWpRadius2) {
+                        safeBonusTotal += 55.f * static_cast<float>(std::min(wp.confidence, 4));
+                        break;
+                    }
+                }
+            }
+            score += std::min(safeBonusTotal, 440.f);
+        }
+
+        for (int trapId : memory->trapOrbIds) {
+            if (node.activated.contains(trapId)
+                || (node.hasDual && node.dualActivated.contains(trapId))) {
+                score -= 4800.f;
+            }
+        }
+    }
+
     return score;
 }
 
@@ -242,7 +302,8 @@ PlanResult LivePlanner::plan(
     std::span<WorldObject const> nearbyObjects,
     std::span<DeathZone const> deathZones,
     BotConfig const& config,
-    SimState const* dualPartner
+    SimState const* dualPartner,
+    MemorySlice const* memory
 ) {
     PlanResult result{};
     if (!currentState.alive) {
@@ -305,7 +366,9 @@ PlanResult LivePlanner::plan(
         || currentState.isDashing
         || hasDual;
 
-    if (nearbyObjects.empty() && !needsHover && currentState.onGround) {
+    MemorySlice const* activeMemory = (memory && !memory->empty()) ? memory : nullptr;
+
+    if (nearbyObjects.empty() && !needsHover && currentState.onGround && !activeMemory) {
         result.holdButton = false;
         result.survivedHorizon = true;
         result.survivedSeconds = horizonSec;
@@ -426,16 +489,24 @@ PlanResult LivePlanner::plan(
                 || (parent.hasDual && parent.dualState.mode == PlayerMode::Wave);
             bool const parentShip = !parentWave && (parent.state.mode == PlayerMode::Ship
                 || (parent.hasDual && parent.dualState.mode == PlayerMode::Ship));
+            bool const parentUfoOrSwing = !parentWave && !parentShip && (
+                parent.state.mode == PlayerMode::UFO
+                || parent.state.mode == PlayerMode::Swing
+                || (parent.hasDual && (parent.dualState.mode == PlayerMode::UFO || parent.dualState.mode == PlayerMode::Swing))
+            );
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = hasNearbyOrb(parent.state, stepObjects)
                 || (parent.hasDual && hasNearbyOrb(parent.dualState, stepObjects));
             bool allowPulse4 = (parentWave || parentShip) && (steps >= 2);
-            bool allowTap = !allowPulse4 && (steps >= 2)
+            bool allowTap4 = parentUfoOrSwing && (steps >= 2);
+            bool allowTap = !allowPulse4 && !allowTap4 && (steps >= 2)
                 && (isTapCapableMode(parent.state.mode, parent.state.onGround)
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting))
                     || orbNear);
 
-            int const numActions = allowPulse4 ? 4 : (allowTap ? 3 : 2);
+            int const numActions = allowPulse4
+                ? 4
+                : (allowTap4 ? ((steps == 2 && parent.lastAction) ? 3 : 4) : (allowTap ? 3 : 2));
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
                 BeamNode child = parent;
@@ -444,7 +515,34 @@ PlanResult LivePlanner::plan(
 
                 for (int s = 0; s < steps; ++s) {
                     bool input = false;
-                    if (actionIdx == 0) {
+                    if (allowTap4) {
+                        // Crisp UFO / Swing tap matrix: glide, immediate single-tap, delayed tap,
+                        // and rapid 3x-speed double-tap (T,F,T) without locking out next-segment taps!
+                        if (!parent.lastAction) {
+                            if (steps == 2) {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = (s == 0);
+                                else if (actionIdx == 2) input = (s == 1);
+                                else                     input = true;
+                            } else {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = (s == 0);
+                                else if (actionIdx == 2) input = (s == 1);
+                                else                     input = (s == 0 || s == 2);
+                            }
+                        } else {
+                            if (steps == 2) {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = true;
+                                else                     input = (s == 1);
+                            } else {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = true;
+                                else if (actionIdx == 2) input = (s == 1);
+                                else                     input = (s == 2);
+                            }
+                        }
+                    } else if (actionIdx == 0) {
                         input = false;
                     } else if (actionIdx == 1) {
                         input = true;
@@ -472,6 +570,7 @@ PlanResult LivePlanner::plan(
                     child.lastAction = input;
                     child.pushAction(input);
 
+                    bool const hadDualBeforeStep = child.hasDual;
                     StepMetrics m = PhysicsSim::step(
                         child.state,
                         input,
@@ -482,7 +581,8 @@ PlanResult LivePlanner::plan(
                     );
 
                     float stepClearance = m.nearestHazardDist;
-                    if (child.hasDual) {
+                    bool dualExitedThisStep = m.exitedDualPortal;
+                    if (hadDualBeforeStep) {
                         StepMetrics m2 = PhysicsSim::step(
                             child.dualState,
                             input,
@@ -492,9 +592,24 @@ PlanResult LivePlanner::plan(
                             pad
                         );
                         stepClearance = std::min(stepClearance, m2.nearestHazardDist);
+                        if (m2.exitedDualPortal) {
+                            dualExitedThisStep = true;
+                        }
                         if (!child.dualState.alive) {
                             child.state.alive = false;
                         }
+                    }
+
+                    // Anticipate Dual / Solo portal transitions inside the lookahead horizon!
+                    if (m.enteredDualPortal && !child.hasDual && child.state.alive) {
+                        child.hasDual = true;
+                        child.dualState = child.state;
+                        child.dualState.upsideDown = !child.state.upsideDown;
+                        child.dualState.vy = 0.f;
+                        child.dualState.onGround = false;
+                        child.dualActivated = child.activated;
+                    } else if (dualExitedThisStep && child.hasDual) {
+                        child.hasDual = false;
                     }
 
                     if (m.jumped) {
@@ -508,7 +623,7 @@ PlanResult LivePlanner::plan(
                     if (stepClearance < child.minClearance) {
                         child.minClearance = stepClearance;
                     }
-                    float const dangerRange = (parentWave || parentShip) ? 24.f : 18.f;
+                    float const dangerRange = (parentWave || parentShip || parentUfoOrSwing) ? 24.f : 18.f;
                     if (stepClearance < dangerRange) {
                         float ratio = 1.f - (stepClearance / dangerRange);
                         child.dangerExposure += ratio * ratio * (waveHighRate ? 0.5f : 1.0f);
@@ -522,7 +637,7 @@ PlanResult LivePlanner::plan(
                 }
 
                 child.score = evaluateNode(
-                    child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones
+                    child, horizonSec, m_lastDecision, m_hasCommittedAction, deathZones, activeMemory
                 );
 
                 if (child.state.alive) {
@@ -554,7 +669,9 @@ PlanResult LivePlanner::plan(
 
         bool const useEnvelopePruning = !m_nextFrontier.empty()
             && (m_nextFrontier.front().state.mode == PlayerMode::Ship
-                || m_nextFrontier.front().state.mode == PlayerMode::Robot);
+                || m_nextFrontier.front().state.mode == PlayerMode::Robot
+                || m_nextFrontier.front().state.mode == PlayerMode::UFO
+                || m_nextFrontier.front().state.mode == PlayerMode::Swing);
 
         BucketTable buckets{};
 

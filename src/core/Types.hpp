@@ -57,10 +57,12 @@ enum class ObjectKind : uint8_t {
     Slope,
     HazardSlope,
 
-    // Special gameplay modifier blocks (D / H / S blocks)
+    // Special gameplay modifier blocks (D / H / S / J / F blocks)
     BlockD, // ID 1755: allows Wave to slide safely on solids/slopes
     BlockH, // ID 1859: allows Cube/Robot to survive ceiling headbonks
     BlockS, // ID 1829: stops active Dash orb immediately
+    BlockJ, // ID 1813: disables Cube auto-jump while holding
+    BlockF, // ID 2866: ceiling headbonk flips gravity instead of killing
 
     // Jump pads (automatic)
     YellowPad,
@@ -80,6 +82,7 @@ enum class ObjectKind : uint8_t {
     DashOrb,
     GravityDashOrb,
     TeleportOrb,
+    TriggerOrb, // CustomRing (ID 1594): toggles/spawns group triggers on click
 
     // Gamemode portals
     PortalCube,
@@ -97,6 +100,8 @@ enum class ObjectKind : uint8_t {
     PortalGravityToggle,
     PortalMini,
     PortalRegular,
+    PortalDual,
+    PortalSolo,
     PortalTeleport,
     TriggerReverse,
     PortalSpeedSlow,
@@ -163,9 +168,12 @@ struct SimState {
     float dashAngleRad = 0.f;
     float dashSpeed = 576.f;
 
-    // Special block state flags (D-block Wave slide, H-block safe headbonk)
+    // Special block state flags (D-block Wave slide, H-block safe headbonk, J/F blocks, Force blocks)
     bool dartSlide = false;
     bool hitHeadSafe = false;
+    bool noAutoJump = false;
+    bool flipGravityOnHead = false;
+    float forceAccelY = 0.f;
 
     // Vertical gameplay boundaries (GD floor is at Y = 90.0)
     float floorY = kGroundFloorY;

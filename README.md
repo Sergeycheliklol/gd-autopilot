@@ -13,14 +13,14 @@ A hybrid autonomous level-completion mod for **Geometry Dash 2.2091** powered by
 GD AutoPilot combines two AI/solving engines with a state-anchored macro system:
 
 1. **Brain 1 — Real-Time Lookahead AI (`LivePlanner` + `PhysicsSim`)**
-   - Reads live object hitboxes directly from `PlayLayer` (blocks, spikes, slopes, orbs, jump pads, portals, moving and toggleable groups).
-   - Runs receding-horizon beam search using Geometry Dash 2.2091-calibrated physics (`54²` gravity scaling and trapezoidal integration) across all 8 gamemodes: **Cube, Ship, Ball, UFO, Wave, Robot, Spider, and Swing** — including mini mode, inverted gravity, dash orbs, and speed portals (`0.5x–4x`).
-   - Chooses clean, high-clearance trajectories, clears triple spikes and 2-block walls reliably, avoids unnecessary pogo-jumping on flat ground, and smoothly centers Ship/Wave/UFO flights inside corridors.
+   - Reads live object hitboxes directly from `PlayLayer` (blocks, spikes, right-triangle slopes, circular sawblades, one-way passable platforms, D/H/S/J/F/Force blocks, orbs & trigger orbs, jump pads, speed/gravity/teleport/dual/solo portals, and moving/toggleable groups with live velocity extrapolation).
+   - Runs zero-allocation spatially-sliced beam search using Geometry Dash 2.2091-calibrated physics (`54²` gravity scaling, asymmetric 4-regime Ship/UFO flight, variable-hold Robot boost, 120Hz Wave/Dual Wave, 4-action 3x UFO & Swing control) across all 8 gamemodes: **Cube, Ship, Ball, UFO, Wave, Robot, Spider, and Swing** — including mini mode, 1P/2P Dual Mode, inverted gravity, dash orbs, and speed portals (`0.5x–4x`).
+   - Chooses clean, high-clearance trajectories, clears triple spikes, 3-block Robot pillars, 3x Wave slope/spam corridors, and 3x UFO gauntlets reliably.
 
-2. **Brain 2 — Exact-Physics Practice Mode Solver (`PracticeSolver`)**
-   - Whenever the real-time AI dies on tricky 2.2 triggers, moving platforms, fake orbs, or tight timings, the Practice Solver takes over using **Geometry Dash's native 240Hz physics engine**.
+2. **Brain 2 — Exact-Physics Practice Mode Solver (`PracticeSolver`) & Persistent Memory Brain (`LevelMemory`)**
+   - Whenever the real-time AI dies on tricky 2.2 triggers, moving boss attacks, memory forks, fake orbs, or tight timings, the Practice Solver takes over using **Geometry Dash's native 240Hz physics engine**.
    - Automatically places substep-exact checkpoints while advancing, then systematically sweeps fine-to-coarse timing shifts (`±8..56` progress units), hold extensions, short taps, click suppressions, and evolutionary mutations around the death window.
-   - If a checkpoint proves doomed, the solver automatically removes it (`removeCheckpoint`) and backtracks to the previous safe checkpoint.
+   - **Persistent Memory Brain (`LevelMemory`)**: Whenever a checkpoint proves doomed and backtracks, the entire dead-end memory corridor is backpropagated back to the fork so the AI immediately takes the real path on the next try — even across long memory sections beyond the lookahead horizon. Also learns verified safe waypoints and detects/skips fake trap orbs, persisted per level in `<GeodeSaveDir>/autopilot.gd-autopilot/memory/level_<id>.json`.
 
 3. **Frame-Fix State-Anchored Macro Recording & Replay (`MacroManager`)**
    - Upon reaching 100%, the winning input sequence is saved as a JSON macro (`<GeodeSaveDir>/autopilot.gd-autopilot/macros/level_<id>.json`) in `gd-autopilot-v2` format.
@@ -80,7 +80,7 @@ geode build
 
 Run standalone C++23 core AI & macro unit tests (no Geode dependency required):
 ```powershell
-cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\LivePlanner.cpp src\core\PracticeSolver.cpp src\core\MacroManager.cpp /Fe:test_core.exe
+cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\LivePlanner.cpp src\core\PracticeSolver.cpp src\core\MacroManager.cpp src\core\LevelMemory.cpp /Fe:test_core.exe
 .\test_core.exe
 ```
 
@@ -97,14 +97,14 @@ cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\
 Мод объединяет два движка и менеджер макросов с коррекцией траектории:
 
 1. **Мозг 1 — Реал-тайм ИИ-пилот (`LivePlanner` + `PhysicsSim`)**
-   - Считывает живые хитбоксы объектов из `PlayLayer` (блоки, шипы, склоны, орбы, батуты, порталы, движущиеся и переключаемые группы).
-   - Запускает поиск траекторий вперёд (receding-horizon beam search) с откалиброванной под GD 2.2091 физикой (`54²` масштабирование гравитации и трапецеидальное интегрирование) для всех 8 режимов: **Cube, Ship, Ball, UFO, Wave, Robot, Spider, Swing**, включая mini-режим, перевёрнутую гравитацию, dash-орбы и порталы скорости (`0.5x–4x`).
-   - Уверенно перепрыгивает тройные шипы и 2-блочные препятствия, не делает холостых прыжков на ровной земле и плавно держит центр коридоров на корабле и волне.
+   - Считывает живые хитбоксы объектов из `PlayLayer` (блоки, шипы, треугольные склоны, круглые пилы, односторонние passable-платформы, D/H/S/J/F/Force-блоки, орбы и триггер-орбы, батуты, порталы скорости/гравитации/телепорта/дуала, а также движущиеся объекты с экстраполяцией скорости).
+   - Запускает высокопроизводительный поиск траекторий вперёд (zero-allocation beam search с пространственным отсечением) с откалиброванной под GD 2.2091 физикой (`54²`, 4-режимная физика Ship/UFO, переменный буст Robot, 120Hz Wave/Dual Wave, 4-действенный контроль 3x UFO и Swing) для всех 8 режимов: **Cube, Ship, Ball, UFO, Wave, Robot, Spider, Swing**, включая mini-режим, 1P/2P Dual Mode, перевёрнутую гравитацию, dash-орбы и порталы скорости (`0.5x–4x`).
+   - Уверенно проходит тройные шипы, 3-блочные прыжки робота, 3x-волну по склонам и 3x-НЛО коридоры.
 
-2. **Мозг 2 — Авто-солвер в Practice Mode (`PracticeSolver`)**
-   - Если ИИ-пилот погибает (например, на сложных 2.2-триггерах, движущихся платформах, фейковых орбах или узких таймингах), авто-солвер работает на **точной 240Hz физике самого движка GD**.
-   - Автоматически расставляет чекпоинты по мере продвижения, а при смерти систематически подбирает тайминги перед точкой гибели (плавная сетка сдвигов `±8..56` тиков, удлинение/укорачивание зажатия, удаление ложного клика, вставка нового прыжка и эволюционный поиск).
-   - Если чекпоинт оказался в тупиковой точке, солвер сам удаляет его (`removeCheckpoint`) и откатывается к предыдущему.
+2. **Мозг 2 — Авто-солвер в Practice Mode (`PracticeSolver`) и Память мемори (`LevelMemory`)**
+   - Если ИИ-пилот погибает на сложных 2.2-триггерах, движущихся препятствиях, мемори-развилках, фейковых орбах или узких таймингах, авто-солвер работает на **точной 240Hz физике самого движка GD**.
+   - Автоматически расставляет чекпоинты по мере продвижения, подбирает тайминги перед точкой гибели и удаляет тупиковые чекпоинты (`removeCheckpoint`).
+   - **Память уровней (`LevelMemory`)**: при откате из тупикового чекпоинта помечает весь тупиковый мемори-коридор вплоть до развилки, чтобы ИИ сразу выбирал правильный путь — даже если тупик находится далеко за горизонтом планирования. Также запоминает проверенные безопасные точки маршрута и учится пропускать фейковые (ловушечные) орбы, сохраняя память между попытками и сессиями (`<GeodeSaveDir>/autopilot.gd-autopilot/memory/level_<id>.json`).
 
 3. **Запись и воспроизведение макросов с Frame-Fix (`MacroManager`)**
    - При достижении 100% выигрышная последовательность нажатий сохраняется в JSON (`<GeodeSaveDir>/autopilot.gd-autopilot/macros/level_<id>.json`) в формате `gd-autopilot-v2`.
@@ -164,7 +164,7 @@ geode build
 
 Для запуска автономных модульных тестов ядра (C++23, без зависимостей от Geode):
 ```powershell
-cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\LivePlanner.cpp src\core\PracticeSolver.cpp src\core\MacroManager.cpp /Fe:test_core.exe
+cl /std:c++23 /EHsc /I src tests\test_core.cpp src\core\PhysicsSim.cpp src\core\LivePlanner.cpp src\core\PracticeSolver.cpp src\core\MacroManager.cpp src\core\LevelMemory.cpp /Fe:test_core.exe
 .\test_core.exe
 ```
 
