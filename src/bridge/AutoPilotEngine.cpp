@@ -370,8 +370,10 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_prevOnGround = true;
     m_prevUpsideDown = false;
     m_prevMini = false;
+    m_prevIsDashing = false;
     m_prevDualMode = false;
     m_prevDualP2OnGround = true;
+    m_prevDualP2IsDashing = false;
     m_prevPlayerMode = PlayerMode::Cube;
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
@@ -381,6 +383,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_prevOnGroundP2 = true;
     m_prevUpsideDownP2 = false;
     m_prevMiniP2 = false;
+    m_prevIsDashingP2 = false;
     m_prevPlayerModeP2 = PlayerMode::Cube;
     m_prevTouchingOrbP2 = nullptr;
     m_prevTouchingOrbCountP2 = 0;
@@ -480,6 +483,9 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_prevTouchingOrbP2 = nullptr;
     m_prevTouchingOrbCountP2 = 0;
     m_prevDualP2OnGround = true;
+    m_prevIsDashing = false;
+    m_prevDualP2IsDashing = false;
+    m_prevIsDashingP2 = false;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
     m_planner.reset();
@@ -891,8 +897,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     void* firstOrbDualP2 = nullptr;
     bool enteredNewOrbDualP2 = false;
     bool dualP2OnGroundNow = m_prevDualP2OnGround;
+    bool dualP2IsDashingNow = m_prevDualP2IsDashing;
     if (isOnePlayerDual) {
         dualP2OnGroundNow = playLayer->m_player2->m_isOnGround;
+        dualP2IsDashingNow = playLayer->m_player2->m_isDashing;
         orbCountDualP2 = playLayer->m_player2->m_touchingRings
             ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
             : 0;
@@ -922,8 +930,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown)
             || (p1State.mini != m_prevMini)
+            || (p1State.isDashing != m_prevIsDashing)
             || (isOnePlayerDual != m_prevDualMode)
-            || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround));
+            || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround))
+            || (isOnePlayerDual && (dualP2IsDashingNow != m_prevDualP2IsDashing));
         bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
             && (m_ticksSinceReplan >= 2
                 || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 10.f)));
@@ -1060,8 +1070,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     m_prevOnGround = p1State.onGround;
     m_prevUpsideDown = p1State.upsideDown;
     m_prevMini = p1State.mini;
+    m_prevIsDashing = p1State.isDashing;
     m_prevDualMode = isOnePlayerDual;
     m_prevDualP2OnGround = dualP2OnGroundNow;
+    m_prevDualP2IsDashing = dualP2IsDashingNow;
     m_prevPlayerMode = p1State.mode;
     m_prevTouchingOrbP1 = firstOrbP1;
     m_prevTouchingOrbCountP1 = orbCountP1;
@@ -1095,7 +1107,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         bool stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
             || (p2State.mode != m_prevPlayerModeP2)
             || (p2State.upsideDown != m_prevUpsideDownP2)
-            || (p2State.mini != m_prevMiniP2);
+            || (p2State.mini != m_prevMiniP2)
+            || (p2State.isDashing != m_prevIsDashingP2);
         int const orbCount2P = playLayer->m_player2->m_touchingRings
             ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
             : 0;
@@ -1160,6 +1173,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_prevOnGroundP2 = p2State.onGround;
         m_prevUpsideDownP2 = p2State.upsideDown;
         m_prevMiniP2 = p2State.mini;
+        m_prevIsDashingP2 = p2State.isDashing;
         m_prevPlayerModeP2 = p2State.mode;
         m_prevTouchingOrbP2 = firstOrb2P;
         m_prevTouchingOrbCountP2 = orbCount2P;
@@ -1189,6 +1203,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
 
         bool isStable = !p1State.isDashing
+            && !(isOnePlayerDual && playLayer->m_player2 && playLayer->m_player2->m_isDashing)
             && !touchingOrbNow
             && !p2UnstableAir
             && !escapingIntoSky

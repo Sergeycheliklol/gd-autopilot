@@ -2861,6 +2861,7 @@ void testSilentClubstepDualAndExact240IntegralV29() {
                 for (auto o : world) {
                     if (o.hitbox.maxX < p1.x - 150.f || o.hitbox.minX > p1.x + lookDist) continue;
                     if (act1.contains(o.uniqueId)) o.alreadyActivated = true;
+                    if (act2.contains(o.uniqueId)) o.alreadyActivatedP2 = true;
                     if (!o.alreadyActivated && o.kind == ObjectKind::BlueOrb && r1.intersects(o.hitbox)) ++orbCount;
                     nb.push_back(o);
                 }
@@ -2885,9 +2886,9 @@ void testSilentClubstepDualAndExact240IntegralV29() {
                 ++tsr;
                 prevG = p1.onGround; prevG2 = p2.onGround; prevUD = p1.upsideDown; prevDual = isDual;
 
-                StepMetrics m1 = PhysicsSim::step(p1, hold, 1.f / 240.f, world, act1, 0.f);
+                StepMetrics m1 = PhysicsSim::step(p1, hold, 1.f / 240.f, world, act1, 0.f, false);
                 if (isDual) {
-                    StepMetrics m2 = PhysicsSim::step(p2, hold, 1.f / 240.f, world, act2, 0.f);
+                    StepMetrics m2 = PhysicsSim::step(p2, hold, 1.f / 240.f, world, act2, 0.f, true);
                     if (m1.exitedDualPortal || m2.exitedDualPortal) isDual = false;
                 } else if (m1.enteredDualPortal && p1.alive) {
                     isDual = true;
@@ -2901,6 +2902,253 @@ void testSilentClubstepDualAndExact240IntegralV29() {
     }
 
     std::cout << "[PASS] testSilentClubstepDualAndExact240IntegralV29\n";
+}
+
+void testCrazy3AsymmetricDualDashAndStopBlockV210() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h, float rot = 0.f) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.rotationDeg = rot;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Exact GD 2.2091 Classic DashOrb & BlockS physics:
+    //    - Angle normalization (rot=308 deg == rot=-52 deg == +52 deg up-right, dy = vx * tan(+52 deg) * dt)
+    //    - Classic DashOrb keeps state.vy == 0.0 during dash AND after stopDashing() (BlockS or release!)
+    //    - Cannot trigger another orb while already dashing (PlayerObject::ringJump !m_isDashing)
+    {
+        for (float rotDeg : { -52.f, 308.f }) {
+            SimState st{};
+            st.x = 100.f; st.y = 200.f; st.vy = -120.f; st.onGround = false;
+            st.playerSpeed = 0.7f; st.speedMultiplier = 5.77000189f;
+            std::vector<WorldObject> objs{
+                makeBox(9701, ObjectKind::DashOrb, 102.f, 200.f, 36.f, 36.f, rotDeg),
+                makeBox(9702, ObjectKind::YellowOrb, 118.f, 220.f, 36.f, 36.f, 0.f),
+                makeBox(9703, ObjectKind::BlockS, 165.f, 280.f, 60.f, 60.f, 22.f)
+            };
+            ActivatedSet act{};
+            // Tick 1: press to enter DashOrb -> vy zeroed immediately!
+            PhysicsSim::step(st, true, 1.f / 240.f, objs, act, 0.f);
+            assert(st.isDashing && std::abs(st.vy) < 1e-3f
+                && "Entering Classic DashOrb must zero vy!");
+            float yBefore = st.y;
+            // Dash up-right across YellowOrb (must NOT activate while dashing!) until BlockS stops dash!
+            bool stoppedByBlockS = false;
+            for (int t = 0; t < 80 && st.alive; ++t) {
+                PhysicsSim::step(st, true, 1.f / 240.f, objs, act, 0.f);
+                if (!st.isDashing) {
+                    stoppedByBlockS = true;
+                    break;
+                }
+                assert(std::abs(st.vy) < 1e-3f && "Classic DashOrb must keep vy == 0 during dash!");
+            }
+            assert(stoppedByBlockS && st.y > yBefore + 15.f && std::abs(st.vy) < 1e-3f
+                && "BlockS must stop +52 deg DashOrb cleanly with vy == 0 (no phantom upward launch!)");
+            assert(!act.contains(9702) && "Player must not trigger another orb while already dashing!");
+        }
+
+        // Manual dash release must also keep vy == 0.0 (not dashVy!)
+        SimState rel{};
+        rel.x = 100.f; rel.y = 200.f; rel.onGround = false;
+        rel.isDashing = true; rel.dashAngleRad = 52.f * (3.14159265f / 180.f);
+        rel.dashSpeed = 251.16f; rel.vy = 0.f;
+        ActivatedSet act{};
+        PhysicsSim::step(rel, false, 1.f / 240.f, {}, act, 0.f);
+        assert(!rel.isDashing && rel.vy < 0.f && rel.vy > -30.f
+            && "Releasing angled DashOrb must start falling from vy=0 (no +321 u/s phantom jump!)");
+    }
+
+    // 2. Separate Dual P1 / P2 activation flags (alreadyActivated vs alreadyActivatedP2):
+    //    P1 activating an orb must NEVER lock out P2 from activating the same orb!
+    {
+        WorldObject orb = makeBox(9710, ObjectKind::YellowOrb, 105.f, 200.f, 36.f, 36.f);
+        orb.alreadyActivated = true;
+        orb.alreadyActivatedP2 = false;
+        std::vector<WorldObject> objs{ orb };
+
+        SimState p1{}; p1.x = 100.f; p1.y = 200.f; p1.onGround = false; p1.vy = -100.f;
+        SimState p2{}; p2.x = 100.f; p2.y = 200.f; p2.onGround = false; p2.vy = -100.f;
+        ActivatedSet a1{}, a2{};
+        StepMetrics m1 = PhysicsSim::step(p1, true, 1.f / 240.f, objs, a1, 0.f, false);
+        StepMetrics m2 = PhysicsSim::step(p2, true, 1.f / 240.f, objs, a2, 0.f, true);
+        assert(!m1.hitOrbOrPad && m2.hitOrbOrPad && p2.vy > 400.f
+            && "Dual P2 must read alreadyActivatedP2 independently of P1's alreadyActivated!");
+    }
+
+    // 3. Interior wall-seam occlusion guard:
+    //    A player hitting the front vertical seam between two stacked 30x30 solids must NOT falsely
+    //    snap/land (onGround=true) onto the occluded interior face!
+    {
+        std::vector<WorldObject> wall{
+            makeBox(9720, ObjectKind::Solid, 235.f, 200.f, 30.f, 30.f), // minY=185, maxY=215
+            makeBox(9721, ObjectKind::Solid, 235.f, 230.f, 30.f, 30.f)  // minY=215, maxY=245
+        };
+        SimState st{};
+        st.x = 205.5f; st.y = 200.f; st.vy = 0.f; st.upsideDown = true; st.onGround = false;
+        ActivatedSet act{};
+        PhysicsSim::step(st, false, 1.f / 240.f, wall, act, 0.f);
+        assert(!st.onGround && "Player hitting stacked wall seam must NOT snap/land on occluded interior face!");
+    }
+
+    // 4. Full CraZy III (id=73725400) 17%-21% Asymmetric Dual Cube (Big P1 + Mini P2, 0.5x speed):
+    //    DashOrb (-52 deg) + YellowOrb + 2x2 BlockS (rot=22) + 2-tall floating island with top/underside
+    //    spikes + hanging mini spike + YellowOrb + GravInv + BlueOrbs -> PortalSolo at 240Hz!
+    {
+        int uid = 9800;
+        std::vector<WorldObject> w;
+        auto addSolid = [&](float cx, float cy) {
+            w.push_back(makeBox(uid++, ObjectKind::Solid, cx, cy, 30.f, 30.f));
+        };
+        auto addSpike = [&](float cx, float cy, bool inv) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (inv ? 3.f : -3.f), 6.f, 12.f, inv ? 180.f : 0.f));
+        };
+        auto addMini = [&](float cx, float cy, bool inv) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (inv ? 5.f : -5.f), 4.f, 6.f, inv ? 180.f : 0.f));
+        };
+        auto addOrb = [&](ObjectKind k, float cx, float cy, float rot = 0.f) {
+            w.push_back(makeBox(uid++, k, cx, cy, 36.f, 36.f, rot));
+        };
+
+        // Entry platform (X=6825..6945, worldY = rawY + 90)
+        for (float x : { 6825.f, 6855.f, 6885.f, 6915.f }) {
+            addSolid(x, 1365.f);
+            addSolid(x, 1545.f);
+        }
+        addSolid(6945.f, 1545.f);
+        addMini(6893.f, 1521.f, true);
+        addMini(6894.5f, 1389.f, false);
+        addSpike(6915.f, 1395.f, false);
+        addMini(6917.f, 1521.f, true);
+        addSpike(6945.f, 1515.f, true);
+
+        // Pit floor spikes (X=6946..7209.5)
+        for (float x : { 6946.f, 6988.5f, 7122.f, 7152.f, 7180.5f }) addMini(x, 1329.f, false);
+        for (float x : { 7017.5f, 7209.5f }) addSpike(x, 1335.f, false);
+
+        // Core CraZy III 18%-19% gimmick: stacked DashOrb (-52 deg) + YellowOrb -> 2x2 BlockS + floating island
+        addOrb(ObjectKind::DashOrb, 6945.f, 1417.f, -52.f);
+        addOrb(ObjectKind::YellowOrb, 6947.f, 1463.f);
+        w.push_back(makeBox(uid++, ObjectKind::BlockS, 7033.f, 1549.f, 60.f, 60.f, 22.f));
+
+        for (float x : { 7035.f, 7065.f, 7095.f, 7125.f }) {
+            addSolid(x, 1455.f);
+            addSolid(x, 1485.f);
+        }
+        addSpike(7052.5f, 1425.f, true);
+        addSpike(7082.5f, 1425.f, true);
+        addSpike(7057.f, 1515.f, false);
+        addSolid(7142.5f, 1552.f);
+        addMini(7147.f, 1528.f, true);
+        addOrb(ObjectKind::YellowOrb, 7197.f, 1461.f);
+        w.push_back(makeBox(uid++, ObjectKind::PortalGravityInverse, 7245.f, 1505.f, 15.f, 45.f));
+
+        // 19%-21% Asymmetric Dual corridor through BlueOrbs -> PortalSolo (X=7245..7845)
+        for (float x = 7245.f; x <= 7755.f; x += 30.f) {
+            addSolid(x, 1365.f);
+            addSolid(x, 1545.f);
+        }
+        addMini(7267.5f, 1452.f, true);
+        addSolid(7272.5f, 1476.f);
+        addMini(7277.f, 1500.f, false);
+        addSpike(7335.f, 1395.f, false);
+        addSpike(7335.f, 1515.f, true);
+        addOrb(ObjectKind::BlueOrb, 7361.f, 1497.f);
+        addSpike(7365.f, 1395.f, false);
+        addSolid(7435.f, 1441.f);
+        addSpike(7435.f, 1411.f, true);
+        addSpike(7485.f, 1515.f, true);
+        addSpike(7489.f, 1395.f, false);
+        addSpike(7511.f, 1515.f, true);
+        addSpike(7577.f, 1395.f, false);
+        addMini(7579.f, 1521.f, true);
+        addMini(7616.f, 1521.f, true);
+        addOrb(ObjectKind::BlueOrb, 7619.f, 1397.f);
+        addSolid(7687.f, 1468.f);
+        addSpike(7687.f, 1497.5f, false);
+        addMini(7692.5f, 1444.5f, true);
+        addSpike(7742.5f, 1395.f, false);
+        addSpike(7748.5f, 1515.f, true);
+        w.push_back(makeBox(uid++, ObjectKind::PortalGravityNormal, 7845.f, 1455.f, 30.f, 90.f));
+        w.push_back(makeBox(uid++, ObjectKind::PortalSolo, 7845.f, 1455.f, 30.f, 90.f));
+
+        SimState p1{}, p2{};
+        p1.mode = PlayerMode::Cube; p2.mode = PlayerMode::Cube;
+        p1.playerSpeed = 0.7f; p2.playerSpeed = 0.7f;
+        p1.speedMultiplier = 5.77000189f; p2.speedMultiplier = 5.77000189f;
+        p1.hasCeiling = true; p2.hasCeiling = true;
+        p1.floorY = 1305.f; p1.ceilingY = 1605.f;
+        p2.floorY = 1305.f; p2.ceilingY = 1605.f;
+        p1.x = 6845.f; p1.y = 1515.f; p1.onGround = true; p1.upsideDown = true; p1.mini = false;
+        p2.x = 6845.f; p2.y = 1389.f; p2.onGround = true; p2.upsideDown = false; p2.mini = true;
+        bool hasDual = true;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        ActivatedSet act1{}, act2{};
+        PlanResult lp{};
+        int tsr = 0, psf = 0;
+        bool p1G = p1.onGround, p1UD = p1.upsideDown, p1D = p1.isDashing;
+        bool p2G = p2.onGround, p2D = p2.isDashing;
+
+        for (int tick = 0; tick < 240 * 6 && p1.alive && (!hasDual || p2.alive) && p1.x < 7850.f; ++tick) {
+            int frame = tick * 2;
+            std::vector<WorldObject> nb;
+            float loX = hasDual ? std::min(p1.x, p2.x) : p1.x;
+            float hiX = hasDual ? std::max(p1.x, p2.x) : p1.x;
+            for (auto o : w) {
+                if (o.hitbox.maxX < loX - 150.f || o.hitbox.minX > hiX + 500.f) continue;
+                if (act1.contains(o.uniqueId)) o.alreadyActivated = true;
+                if (act2.contains(o.uniqueId)) o.alreadyActivatedP2 = true;
+                nb.push_back(o);
+            }
+            bool st = (p1.onGround != p1G) || (p1.upsideDown != p1UD) || (p1.isDashing != p1D)
+                || (hasDual && ((p2.onGround != p2G) || (p2.isDashing != p2D)));
+            bool fpU = !lp.survivedHorizon || lp.fallDoomed || (lp.minClearance < 4.5f);
+            bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+            int eff = fpU ? 1 : cfg.replanIntervalTicks;
+            if (tsr == 0 || st || fpU || fpC || tsr >= eff) {
+                lp = planner.plan(p1, nb, {}, cfg, hasDual ? &p2 : nullptr, nullptr);
+                psf = frame;
+                tsr = 0;
+            }
+            int su = std::max(1, lp.stepProgressUnits);
+            size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+            bool hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != hold) {
+                tsr = std::max(tsr, eff - 1);
+            }
+            ++tsr;
+            p1G = p1.onGround; p1UD = p1.upsideDown; p1D = p1.isDashing;
+            p2G = p2.onGround; p2D = p2.isDashing;
+
+            StepMetrics m1 = PhysicsSim::step(p1, hold, 1.f / 240.f, w, act1, 0.f, false);
+            if (hasDual) {
+                StepMetrics m2 = PhysicsSim::step(p2, hold, 1.f / 240.f, w, act2, 0.f, true);
+                if (p1.alive && p2.alive && p1.mode == p2.mode) {
+                    if (m1.flippedGravity && !m2.flippedGravity && p2.upsideDown == p1.upsideDown) {
+                        p2.upsideDown = !p2.upsideDown;
+                        p2.vy *= 0.5f;
+                        p2.onGround = false;
+                    } else if (m2.flippedGravity && !m1.flippedGravity && p1.upsideDown == p2.upsideDown) {
+                        p1.upsideDown = !p1.upsideDown;
+                        p1.vy *= 0.5f;
+                        p1.onGround = false;
+                    }
+                }
+                if (m1.exitedDualPortal || m2.exitedDualPortal) hasDual = false;
+            }
+        }
+        assert(p1.alive && (!hasDual || p2.alive) && p1.x >= 7845.f
+            && "AI must clear CraZy III 17%-21% Asymmetric Dual Cube + DashOrb(-52) + BlockS at 240Hz!");
+    }
+
+    std::cout << "[PASS] testCrazy3AsymmetricDualDashAndStopBlockV210\n";
 }
 
 } // namespace
@@ -2927,6 +3175,7 @@ int main() {
     testSilentClubstepAndExactGD22091PhysicsV27();
     testRealDemonsAuditV28();
     testSilentClubstepDualAndExact240IntegralV29();
-    std::cout << "All GD AutoPilot v2.9.0 core tests passed!\n";
+    testCrazy3AsymmetricDualDashAndStopBlockV210();
+    std::cout << "All GD AutoPilot v2.10.0 core tests passed!\n";
     return 0;
 }

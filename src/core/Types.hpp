@@ -128,6 +128,7 @@ struct WorldObject {
     bool passable = false;
     bool noBoostY = false;  // True if slope has m_isDontBoostY (no slope launch boost)
     bool alreadyActivated = false;
+    bool alreadyActivatedP2 = false;
     bool isMultiActivate = false;
     bool facingDown = false;
     bool reversesPlayer = false;

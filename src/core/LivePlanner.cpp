@@ -250,7 +250,9 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
             | (node.dualState.onGround ? 16 : 0)
             | (node.dualState.holding ? 32 : 0)
             | (node.dualState.jumpBuffered ? 64 : 0)
-            | (static_cast<int>(node.dualActivated.count & 7u) << 7);
+            | (node.dualState.mini ? 128 : 0)
+            | (node.dualState.isDashing ? 256 : 0)
+            | (static_cast<int>(node.dualActivated.count & 7u) << 9);
         uint32_t dualHash = (static_cast<uint32_t>(dualYBucket) * 2654435761u)
             ^ (static_cast<uint32_t>(dualVyBucket) * 2246822519u)
             ^ (static_cast<uint32_t>(dualFlags) * 3266489917u);
@@ -452,7 +454,7 @@ void LivePlanner::probeBallisticFall(
     // Zero-branch ballistic fall-landing probe (+1.20s beyond the planning horizon!):
     // Lets the AI SEE exactly where a falling trajectory lands (floor spikes, lower spike-block,
     // sawblade, or bottomless abyss) EVEN WHEN impact occurs well past `horizonSec`!
-    auto probeSingle = [&](SimState const& startSt, ActivatedSet const& startAct) noexcept {
+    auto probeSingle = [&](SimState const& startSt, ActivatedSet const& startAct, bool isP2) noexcept {
         if (!startSt.alive || startSt.onGround || startSt.isDashing || !isGroundedJumpMode(startSt.mode)) {
             return;
         }
@@ -511,8 +513,9 @@ void LivePlanner::probeBallisticFall(
             // Detect whether this fall passes through any unactivated orb that could save the player!
             Rect pBox = PhysicsSim::outerRect(probe);
             for (auto const& o : slice) {
+                bool const usedByPlayer = isP2 ? o.alreadyActivatedP2 : o.alreadyActivated;
                 if (isOrbKind(o.kind)
-                    && !o.alreadyActivated
+                    && !usedByPlayer
                     && !probeAct.contains(o.uniqueId)
                     && pBox.intersects(o.hitbox)) {
                     passedOrb = true;
@@ -520,7 +523,7 @@ void LivePlanner::probeBallisticFall(
                 }
             }
 
-            PhysicsSim::step(probe, false, kProbeDt, slice, probeAct, 0.f);
+            PhysicsSim::step(probe, false, kProbeDt, slice, probeAct, 0.f, isP2);
 
             if (!probe.alive) {
                 if (!passedOrb) {
@@ -567,9 +570,9 @@ void LivePlanner::probeBallisticFall(
         }
     };
 
-    probeSingle(node.state, node.activated);
+    probeSingle(node.state, node.activated, false);
     if (node.hasDual && !node.fallDoomed) {
-        probeSingle(node.dualState, node.dualActivated);
+        probeSingle(node.dualState, node.dualActivated, true);
     }
 }
 
@@ -770,15 +773,19 @@ PlanResult LivePlanner::runBeamPass(
             bool allowTap4 = !useExact4TickEdges && parentUfoOrSwing && (steps >= 2);
             bool allowRobotBoost4 = !useExact4TickEdges && parentRobot && parent.state.robotBoosting
                 && parent.lastAction && (steps >= 3);
-            bool allowOrbChain = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4
+            bool const anyDashing = parent.state.isDashing
+                || (parent.hasDual && parent.dualState.isDashing);
+            bool allowDashRelease4 = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4
+                && anyDashing && parent.lastAction && (steps >= 3);
+            bool allowOrbChain = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4
                 && orbNear && (steps >= 2);
-            bool allowGroundedDelayedTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
+            bool allowGroundedDelayedTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4 && !allowOrbChain
                 && (steps >= 3)
                 && !parent.lastAction
                 && !parentRobot
                 && anyGroundedMode
                 && anyGrounded;
-            bool allowTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain && !allowGroundedDelayedTap
+            bool allowTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4 && !allowOrbChain && !allowGroundedDelayedTap
                 && (steps >= 2)
                 && (anyTapCapable
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting)));
@@ -790,6 +797,8 @@ PlanResult LivePlanner::runBeamPass(
                 numActions = allowExact4DoubleTap ? 7 : ((allowExact4CrispTap || allowOrbReclick4) ? 6 : 5);
             } else if (allowPulse4 || allowRobotBoost4) {
                 numActions = 4;
+            } else if (allowDashRelease4) {
+                numActions = orbNear ? 5 : 4;
             } else if (allowTap4) {
                 numActions = (steps == 2 && parent.lastAction) ? 3 : 4;
             } else if (allowOrbChain) {
@@ -872,6 +881,14 @@ PlanResult LivePlanner::runBeamPass(
                         else if (actionIdx == 1) input = true;
                         else if (actionIdx == 2) input = (s == 0);
                         else                     input = (s <= 1);
+                    } else if (allowDashRelease4) {
+                        // Exact sub-segment Dash release matrix (plus release+reclick when an orb is near!):
+                        // 0: F,F,F (release now), 1: T,T,T (keep dashing), 2: T,F,F, 3: T,T,F, 4: F,T,F (reclick)
+                        if (actionIdx == 0)      input = false;
+                        else if (actionIdx == 1) input = true;
+                        else if (actionIdx == 2) input = (s == 0);
+                        else if (actionIdx == 3) input = (s <= 1);
+                        else                     input = (s == 1);
                     } else if (allowOrbChain) {
                         // Dedicated orb-chain action matrix: handles tight jump->orb and orb->orb
                         // timings (Deadlocked 3%!) including rapid release-and-reclick and double-tap!
@@ -924,7 +941,9 @@ PlanResult LivePlanner::runBeamPass(
                         child.stepActionPenalty += stepSwCost;
                     }
                     if (input && isGroundedJumpMode(stepMode)
-                        && stepMode != PlayerMode::Robot && !child.state.isDashing) {
+                        && stepMode != PlayerMode::Robot
+                        && !child.state.isDashing
+                        && !(child.hasDual && child.dualState.isDashing)) {
                         child.stepActionPenalty += 1.4f * dtScale;
                     }
                     child.lastAction = input;
@@ -951,7 +970,8 @@ PlanResult LivePlanner::runBeamPass(
                             stepDt,
                             stepObjects,
                             child.dualActivated,
-                            pad
+                            pad,
+                            true
                         );
                         stepClearance = std::min(stepClearance, m2.nearestHazardDist);
                         if (m2.exitedDualPortal) {
@@ -1381,11 +1401,24 @@ bool LivePlanner::tryCachedPlanRescue(
             if (!node.state.alive) break;
 
             if (node.hasDual) {
-                StepMetrics m2 = PhysicsSim::step(node.dualState, input, kFramePerfectDt, slice, node.dualActivated, 0.0f);
+                StepMetrics m2 = PhysicsSim::step(node.dualState, input, kFramePerfectDt, slice, node.dualActivated, 0.0f, true);
                 if (m2.nearestHazardDist < node.minClearance) node.minClearance = m2.nearestHazardDist;
                 if (!node.dualState.alive) {
                     node.state.alive = false;
                     break;
+                }
+                if (node.state.mode == node.dualState.mode) {
+                    if (m.flippedGravity && !m2.flippedGravity
+                        && node.dualState.upsideDown == node.state.upsideDown) {
+                        node.dualState.upsideDown = !node.dualState.upsideDown;
+                        node.dualState.vy *= 0.5f;
+                        node.dualState.onGround = false;
+                    } else if (m2.flippedGravity && !m.flippedGravity
+                        && node.state.upsideDown == node.dualState.upsideDown) {
+                        node.state.upsideDown = !node.state.upsideDown;
+                        node.state.vy *= 0.5f;
+                        node.state.onGround = false;
+                    }
                 }
                 if (m.exitedDualPortal || m2.exitedDualPortal) node.hasDual = false;
             } else if (m.enteredDualPortal && node.state.alive) {
@@ -1480,15 +1513,15 @@ PlanResult LivePlanner::plan(
             float mx = std::min(std::abs(obj.vx) * 0.14f, 42.f);
             if (mx > band.maxMoveMarginX) band.maxMoveMarginX = mx;
         }
-        if (isOrbKind(obj.kind) && !obj.alreadyActivated) {
+        if (isOrbKind(obj.kind) && (!obj.alreadyActivated || (hasDual && !obj.alreadyActivatedP2))) {
             band.hasAnyOrb = true;
             if (!orbImminent
                 && obj.kind != ObjectKind::DashOrb
                 && obj.kind != ObjectKind::GravityDashOrb
                 && obj.kind != ObjectKind::TriggerOrb) {
-                if (obj.hitbox.maxX >= orbImmMinX && obj.hitbox.minX <= orbImmMaxX) {
+                if (!obj.alreadyActivated && obj.hitbox.maxX >= orbImmMinX && obj.hitbox.minX <= orbImmMaxX) {
                     orbImminent = true;
-                } else if (hasDual) {
+                } else if (hasDual && !obj.alreadyActivatedP2) {
                     float dMinX = dualPartner->goingLeft ? (dualPartner->x - orbImmAhead) : (dualPartner->x - 24.f);
                     float dMaxX = dualPartner->goingLeft ? (dualPartner->x + 24.f) : (dualPartner->x + orbImmAhead);
                     if (obj.hitbox.maxX >= dMinX && obj.hitbox.minX <= dMaxX) {
@@ -1536,8 +1569,6 @@ PlanResult LivePlanner::plan(
         if (obj.kind == ObjectKind::PortalTeleport
             || obj.kind == ObjectKind::TeleportOrb
             || obj.kind == ObjectKind::TriggerReverse
-            || obj.kind == ObjectKind::DashOrb
-            || obj.kind == ObjectKind::GravityDashOrb
             || obj.reversesPlayer) {
             band.hasGlobalWarp = true;
         }

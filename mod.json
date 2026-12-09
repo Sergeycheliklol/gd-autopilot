@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v2.9.0",
+	"version": "v2.10.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [

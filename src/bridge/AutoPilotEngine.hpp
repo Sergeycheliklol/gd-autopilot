@@ -197,8 +197,10 @@ private:
     bool m_prevOnGround = true;
     bool m_prevUpsideDown = false;
     bool m_prevMini = false;
+    bool m_prevIsDashing = false;
     bool m_prevDualMode = false;
     bool m_prevDualP2OnGround = true;
+    bool m_prevDualP2IsDashing = false;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
     void* m_prevTouchingOrbP1 = nullptr;
     int m_prevTouchingOrbCountP1 = 0;
@@ -208,6 +210,7 @@ private:
     bool m_prevOnGroundP2 = true;
     bool m_prevUpsideDownP2 = false;
     bool m_prevMiniP2 = false;
+    bool m_prevIsDashingP2 = false;
     PlayerMode m_prevPlayerModeP2 = PlayerMode::Cube;
     void* m_prevTouchingOrbP2 = nullptr;
     int m_prevTouchingOrbCountP2 = 0;

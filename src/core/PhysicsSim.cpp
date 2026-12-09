@@ -351,7 +351,8 @@ StepMetrics PhysicsSim::step(
     float dt,
     std::span<WorldObject const> objects,
     ActivatedSet& activated,
-    float hazardPadding
+    float hazardPadding,
+    bool isPlayer2
 ) noexcept {
     StepMetrics metrics{};
     if (!state.alive || dt <= 0.f) {
@@ -380,16 +381,18 @@ StepMetrics PhysicsSim::step(
     // 1. Apply input & vertical kinematics for the active gamemode.
     if (state.isDashing) {
         if (!holdButton) {
+            // Exact GD 2.2091 PlayerObject::stopDashing (0x4f4850): Classic Mode keeps vy == 0.0!
             state.isDashing = false;
+            state.vy = 0.f;
         } else {
             // Exact GD 2.2091 Classic Dash Orb (PlayerObject::update 0x4e6fc0):
-            // horizontal speed stays full vx, vertical speed is vx * tan(clampedAngle) (clamped +-70 deg).
+            // horizontal speed stays full vx, dy = vx * tan(clampedAngle) * dt, and m_yVelocity = 0.0!
             float const clampedRad = std::clamp(state.dashAngleRad, -1.22173048f, 1.22173048f);
             float const dashVx = (state.dashSpeed > 1.f ? state.dashSpeed : vx);
             float const dashVy = dashVx * std::tan(clampedRad);
             state.x += dashVx * dirX * dt;
             state.y += dashVy * dt;
-            state.vy = dashVy;
+            state.vy = 0.f;
             state.onGround = false;
         }
     }
@@ -689,6 +692,10 @@ StepMetrics PhysicsSim::step(
             || m == PlayerMode::Swing;
     };
 
+    auto isObjAlreadyActivated = [isPlayer2](WorldObject const& o) noexcept {
+        return isPlayer2 ? o.alreadyActivatedP2 : o.alreadyActivated;
+    };
+
     // ---- Phase A: Modifier blocks, Portals, Triggers, and Jump Pads ----
     bool sawAnyOrb = false;
     for (auto const& obj : objects) {
@@ -722,7 +729,13 @@ StepMetrics PhysicsSim::step(
                 if (pOuter.intersects(obj.hitbox)) { touchedHBlock = true; state.hitHeadSafe = true; }
                 break;
             case ObjectKind::BlockS:
-                if (pOuter.intersects(obj.hitbox)) { state.isDashing = false; }
+                // Exact GD 2.2091 collisionCheckObjects case 0x725 (ID 1829):
+                // stopDashing() with vy = 0.0 and clear buffered hold state.
+                if (pOuter.intersects(obj.hitbox) && state.isDashing) {
+                    state.isDashing = false;
+                    state.vy = 0.f;
+                    state.jumpBuffered = false;
+                }
                 break;
             case ObjectKind::BlockJ:
                 if (pOuter.intersects(obj.hitbox)) { touchedJBlock = true; state.noAutoJump = true; }
@@ -737,7 +750,7 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::RedPad:
             case ObjectKind::GravityPad:
             case ObjectKind::SpiderPad: {
-                if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
+                if (isObjAlreadyActivated(obj) || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox)) break;
 
                 // GravityPad ONLY activates when player gravity matches pad orientation!
@@ -820,7 +833,7 @@ StepMetrics PhysicsSim::step(
             case ObjectKind::PortalSpeedFast:
             case ObjectKind::PortalSpeedFaster:
             case ObjectKind::PortalSpeedFastest: {
-                if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
+                if (isObjAlreadyActivated(obj) || activated.contains(obj.uniqueId)) break;
                 if (!pOuter.intersects(obj.hitbox)) break;
                 if (!obj.isMultiActivate) {
                     activated.insert(obj.uniqueId);
@@ -1040,7 +1053,8 @@ StepMetrics PhysicsSim::step(
     }
 
     // ---- Phase B: Jump Orbs (after Portals/Pads so stacked Portal+Orb uses new mode/size/speed!) ----
-    if (sawAnyOrb && (risingEdge || state.jumpBuffered)) {
+    // Exact GD 2.2091 PlayerObject::ringJump (0x4f6f50): cannot trigger another orb while dashing.
+    if (sawAnyOrb && !state.isDashing && (risingEdge || state.jumpBuffered)) {
         for (auto const& obj : objects) {
             if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
                 continue;
@@ -1057,7 +1071,7 @@ StepMetrics PhysicsSim::step(
                 case ObjectKind::GravityDashOrb:
                 case ObjectKind::TeleportOrb:
                 case ObjectKind::TriggerOrb: {
-                    if (obj.alreadyActivated || activated.contains(obj.uniqueId)) break;
+                    if (isObjAlreadyActivated(obj) || activated.contains(obj.uniqueId)) break;
                     float const orbInset = (hazardPadding > 0.f
                         && obj.hitbox.width() > 10.f
                         && obj.hitbox.height() > 10.f)
@@ -1146,17 +1160,29 @@ StepMetrics PhysicsSim::step(
                             break;
                         }
                         case ObjectKind::DashOrb: {
+                            // Exact GD 2.2091 PlayerObject::startDashing (0x4f3b20):
+                            // normalize -rot into (-180,180], mirror into (-90,90], clamp +-70 deg, vy = 0.
+                            float deg = std::remainder(-obj.rotationDeg, 360.f);
+                            if (std::abs(deg) > 90.f) {
+                                deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
+                            }
                             state.isDashing = true;
-                            state.dashAngleRad = -obj.rotationDeg * kDegToRad;
+                            state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
                             state.dashSpeed = horizontalSpeed(state);
+                            state.vy = 0.f;
                             break;
                         }
                         case ObjectKind::GravityDashOrb: {
                             state.upsideDown = !state.upsideDown;
                             metrics.flippedGravity = true;
+                            float deg = std::remainder(-obj.rotationDeg, 360.f);
+                            if (std::abs(deg) > 90.f) {
+                                deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
+                            }
                             state.isDashing = true;
-                            state.dashAngleRad = -obj.rotationDeg * kDegToRad;
+                            state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
                             state.dashSpeed = horizontalSpeed(state);
+                            state.vy = 0.f;
                             break;
                         }
                         case ObjectKind::TeleportOrb: {
@@ -1379,13 +1405,58 @@ StepMetrics PhysicsSim::step(
 
                 bool resolved = false;
                 bool skipInnerCrush = false;
+                // While dashing in Classic Mode, state.vy is 0.0 per GD, so derive vertical motion
+                // from actual step displacement (state.y - prevY) / dt to classify rising vs falling.
+                float const effVy = state.isDashing
+                    ? ((state.y - prevY) / std::max(dt, 1e-4f))
+                    : state.vy;
 
-                if (allowTopSection && footNearTop) {
+                auto isFaceOccludedByStackedSolid = [&](bool checkTopFace) noexcept -> bool {
+                    float const ovMinX = std::max(pOuter.minX, obj.hitbox.minX);
+                    float const ovMaxX = std::min(pOuter.maxX, obj.hitbox.maxX);
+                    if (ovMaxX <= ovMinX) return false;
+                    for (auto const& other : objects) {
+                        if (&other == &obj) continue;
+                        if ((other.kind != ObjectKind::Solid && other.kind != ObjectKind::Breakable) || other.passable) {
+                            continue;
+                        }
+                        if (other.hitbox.minX > ovMinX + 0.5f || other.hitbox.maxX < ovMaxX - 0.5f) {
+                            continue;
+                        }
+                        if (checkTopFace) {
+                            if (other.hitbox.minY <= obj.hitbox.maxY + 1.0f
+                                && other.hitbox.maxY > obj.hitbox.maxY + 4.0f) {
+                                return true;
+                            }
+                        } else {
+                            if (other.hitbox.maxY >= obj.hitbox.minY - 1.0f
+                                && other.hitbox.minY < obj.hitbox.minY - 4.0f) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+
+                bool const enteringFrontEdge = (dirX > 0.f)
+                    ? ((prevX + half) < obj.hitbox.minX + 1.0f)
+                    : ((prevX - half) > obj.hitbox.maxX - 1.0f);
+
+                if (allowTopSection && footNearTop && !isFaceOccludedByStackedSolid(true)) {
                     if (obj.passable && state.upsideDown) {
                         resolved = true;
-                    } else if (state.vy > std::max(5.f, obj.vy + 5.f) && !wasOnSlope) {
+                    } else if (effVy > std::max(5.f, obj.vy + 5.f) && !wasOnSlope) {
                         skipInnerCrush = true;
                     } else if (!state.upsideDown || canSlideCeiling) {
+                        if (enteringFrontEdge && !obj.passable) {
+                            float const pen = obj.hitbox.maxY - prevBottom;
+                            if (pen > 3.5f) {
+                                float const margin = std::max(0.1f, dynTopTol - pen);
+                                if (margin < metrics.nearestHazardDist) {
+                                    metrics.nearestHazardDist = margin;
+                                }
+                            }
+                        }
                         state.y = obj.hitbox.maxY + half;
                         if (state.vy < 0.f) state.vy = 0.f;
                         if (!state.upsideDown) {
@@ -1411,12 +1482,22 @@ StepMetrics PhysicsSim::step(
                     }
                 }
 
-                if (!resolved && !skipInnerCrush && allowBotSection && headNearBot) {
+                if (!resolved && !skipInnerCrush && allowBotSection && headNearBot
+                    && !isFaceOccludedByStackedSolid(false)) {
                     if (obj.passable && !state.upsideDown) {
                         resolved = true;
-                    } else if (state.vy < std::min(-5.f, obj.vy - 5.f) && !wasOnSlope) {
+                    } else if (effVy < std::min(-5.f, obj.vy - 5.f) && !wasOnSlope) {
                         skipInnerCrush = true;
                     } else if (state.upsideDown || canSlideCeiling) {
+                        if (enteringFrontEdge && !obj.passable) {
+                            float const pen = prevTop - obj.hitbox.minY;
+                            if (pen > 3.5f) {
+                                float const margin = std::max(0.1f, dynBotTol - pen);
+                                if (margin < metrics.nearestHazardDist) {
+                                    metrics.nearestHazardDist = margin;
+                                }
+                            }
+                        }
                         state.y = obj.hitbox.minY - half;
                         if (state.vy > 0.f) state.vy = 0.f;
                         if (state.upsideDown) {

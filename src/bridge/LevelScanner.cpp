@@ -185,6 +185,22 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         int const oid = obj->m_objectID;
         if (isNonMotionTriggerId(oid)) continue;
         if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
+            // Skip dummy no-op Move triggers (dx=0, dy=0, no lock/target/dynamic) commonly used as
+            // decorative markers (e.g. CraZy III's 1,800+ static blocks in groups 374/463!).
+            // Stationary objects still have defensive live-position drift refresh in appendStaticIfLive.
+            if (oid == 901
+                && std::abs(eff->m_moveOffset.x) < 1e-3f
+                && std::abs(eff->m_moveOffset.y) < 1e-3f
+                && !eff->m_lockToPlayerX
+                && !eff->m_lockToPlayerY
+                && !eff->m_lockToCameraX
+                && !eff->m_lockToCameraY
+                && !eff->m_useMoveTarget
+                && !eff->m_isDynamicMode
+                && eff->m_targetModCenterID == 0
+                && std::abs(eff->m_directionModeDistance) < 1e-3f) {
+                continue;
+            }
             if (eff->m_targetGroupID > 0) motionGroups.insert(eff->m_targetGroupID);
             if (eff->m_centerGroupID > 0) motionGroups.insert(eff->m_centerGroupID);
             if (eff->m_rotationTargetID > 0) motionGroups.insert(eff->m_rotationTargetID);
@@ -496,8 +512,10 @@ void LevelScanner::appendStaticIfLive(
     }
 
     if (entry.needsActivationCheck && entry.enhancedPtr) {
-        wo.alreadyActivated = !wo.isMultiActivate
-            && (isPlayer2 ? entry.enhancedPtr->m_activatedByPlayer2 : entry.enhancedPtr->m_activatedByPlayer1);
+        bool const actP1 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer1;
+        bool const actP2 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer2;
+        wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
+        wo.alreadyActivatedP2 = actP2;
     }
 
     // Refresh target position if orange teleport portal moved dynamically via a group.
@@ -628,9 +646,19 @@ void LevelScanner::appendDynamicIfLive(
         }
     }
 
+    // Live Rotate-Trigger support for dynamically rotated Dash Orbs.
+    if (wo.kind == ObjectKind::DashOrb || wo.kind == ObjectKind::GravityDashOrb) {
+        wo.rotationDeg = obj->getObjectRotation();
+        if (obj->isFlipX()) {
+            wo.rotationDeg += 180.f;
+        }
+    }
+
     if (entry.needsActivationCheck && entry.enhancedPtr) {
-        wo.alreadyActivated = !wo.isMultiActivate
-            && (isPlayer2 ? entry.enhancedPtr->m_activatedByPlayer2 : entry.enhancedPtr->m_activatedByPlayer1);
+        bool const actP1 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer1;
+        bool const actP2 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer2;
+        wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
+        wo.alreadyActivatedP2 = actP2;
     }
 
     if (entry.teleportPtr && entry.teleportPtr->m_orangePortal) {

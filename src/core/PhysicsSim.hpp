@@ -76,7 +76,8 @@ public:
         float dt,
         std::span<WorldObject const> objects,
         ActivatedSet& activated,
-        float hazardPadding = 1.5f
+        float hazardPadding = 1.5f,
+        bool isPlayer2 = false
     ) noexcept;
 
 private:
