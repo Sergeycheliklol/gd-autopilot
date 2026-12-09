@@ -98,6 +98,7 @@ private:
         bool hasWavePortalSoon = false;
         bool hasGlobalWarp = false;
         bool hasMoving = false;
+        bool hasAnyOrb = false;
         float maxObjWidth = 60.f;
         float maxMoveMarginX = 0.f;
     };
@@ -138,6 +139,27 @@ private:
 
     bool m_lastDecision = false;
     bool m_hasCommittedAction = false;
+
+    // Warm-start MPC 240Hz plan cache: if a fresh replan suffers a 1-tick segment-grid phase
+    // shift and flickers to survivedHorizon=false, we verify the shifted previous surviving
+    // schedule at exact 240Hz against live state + live objects before ever panicking!
+    bool m_hasCachedPlan = false;
+    float m_cachedStartX = 0.f;
+    float m_cachedSpeed = 311.58f;
+    bool m_cachedGoingLeft = false;
+    std::vector<uint8_t> m_cachedSchedule240;
+
+    bool tryCachedPlanRescue(
+        SimState const& currentState,
+        std::span<WorldObject const> nearbyObjects,
+        std::span<DeathZone const> deathZones,
+        SimState const* dualPartner,
+        MemorySlice const* activeMemory,
+        BandInfo const& band,
+        bool useSpatialSlice,
+        float horizonSec,
+        PlanResult& outResult
+    );
 
     // Reusable scratch buffers keep steady-state heap allocations at ZERO per replan.
     std::vector<BeamNode> m_frontier;

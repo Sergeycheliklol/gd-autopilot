@@ -420,7 +420,8 @@ SimState LevelScanner::extractPlayerState(
 
     s.alive = !player->m_isDead;
 
-    if (isBoundedPlayerMode(s.mode) && !playLayer->m_gameState.m_isFreeMode) {
+    if ((isBoundedPlayerMode(s.mode) || playLayer->m_gameState.m_isDualMode)
+        && !playLayer->m_gameState.m_isFreeMode) {
         float minY = std::max(kGroundFloorY, playLayer->getMinPortalY());
         float maxY = playLayer->getMaxPortalY();
         if (maxY > minY + 40.f) {

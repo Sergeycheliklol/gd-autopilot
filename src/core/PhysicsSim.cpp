@@ -370,7 +370,9 @@ StepMetrics PhysicsSim::step(
     float const vx = horizontalSpeed(state);
     float const gMod = state.gravityMod > 0.1f ? state.gravityMod : 1.f;
 
+    float const prevX = state.x;
     float const prevY = state.y;
+    float startVy = state.vy;
     float half = outerHalfSize(state);
     bool const wasOnSlope = state.onSlope;
     float const prevSlopeLaunchVy = state.slopeLaunchVy;
@@ -394,10 +396,10 @@ StepMetrics PhysicsSim::step(
 
     if (!state.isDashing) {
         // Track velocity before continuous acceleration so coarse Pass 1 (60Hz/120Hz) uses
-        // trapezoidal integration (zero Euler height drift), while exact 240Hz Pass 2 (dt <= 1/180s)
-        // uses GD 2.2091's exact symplectic Euler (`y += vy * dt`) + tap-vs-auto-jump physics!
-        float startVy = state.vy;
-        bool const exact240Step = (dt <= 0.0055f);
+        // the exact N-tick GD 240Hz symplectic-Euler integral (zero height drift), while exact
+        // 240Hz Pass 2 (dt <= 1/180s) uses GD 2.2091's 1-tick symplectic Euler + tap-vs-auto-jump!
+        startVy = state.vy;
+        bool autoJumpHoldTakeoff = false;
 
         switch (state.mode) {
             case PlayerMode::Cube: {
@@ -405,7 +407,6 @@ StepMetrics PhysicsSim::step(
                 bool const canCubeJump = state.noAutoJump
                     ? (risingEdge || state.jumpBuffered)
                     : holdButton;
-                bool autoJumpHoldTakeoff = false;
                 if (state.onGround && canCubeJump) {
                     float baseJump = cubeJumpVelocity(state) * gravSign;
                     state.vy = baseJump;
@@ -423,13 +424,16 @@ StepMetrics PhysicsSim::step(
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                     // Exact GD 2.2091 PlayerObject::updateJump:
-                    // - Held auto-jump (!risingEdge): updateJump(dt) sets vy and returns WITHOUT subtracting gravity!
+                    // - Held auto-jump (!risingEdge): first 1/240s tick sets vy WITHOUT subtracting gravity!
                     // - Rising-edge tap (risingEdge): pushButton() calls updateJump(0) then playerUpdate subtracts g*dt!
-                    autoJumpHoldTakeoff = (!risingEdge && exact240Step);
+                    autoJumpHoldTakeoff = !risingEdge;
                 }
-                if (!autoJumpHoldTakeoff) {
+                float const gravDt = autoJumpHoldTakeoff
+                    ? std::max(0.f, dt - (1.0f / 240.0f))
+                    : dt;
+                if (gravDt > 0.f) {
                     float grav = cubeGravity(state) * gMod;
-                    state.vy -= grav * gravSign * dt;
+                    state.vy -= grav * gravSign * gravDt;
                     if (state.vy * gravSign < -kCubeMaxFall) {
                         state.vy = -kCubeMaxFall * gravSign;
                     }
@@ -615,7 +619,15 @@ StepMetrics PhysicsSim::step(
         }
 
         state.x += vx * dirX * dt;
-        state.y += (exact240Step ? state.vy : (0.5f * (startVy + state.vy))) * dt;
+        // Algebraically EXACT integral of N real 240Hz GD symplectic-Euler ticks over any coarse dt:
+        //   Normal/tap step:  y += (0.5*(startVy + vy) + 0.5*(vy - startVy) * (1/240)/dt) * dt
+        //   Held auto-jump:   tick 0 skips gravity, ticks 1..N-1 subtract g/240 -> exact sum is 0.5*(startVy + vy)*dt!
+        float const exact240Ratio = autoJumpHoldTakeoff
+            ? 0.0f
+            : std::min(1.0f, (1.0f / 240.0f) / dt);
+        float const integratedVy = 0.5f * (startVy + state.vy)
+            + 0.5f * (state.vy - startVy) * exact240Ratio;
+        state.y += integratedVy * dt;
     }
 
     state.holding = holdButton;
@@ -678,12 +690,31 @@ StepMetrics PhysicsSim::step(
     };
 
     // ---- Phase A: Modifier blocks, Portals, Triggers, and Jump Pads ----
+    bool sawAnyOrb = false;
     for (auto const& obj : objects) {
+        ObjectKind const ok = obj.kind;
+        if (ok == ObjectKind::Solid || ok == ObjectKind::Breakable || ok == ObjectKind::Hazard
+            || ok == ObjectKind::Slope || ok == ObjectKind::HazardSlope || ok == ObjectKind::None) {
+            continue;
+        }
         if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
             continue;
         }
 
-        switch (obj.kind) {
+        switch (ok) {
+            case ObjectKind::YellowOrb:
+            case ObjectKind::PinkOrb:
+            case ObjectKind::RedOrb:
+            case ObjectKind::BlueOrb:
+            case ObjectKind::GreenOrb:
+            case ObjectKind::BlackOrb:
+            case ObjectKind::SpiderOrb:
+            case ObjectKind::DashOrb:
+            case ObjectKind::GravityDashOrb:
+            case ObjectKind::TeleportOrb:
+            case ObjectKind::TriggerOrb:
+                sawAnyOrb = true;
+                break;
             case ObjectKind::BlockD:
                 if (pOuter.intersects(obj.hitbox)) { touchedDBlock = true; state.dartSlide = true; }
                 break;
@@ -908,9 +939,21 @@ StepMetrics PhysicsSim::step(
                         break;
                     case ObjectKind::PortalDual:
                         metrics.enteredDualPortal = true;
+                        // Exact GD 2.2091 Dual Mode boundary floor & ceiling (300u span, even in Cube/Robot!):
+                        if (!state.freeMode) {
+                            state.hasCeiling = true;
+                            float portalCenterY = obj.hitbox.centerY();
+                            state.floorY = std::max(kGroundFloorY, portalCenterY - 150.f);
+                            state.ceilingY = state.floorY + 300.f;
+                        }
                         break;
                     case ObjectKind::PortalSolo:
                         metrics.exitedDualPortal = true;
+                        if (!isFlyingBoundedMode(state.mode)) {
+                            state.hasCeiling = false;
+                            state.floorY = kGroundFloorY;
+                            state.ceilingY = 3000.f;
+                        }
                         break;
                     case ObjectKind::PortalTeleport:
                         if (obj.hasTeleportTarget) {
@@ -997,7 +1040,7 @@ StepMetrics PhysicsSim::step(
     }
 
     // ---- Phase B: Jump Orbs (after Portals/Pads so stacked Portal+Orb uses new mode/size/speed!) ----
-    if (risingEdge || state.jumpBuffered) {
+    if (sawAnyOrb && (risingEdge || state.jumpBuffered)) {
         for (auto const& obj : objects) {
             if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
                 continue;
@@ -1155,6 +1198,23 @@ StepMetrics PhysicsSim::step(
     }
 
     // ---- Phase C: Solids, Breakables, Slopes, and Hazards ----
+    // When stepping at coarser dt (120Hz/60Hz), check intermediate 240Hz tick positions for hazards
+    // whose AABB overlaps the swept trajectory so a 120Hz/60Hz step NEVER tunnels past a spike corner!
+    int const sweepSubTicks = (dt > (1.0f / 240.0f) + 1e-4f
+        && std::abs(state.x - prevX) < 35.f
+        && std::abs(state.y - prevY) < 45.f)
+        ? std::clamp(static_cast<int>(std::lround(dt * 240.0f)), 1, 4)
+        : 1;
+    bool const useExactSubParabola = (sweepSubTicks > 1)
+        && !landedThisStep && !metrics.hitOrbOrPad && !metrics.hitPortal
+        && !state.isDashing && state.mode != PlayerMode::Wave;
+    Rect const sweptOuter{
+        std::min(prevX, state.x) - half,
+        std::min(prevY, state.y) - half,
+        std::max(prevX, state.x) + half,
+        std::max(prevY, state.y) + half
+    };
+
     for (auto const& obj : objects) {
         if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
             continue;
@@ -1187,9 +1247,32 @@ StepMetrics PhysicsSim::step(
                     if (dist < metrics.nearestHazardDist) {
                         metrics.nearestHazardDist = dist;
                     }
-                    if (pOuter.intersects(obj.hitbox.expanded(hazardPadding))) {
+                    Rect const paddedHaz = obj.hitbox.expanded(hazardPadding);
+                    if (pOuter.intersects(paddedHaz)) {
                         state.alive = false;
                         return metrics;
+                    }
+                    if (sweepSubTicks > 1 && sweptOuter.intersects(paddedHaz)) {
+                        float const invN = 1.0f / static_cast<float>(sweepSubTicks);
+                        float const dxTotal = state.x - prevX;
+                        float const dyTotal = state.y - prevY;
+                        float const dVy = state.vy - startVy;
+                        for (int k = 1; k < sweepSubTicks; ++k) {
+                            float const u = static_cast<float>(k) * invN;
+                            float const sx = prevX + u * dxTotal;
+                            float const sy = (useExactSubParabola && !landedThisStep)
+                                ? (prevY + u * (startVy + 0.5f * (u + invN) * dVy) * dt)
+                                : (prevY + u * dyTotal);
+                            Rect const subOuter{ sx - half, sy - half, sx + half, sy + half };
+                            float subDist = rectDistance(subOuter, obj.hitbox);
+                            if (subDist < metrics.nearestHazardDist) {
+                                metrics.nearestHazardDist = subDist;
+                            }
+                            if (subOuter.intersects(paddedHaz)) {
+                                state.alive = false;
+                                return metrics;
+                            }
+                        }
                     }
                 }
                 break;

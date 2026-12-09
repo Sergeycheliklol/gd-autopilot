@@ -366,15 +366,24 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_lastAnchorProgress = 0;
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
+    m_replansThisRenderFrame = 0;
     m_prevOnGround = true;
     m_prevUpsideDown = false;
+    m_prevMini = false;
+    m_prevDualMode = false;
+    m_prevDualP2OnGround = true;
     m_prevPlayerMode = PlayerMode::Cube;
+    m_prevTouchingOrbP1 = nullptr;
+    m_prevTouchingOrbCountP1 = 0;
     m_ticksSinceReplanP2 = 0;
     m_planStartProgressP2 = 0;
+    m_replansThisRenderFrameP2 = 0;
     m_prevOnGroundP2 = true;
     m_prevUpsideDownP2 = false;
     m_prevMiniP2 = false;
     m_prevPlayerModeP2 = PlayerMode::Cube;
+    m_prevTouchingOrbP2 = nullptr;
+    m_prevTouchingOrbCountP2 = 0;
     m_currentPercent = 0.f;
     m_statusNote.clear();
     m_lastLoadedCheckpoint = nullptr;
@@ -464,6 +473,13 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     playLayer->m_tryPlaceCheckpoint = false;
     m_ticksSinceReplan = 0;
     m_ticksSinceReplanP2 = 0;
+    m_replansThisRenderFrame = 0;
+    m_replansThisRenderFrameP2 = 0;
+    m_prevTouchingOrbP1 = nullptr;
+    m_prevTouchingOrbCountP1 = 0;
+    m_prevTouchingOrbP2 = nullptr;
+    m_prevTouchingOrbCountP2 = 0;
+    m_prevDualP2OnGround = true;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
     m_planner.reset();
@@ -570,8 +586,10 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
 }
 
 void AutoPilotEngine::onPostUpdate(PlayLayer* /*playLayer*/) {
-    // Substep-exact checkpoints are now placed via PlayLayer::m_tryPlaceCheckpoint inside
-    // PlayLayer::processCheckpoints() right at the end of the exact 240Hz physics substep.
+    // Reset per-render-frame replan budgets once per visual frame so GD 2.2 multi-substep
+    // catch-up frames (up to 16 substeps/frame) can NEVER spiral into a 1-4 FPS lag loop!
+    m_replansThisRenderFrame = 0;
+    m_replansThisRenderFrameP2 = 0;
 }
 
 void AutoPilotEngine::onLevelQuit() {
@@ -594,6 +612,12 @@ void AutoPilotEngine::onLevelQuit() {
     m_runBreadcrumbs.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_replansThisRenderFrame = 0;
+    m_replansThisRenderFrameP2 = 0;
+    m_prevTouchingOrbP1 = nullptr;
+    m_prevTouchingOrbCountP1 = 0;
+    m_prevTouchingOrbP2 = nullptr;
+    m_prevTouchingOrbCountP2 = 0;
     m_lastPlan = PlanResult{};
     m_lastPlanP2 = PlanResult{};
 }
@@ -848,6 +872,39 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_lastClickedOrbId = 0;
     }
 
+    bool const isOnePlayerDual = playLayer->m_gameState.m_isDualMode
+        && playLayer->m_player2
+        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
+
+    // Edge-triggered orb detection: triggers an instant crisp replan when entering a NEW orb,
+    // without spamming 240 replans/sec while coasting through a 40-orb wall (Silent Clubstep 2%!).
+    int const orbCountP1 = playLayer->m_player1->m_touchingRings
+        ? static_cast<int>(playLayer->m_player1->m_touchingRings->count())
+        : 0;
+    void* const firstOrbP1 = (orbCountP1 > 0)
+        ? static_cast<void*>(playLayer->m_player1->m_touchingRings->objectAtIndex(0))
+        : nullptr;
+    bool const enteredNewOrbP1 = (orbCountP1 > 0)
+        && (firstOrbP1 != m_prevTouchingOrbP1 || orbCountP1 != m_prevTouchingOrbCountP1);
+
+    int orbCountDualP2 = 0;
+    void* firstOrbDualP2 = nullptr;
+    bool enteredNewOrbDualP2 = false;
+    bool dualP2OnGroundNow = m_prevDualP2OnGround;
+    if (isOnePlayerDual) {
+        dualP2OnGroundNow = playLayer->m_player2->m_isOnGround;
+        orbCountDualP2 = playLayer->m_player2->m_touchingRings
+            ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
+            : 0;
+        firstOrbDualP2 = (orbCountDualP2 > 0)
+            ? static_cast<void*>(playLayer->m_player2->m_touchingRings->objectAtIndex(0))
+            : nullptr;
+        enteredNewOrbDualP2 = (orbCountDualP2 > 0)
+            && (firstOrbDualP2 != m_prevTouchingOrbP2 || orbCountDualP2 != m_prevTouchingOrbCountP2);
+    }
+    bool const touchingOrbNow = (orbCountP1 > 0) || (isOnePlayerDual && orbCountDualP2 > 0);
+    bool const enteredNewOrb = enteredNewOrbP1 || enteredNewOrbDualP2;
+
     std::optional<bool> solverOverride;
     if (usePracticeSolver) {
         solverOverride = m_solver.decideInput(frame);
@@ -861,18 +918,12 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = fmt::format("Solver: {}", m_solver.activeStrategyName());
     } else if (useLiveAI) {
         int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
-        bool isOnePlayerDual = playLayer->m_gameState.m_isDualMode
-            && playLayer->m_player2
-            && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
         bool stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown)
             || (p1State.mini != m_prevMini)
-            || (isOnePlayerDual != m_prevDualMode);
-        bool touchingOrb = (playLayer->m_player1->m_touchingRings
-            && playLayer->m_player1->m_touchingRings->count() > 0)
-            || (isOnePlayerDual && playLayer->m_player2->m_touchingRings
-                && playLayer->m_player2->m_touchingRings->count() > 0);
+            || (isOnePlayerDual != m_prevDualMode)
+            || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround));
         bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
             && (m_ticksSinceReplan >= 2
                 || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 10.f)));
@@ -892,7 +943,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             && (m_ticksSinceReplan >= 2);
         bool forceReplan = (m_ticksSinceReplan == 0)
             || stateTransition
-            || touchingOrb
+            || enteredNewOrb
             || fpUrgentReplan
             || fpCrispReplan
             || waveUrgentReplan
@@ -913,7 +964,20 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             effectiveInterval = std::max(interval, 4);
         }
 
-        if (forceReplan || m_ticksSinceReplan >= effectiveInterval) {
+        // Per-render-frame replan budget: prevents GD 2.2 multi-substep catch-up loops from
+        // running 8..16 heavy replans in a single visual frame (1-4 FPS death spiral!).
+        // On 240Hz normal play (1 substep/frame), m_replansThisRenderFrame is always 0.
+        // On multi-substep frames, subsequent substeps play the exact 240Hz actionSchedule
+        // unless an emergency stateTransition / new orb / unsolved plan allows 1 extra replan (cap 2).
+        int const curStepUnits = std::max(1, m_lastPlan.stepProgressUnits);
+        size_t const curSchedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / curStepUnits));
+        bool const hasValidSchedule = m_lastPlan.survivedHorizon
+            && !m_lastPlan.fallDoomed
+            && (curSchedIdx < m_lastPlan.actionSchedule.size());
+        bool const withinRenderBudget = (m_replansThisRenderFrame == 0)
+            || (m_replansThisRenderFrame < 2 && (stateTransition || enteredNewOrb || !hasValidSchedule));
+
+        if (withinRenderBudget && (forceReplan || m_ticksSinceReplan >= effectiveInterval)) {
             float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
                 ? std::min(m_config.lookaheadSeconds, 0.90f)
                 : m_config.lookaheadSeconds;
@@ -951,12 +1015,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 );
             }
             ++m_planVersion;
+            ++m_replansThisRenderFrame;
             m_planStartProgress = frame;
             m_ticksSinceReplan = 0;
         }
 
         // Follow planned action schedule cleanly between replans
-        // (stepProgressUnits = 4 for 120Hz Wave, 8 for 60Hz other modes).
+        // (stepProgressUnits = 2 for 240Hz Pass 2, 4 for 120Hz Wave, 8 for 60Hz other modes).
         int stepUnits = std::max(1, m_lastPlan.stepProgressUnits);
         size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / stepUnits));
         if (schedIdx < m_lastPlan.actionSchedule.size()) {
@@ -995,10 +1060,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     m_prevOnGround = p1State.onGround;
     m_prevUpsideDown = p1State.upsideDown;
     m_prevMini = p1State.mini;
-    m_prevDualMode = playLayer->m_gameState.m_isDualMode
-        && playLayer->m_player2
-        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
+    m_prevDualMode = isOnePlayerDual;
+    m_prevDualP2OnGround = dualP2OnGroundNow;
     m_prevPlayerMode = p1State.mode;
+    m_prevTouchingOrbP1 = firstOrbP1;
+    m_prevTouchingOrbCountP1 = orbCountP1;
+    if (isOnePlayerDual) {
+        m_prevTouchingOrbP2 = firstOrbDualP2;
+        m_prevTouchingOrbCountP2 = orbCountDualP2;
+    }
 
     cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();
     double const preYVelP1 = playLayer->m_player1->m_yVelocity;
@@ -1013,7 +1083,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     }
 
     // Handle 2-player Dual Mode independently with its own 240Hz/120Hz/60Hz adaptive cadence,
-    // orb/transition triggers, and action-schedule playback (Duelo Maestro, 2P Dual demons!).
+    // edge-triggered orb/transition triggers, render-frame budget, and action-schedule playback!
     if (playLayer->m_gameState.m_isDualMode
         && playLayer->m_player2
         && !playLayer->m_player2->m_isDead
@@ -1026,8 +1096,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || (p2State.mode != m_prevPlayerModeP2)
             || (p2State.upsideDown != m_prevUpsideDownP2)
             || (p2State.mini != m_prevMiniP2);
-        bool touchingOrbP2 = (playLayer->m_player2->m_touchingRings
-            && playLayer->m_player2->m_touchingRings->count() > 0);
+        int const orbCount2P = playLayer->m_player2->m_touchingRings
+            ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
+            : 0;
+        void* const firstOrb2P = (orbCount2P > 0)
+            ? static_cast<void*>(playLayer->m_player2->m_touchingRings->objectAtIndex(0))
+            : nullptr;
+        bool const enteredNewOrbP2 = (orbCount2P > 0)
+            && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2P != m_prevTouchingOrbCountP2);
         bool waveUrgentP2 = (p2State.mode == PlayerMode::Wave)
             && (m_ticksSinceReplanP2 >= 2
                 || (m_ticksSinceReplanP2 >= 1 && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 10.f)));
@@ -1037,9 +1113,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         bool fpCrispP2 = (m_lastPlanP2.precision240Hz || m_lastPlanP2.minClearance < 8.f)
             && (m_ticksSinceReplanP2 >= 2);
         int effIntervalP2 = fpUrgentP2 ? 1 : intervalP2;
-        if (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || touchingOrbP2
+        int const curStepUnitsP2 = std::max(1, m_lastPlanP2.stepProgressUnits);
+        size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0, (frame - m_planStartProgressP2) / curStepUnitsP2));
+        bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
+            && !m_lastPlanP2.fallDoomed
+            && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
+        bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0)
+            || (m_replansThisRenderFrameP2 < 2 && (stateTransitionP2 || enteredNewOrbP2 || !hasValidSchedP2));
+
+        if (withinBudgetP2 && (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || enteredNewOrbP2
             || fpUrgentP2 || fpCrispP2 || waveUrgentP2
-            || m_ticksSinceReplanP2 >= effIntervalP2) {
+            || m_ticksSinceReplanP2 >= effIntervalP2)) {
             float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
                 ? std::min(m_config.lookaheadSeconds, 0.90f)
                 : m_config.lookaheadSeconds;
@@ -1055,6 +1139,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             m_lastPlanP2 = m_plannerP2.plan(
                 p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr
             );
+            ++m_replansThisRenderFrameP2;
             m_planStartProgressP2 = frame;
             m_ticksSinceReplanP2 = 0;
         }
@@ -1076,6 +1161,8 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_prevUpsideDownP2 = p2State.upsideDown;
         m_prevMiniP2 = p2State.mini;
         m_prevPlayerModeP2 = p2State.mode;
+        m_prevTouchingOrbP2 = firstOrb2P;
+        m_prevTouchingOrbCountP2 = orbCount2P;
         applyButtonP2(playLayer, desiredHoldP2, frame);
     }
 
@@ -1085,16 +1172,25 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     }
 
     if (usePracticeSolver && !isHalfTick) {
-        // Place progress checkpoints when safely advancing and NOT mid-dash, escaping into sky,
-        // or plunging rapidly into an unverified pit!
+        // Place progress checkpoints when safely advancing and NOT inside an orb wall, mid-dash,
+        // mid-air on Dual P2 grounded mode, escaping into sky, or plunging into an unverified pit!
         bool isSafeAir = p1State.mode == PlayerMode::Ship
             || p1State.mode == PlayerMode::Wave
             || p1State.mode == PlayerMode::UFO
             || p1State.mode == PlayerMode::Swing;
         bool escapingIntoSky = p1State.upsideDown && !p1State.hasCeiling && p1State.vy > 150.f;
         bool plungingUnbounded = !p1State.upsideDown && !p1State.hasCeiling && !p1State.onGround && p1State.vy < -280.f;
+        bool p2UnstableAir = false;
+        if (isOnePlayerDual && playLayer->m_player2) {
+            PlayerMode p2m = detectPlayerMode(playLayer->m_player2);
+            bool p2SafeAir = (p2m == PlayerMode::Ship || p2m == PlayerMode::Wave
+                || p2m == PlayerMode::UFO || p2m == PlayerMode::Swing);
+            p2UnstableAir = !playLayer->m_player2->m_isOnGround && !p2SafeAir;
+        }
 
         bool isStable = !p1State.isDashing
+            && !touchingOrbNow
+            && !p2UnstableAir
             && !escapingIntoSky
             && !plungingUnbounded
             && (!useLiveAI || (m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 2.5f))

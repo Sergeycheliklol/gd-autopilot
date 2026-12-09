@@ -1748,12 +1748,13 @@ void testToE277AndCustomLevelMechanicsV24() {
 
 void testFramePerfect240HzAndFallVisionV25() {
     // 1. True 240 FPS Single-Tick Frame-Perfect Extended Quad-Spike Cube Jump (exact 240Hz dt = 1/240s!):
-    //    Spike span [240.0..324.5] has LITERALLY ONLY 1 VALID 240Hz TICK (4.167ms — tighter than 200 FPS!),
+    //    Under exact GD 2.2091 symplectic-Euler physics, spike span [240.0..323.5] has LITERALLY ONLY
+    //    1 VALID SINGLE-JUMP 240Hz TICK (tick 166 at x=215.51, 4.167ms window, 0.34u clearance!),
     //    completely impossible on a 60Hz/120Hz grid or with 0.5u safety padding!
     //    Adaptive 240Hz Zero-Padding Precision Pass MUST engage and clear it cleanly on Attempt 1!
     {
         std::vector<WorldObject> objs;
-        objs.push_back(WorldObject{ 6001, ObjectKind::Hazard, { 240.f, kGroundFloorY + 6.f, 324.5f, kGroundFloorY + 18.f } });
+        objs.push_back(WorldObject{ 6001, ObjectKind::Hazard, { 240.f, kGroundFloorY + 6.f, 323.5f, kGroundFloorY + 18.f } });
 
         SimState state{};
         state.x = 0.f;
@@ -2693,6 +2694,215 @@ void testRealDemonsAuditV28() {
     std::cout << "[PASS] testRealDemonsAuditV28\n";
 }
 
+void testSilentClubstepDualAndExact240IntegralV29() {
+    auto makeBox = [](int uid, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = uid;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+    auto makeSolid = [&](int uid, float cx, float cy) { return makeBox(uid, ObjectKind::Solid, cx, cy, 30.f, 30.f); };
+    auto makeSpike = [&](int uid, float cx, float cy) { return makeBox(uid, ObjectKind::Hazard, cx, cy, 6.f, 12.f); };
+    auto makeFlatSpike = [&](int uid, float cx, float cy, bool sideways = false) {
+        return sideways ? makeBox(uid, ObjectKind::Hazard, cx, cy, 6.f, 12.f)
+                        : makeBox(uid, ObjectKind::Hazard, cx, cy, 12.f, 6.f);
+    };
+
+    // 1. Exact 240Hz symplectic-Euler integral equivalence:
+    //    60Hz (4 ticks/step) and 120Hz (2 ticks/step) Cube jump arcs must match exact 240Hz to < 0.01u!
+    {
+        std::vector<WorldObject> empty;
+        SimState s240{}, s120{}, s60{};
+        s240.y = s120.y = s60.y = kGroundFloorY + 15.f;
+        s240.onGround = s120.onGround = s60.onGround = true;
+        ActivatedSet a240{}, a120{}, a60{};
+        for (int i = 0; i < 60; ++i) PhysicsSim::step(s240, i == 0, 1.f / 240.f, empty, a240, 0.f);
+        for (int i = 0; i < 30; ++i) PhysicsSim::step(s120, i == 0, 1.f / 120.f, empty, a120, 0.f);
+        for (int i = 0; i < 15; ++i) PhysicsSim::step(s60,  i == 0, 1.f / 60.f,  empty, a60,  0.f);
+        assert(std::abs(s120.y - s240.y) < 0.01f
+            && "120Hz Cube jump integral must match exact 240Hz symplectic Euler!");
+        assert(std::abs(s60.y - s240.y) < 0.01f
+            && "60Hz Cube jump integral must match exact 240Hz symplectic Euler!");
+    }
+
+    // 2. Exact intermediate-240Hz hazard sweep at 120Hz:
+    //    A spike corner clipped strictly on the midpoint 240Hz tick between two 120Hz endpoints MUST kill!
+    {
+        std::vector<WorldObject> haz{ makeSpike(9701, 1215.f, 345.f) };
+        SimState st{};
+        st.x = 1196.12f;
+        st.y = 326.23f;
+        st.vy = -522.2f;
+        st.upsideDown = true;
+        st.onGround = false;
+        st.mode = PlayerMode::Cube;
+        st.hasCeiling = true;
+        st.floorY = 135.f;
+        st.ceilingY = 435.f;
+        ActivatedSet act{};
+        PhysicsSim::step(st, false, 1.f / 120.f, haz, act, 0.f);
+        assert(!st.alive && "120Hz subtick hazard sweep must catch exact intermediate-240Hz spike corner hits!");
+    }
+
+    // 3. PortalDual sets bounded 300u Dual ceiling/floor; PortalSolo restores unbounded Cube!
+    {
+        std::vector<WorldObject> portals{
+            makeBox(9702, ObjectKind::PortalDual, 120.f, 285.f, 30.f, 90.f),
+            makeBox(9703, ObjectKind::PortalSolo, 240.f, 285.f, 30.f, 90.f)
+        };
+        SimState st{};
+        st.x = 115.f; st.y = 285.f; st.mode = PlayerMode::Cube; st.onGround = false;
+        ActivatedSet act{};
+        auto mDual = PhysicsSim::step(st, false, 1.f / 240.f, portals, act, 0.f);
+        assert(mDual.enteredDualPortal && st.hasCeiling && std::abs(st.floorY - 135.f) < 1.f
+            && std::abs(st.ceilingY - 435.f) < 1.f
+            && "PortalDual must enforce exact 300u Dual floor/ceiling bounds!");
+        st.x = 235.f; st.y = 285.f;
+        auto mSolo = PhysicsSim::step(st, false, 1.f / 240.f, portals, act, 0.f);
+        assert(mSolo.exitedDualPortal && !st.hasCeiling
+            && "PortalSolo must release Dual ceiling bounds for Cube/Robot!");
+    }
+
+    // 4. Silent Clubstep 3%-5% Blue Orb corridor + Dual Cube Mode (Obstacles #1, #2, #3 -> Ship/Solo):
+    //    Tests BOTH starting inside Dual (x=1065) and entering Dual from the 40-Blue-Orb corridor (x=900)!
+    {
+        int id = 9800;
+        std::vector<WorldObject> world;
+        for (float x = 1035.f; x <= 1635.f; x += 30.f) {
+            world.push_back(makeSolid(id++, x, 165.f));
+            world.push_back(makeSolid(id++, x, 405.f));
+        }
+        for (float x = 765.f; x <= 975.f; x += 30.f) {
+            world.push_back(makeBox(id++, ObjectKind::BlueOrb, x, 255.f, 36.f, 36.f));
+            world.push_back(makeBox(id++, ObjectKind::BlueOrb, x, 285.f, 36.f, 36.f));
+            world.push_back(makeBox(id++, ObjectKind::BlueOrb, x, 315.f, 36.f, 36.f));
+            world.push_back(makeSpike(id++, x, 214.f));
+            world.push_back(makeSpike(id++, x, 356.f));
+        }
+        world.push_back(makeSolid(id++, 1005.f, 211.f));
+        world.push_back(makeSolid(id++, 1005.f, 241.f));
+        world.push_back(makeSolid(id++, 1005.f, 329.f));
+        world.push_back(makeSolid(id++, 1005.f, 359.f));
+        world.push_back(makeBox(id++, ObjectKind::PortalGravityNormal, 1019.f, 285.f, 30.f, 90.f));
+        world.push_back(makeBox(id++, ObjectKind::PortalDual, 1021.f, 285.f, 30.f, 90.f));
+        world.push_back(makeSolid(id++, 1035.f, 195.f));
+        world.push_back(makeSolid(id++, 1035.f, 211.f));
+        world.push_back(makeSolid(id++, 1035.f, 241.f));
+        world.push_back(makeSolid(id++, 1035.f, 329.f));
+        world.push_back(makeSolid(id++, 1035.f, 359.f));
+        world.push_back(makeSolid(id++, 1035.f, 375.f));
+
+        // Dual Obstacle #1 (Upper Cube 2.5u lip FP): 1185..1275
+        world.push_back(makeFlatSpike(id++, 1185.f, 384.f));
+        world.push_back(makeFlatSpike(id++, 1194.f, 375.f, true));
+        world.push_back(makeSpike(id++, 1215.f, 345.f));
+        world.push_back(makeFlatSpike(id++, 1215.f, 354.f));
+        world.push_back(makeSolid(id++, 1215.f, 375.f));
+        world.push_back(makeFlatSpike(id++, 1245.f, 354.f));
+        world.push_back(makeSolid(id++, 1245.f, 375.f));
+        world.push_back(makeFlatSpike(id++, 1266.f, 375.f, true));
+        world.push_back(makeFlatSpike(id++, 1275.f, 384.f));
+
+        // Dual Obstacle #2 (Lower Cube): 1335..1395
+        world.push_back(makeFlatSpike(id++, 1335.f, 186.f));
+        world.push_back(makeSpike(id++, 1335.f, 195.f));
+        world.push_back(makeFlatSpike(id++, 1365.f, 186.f));
+        world.push_back(makeSpike(id++, 1365.f, 195.f));
+        world.push_back(makeFlatSpike(id++, 1395.f, 186.f));
+
+        // Dual Obstacle #3 (Upper Cube): 1485..1545
+        world.push_back(makeSpike(id++, 1485.f, 375.f));
+        world.push_back(makeFlatSpike(id++, 1485.f, 384.f));
+        world.push_back(makeSpike(id++, 1515.f, 375.f));
+        world.push_back(makeFlatSpike(id++, 1515.f, 384.f));
+        world.push_back(makeSpike(id++, 1545.f, 375.f));
+        world.push_back(makeFlatSpike(id++, 1545.f, 384.f));
+
+        // Exit Pads & Portals
+        world.push_back(makeBox(id++, ObjectKind::YellowPad, 1575.f, 182.f, 28.f, 7.f));
+        world.push_back(makeBox(id++, ObjectKind::YellowPad, 1575.f, 388.f, 28.f, 7.f));
+        world.push_back(makeBox(id++, ObjectKind::YellowPad, 1605.f, 182.f, 28.f, 7.f));
+        world.push_back(makeBox(id++, ObjectKind::YellowPad, 1605.f, 388.f, 28.f, 7.f));
+        world.push_back(makeBox(id++, ObjectKind::PortalShip, 1635.f, 285.f, 30.f, 90.f));
+        world.push_back(makeBox(id++, ObjectKind::PortalSolo, 1635.f, 285.f, 30.f, 90.f));
+
+        for (int tc = 0; tc < 2; ++tc) {
+            LivePlanner planner;
+            BotConfig cfg{};
+            cfg.lookaheadSeconds = 1.35f;
+            cfg.beamWidth = 32;
+            cfg.replanIntervalTicks = 2;
+
+            SimState p1{}, p2{};
+            bool isDual = (tc == 0);
+            if (isDual) {
+                p1.x = 1065.f; p1.y = 195.f; p1.mode = PlayerMode::Cube; p1.onGround = true;
+                p1.hasCeiling = true; p1.floorY = 135.f; p1.ceilingY = 435.f;
+                p2.x = 1065.f; p2.y = 375.f; p2.mode = PlayerMode::Cube; p2.upsideDown = true; p2.onGround = true;
+                p2.hasCeiling = true; p2.floorY = 135.f; p2.ceilingY = 435.f;
+            } else {
+                p1.x = 900.f; p1.y = 285.f; p1.vy = 50.f; p1.mode = PlayerMode::Cube; p1.onGround = false;
+            }
+
+            ActivatedSet act1{}, act2{};
+            PlanResult lp{};
+            int tsr = 0, psf = 0;
+            bool hold = false;
+            bool prevG = p1.onGround, prevG2 = p2.onGround, prevUD = p1.upsideDown, prevDual = isDual;
+            int prevOrbCount = 0;
+
+            for (int tick = 0; tick < 240 * 4 && p1.alive && (!isDual || p2.alive) && p1.x < 1625.f; ++tick) {
+                int frame = tick * 2;
+                float lookDist = std::max(320.f, PhysicsSim::horizontalSpeed(p1) * (cfg.lookaheadSeconds + 0.18f));
+                std::vector<WorldObject> nb;
+                int orbCount = 0;
+                Rect r1 = PhysicsSim::outerRect(p1);
+                for (auto o : world) {
+                    if (o.hitbox.maxX < p1.x - 150.f || o.hitbox.minX > p1.x + lookDist) continue;
+                    if (act1.contains(o.uniqueId)) o.alreadyActivated = true;
+                    if (!o.alreadyActivated && o.kind == ObjectKind::BlueOrb && r1.intersects(o.hitbox)) ++orbCount;
+                    nb.push_back(o);
+                }
+                bool enteredNewOrb = (orbCount > 0 && orbCount != prevOrbCount);
+                prevOrbCount = orbCount;
+                bool st = (p1.onGround != prevG) || (isDual && p2.onGround != prevG2)
+                    || (p1.upsideDown != prevUD) || (isDual != prevDual);
+                bool fpU = !lp.survivedHorizon || lp.fallDoomed || (lp.minClearance < 4.5f);
+                bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+                int eff = fpU ? 1 : cfg.replanIntervalTicks;
+                if (tsr == 0 || st || enteredNewOrb || fpU || fpC || tsr >= eff) {
+                    lp = planner.plan(p1, nb, {}, cfg, isDual ? &p2 : nullptr, nullptr);
+                    psf = frame;
+                    tsr = 0;
+                }
+                int su = std::max(1, lp.stepProgressUnits);
+                size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+                hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+                if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != hold) {
+                    tsr = std::max(tsr, eff - 1);
+                }
+                ++tsr;
+                prevG = p1.onGround; prevG2 = p2.onGround; prevUD = p1.upsideDown; prevDual = isDual;
+
+                StepMetrics m1 = PhysicsSim::step(p1, hold, 1.f / 240.f, world, act1, 0.f);
+                if (isDual) {
+                    StepMetrics m2 = PhysicsSim::step(p2, hold, 1.f / 240.f, world, act2, 0.f);
+                    if (m1.exitedDualPortal || m2.exitedDualPortal) isDual = false;
+                } else if (m1.enteredDualPortal && p1.alive) {
+                    isDual = true;
+                    p2 = p1; p2.upsideDown = !p1.upsideDown; p2.vy = 0.f; p2.onGround = false;
+                    act2 = act1;
+                }
+            }
+            assert(p1.alive && (!isDual || p2.alive) && p1.x >= 1620.f
+                && "Silent Clubstep 3%-5% Blue Orb corridor + Dual Mode MUST clear all 3 Dual obstacles!");
+        }
+    }
+
+    std::cout << "[PASS] testSilentClubstepDualAndExact240IntegralV29\n";
+}
+
 } // namespace
 
 int main() {
@@ -2716,6 +2926,7 @@ int main() {
     testExtremeDemonsV26();
     testSilentClubstepAndExactGD22091PhysicsV27();
     testRealDemonsAuditV28();
-    std::cout << "All GD AutoPilot v2.8.0 core tests passed!\n";
+    testSilentClubstepDualAndExact240IntegralV29();
+    std::cout << "All GD AutoPilot v2.9.0 core tests passed!\n";
     return 0;
 }
