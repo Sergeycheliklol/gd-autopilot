@@ -3,6 +3,8 @@
 #include "core/Types.hpp"
 
 #include <Geode/Geode.hpp>
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace autopilot {
@@ -43,7 +45,10 @@ public:
     );
 
     [[nodiscard]] size_t indexedStaticCount() const noexcept { return m_staticObjects.size(); }
-    [[nodiscard]] size_t indexedDynamicCount() const noexcept { return m_dynamicObjects.size(); }
+    [[nodiscard]] size_t indexedDynamicCount() const noexcept {
+        return m_yDynamicObjects.size() + m_xBoundedDynamic.size() + m_dynamicObjects.size();
+    }
+    [[nodiscard]] size_t indexedUnboundedDynamicCount() const noexcept { return m_dynamicObjects.size(); }
 
 private:
     struct IndexedObj {
@@ -63,6 +68,7 @@ private:
         int prevProgress = -1;
         float velX = 0.f;
         float velY = 0.f;
+        uint32_t queryStamp = 0;
     };
 
     [[nodiscard]] static ObjectKind classifyObject(GameObject* obj) noexcept;
@@ -100,7 +106,11 @@ private:
     );
 
     std::vector<IndexedObj> m_staticObjects;
-    std::vector<IndexedObj> m_dynamicObjects;
+    std::vector<IndexedObj> m_yDynamicObjects;   // Y-only moving objects (dx==0): O(log N) binary-searched!
+    std::vector<IndexedObj> m_xBoundedDynamic;   // Finite X-bounded moving objects: O(1) 1024u spatial buckets!
+    std::unordered_map<int, std::vector<uint32_t>> m_xDynBuckets;
+    std::vector<IndexedObj> m_dynamicObjects;    // Truly unbounded-X moving objects (lockX/Follow/Rotate/Area).
+    uint32_t m_querySeq = 0;
     bool m_hasReverseOrTeleport = false;
 };
 

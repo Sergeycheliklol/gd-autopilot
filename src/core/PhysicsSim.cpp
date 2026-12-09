@@ -366,9 +366,9 @@ StepMetrics PhysicsSim::step(
         state.jumpBuffered = false;
     }
 
-    float const gravSign = state.upsideDown ? -1.f : 1.f;
-    float const dirX = state.goingLeft ? -1.f : 1.f;
-    float const vx = horizontalSpeed(state);
+    float gravSign = state.upsideDown ? -1.f : 1.f;
+    float dirX = state.goingLeft ? -1.f : 1.f;
+    float vx = horizontalSpeed(state);
     float const gMod = state.gravityMod > 0.1f ? state.gravityMod : 1.f;
 
     float const prevX = state.x;
@@ -377,6 +377,152 @@ StepMetrics PhysicsSim::step(
     float half = outerHalfSize(state);
     bool const wasOnSlope = state.onSlope;
     float const prevSlopeLaunchVy = state.slopeLaunchVy;
+
+    auto isObjAlreadyActivated = [isPlayer2](WorldObject const& o) noexcept {
+        return isPlayer2 ? o.alreadyActivatedP2 : o.alreadyActivated;
+    };
+
+    bool usedRegularOrbThisStep = false;
+
+    // Exact GD 2.2091 PlayerObject::pushButton -> ringJump() pre-update orb activation:
+    // If already overlapping an unactivated DashOrb (or any regular orb while grounded) with no
+    // unactivated Portal/Pad stacked at the same spot, fire the orb BEFORE updateJump() so a
+    // grounded Cube never pre-jumps +9.55u off the floor before dashing (CraZy III X=6075!) and
+    // coarse 60Hz DashOrbs start immediately without 4-tick discretization lag!
+    if (!state.isDashing && (risingEdge || state.jumpBuffered)) {
+        Rect const startOuter = outerRect(state);
+        bool hasUnactivatedPortalOrPad = false;
+        WorldObject const* preOrb = nullptr;
+        for (auto const& obj : objects) {
+            if (obj.hitbox.maxX < startOuter.minX - 6.f || obj.hitbox.minX > startOuter.maxX + 6.f) {
+                continue;
+            }
+            if (isObjAlreadyActivated(obj) || activated.contains(obj.uniqueId)) continue;
+            ObjectKind const ok = obj.kind;
+            if ((ok >= ObjectKind::PortalCube && ok <= ObjectKind::PortalSpeedFastest)
+                || (ok >= ObjectKind::YellowPad && ok <= ObjectKind::SpiderPad)) {
+                if (startOuter.intersects(obj.hitbox)) {
+                    hasUnactivatedPortalOrPad = true;
+                    break;
+                }
+            } else if (!preOrb && (ok == ObjectKind::DashOrb || ok == ObjectKind::GravityDashOrb
+                || (state.onGround && (ok == ObjectKind::YellowOrb || ok == ObjectKind::PinkOrb
+                    || ok == ObjectKind::RedOrb || ok == ObjectKind::BlueOrb
+                    || ok == ObjectKind::GreenOrb || ok == ObjectKind::BlackOrb)))) {
+                float const orbInset = (hazardPadding > 0.f
+                    && obj.hitbox.width() > 10.f
+                    && obj.hitbox.height() > 10.f)
+                    ? std::min(hazardPadding * 2.0f, 1.5f)
+                    : 0.f;
+                if (startOuter.intersects(obj.hitbox.expanded(-orbInset))) {
+                    preOrb = &obj;
+                }
+            }
+        }
+
+        if (preOrb && !hasUnactivatedPortalOrPad) {
+            WorldObject const& obj = *preOrb;
+            if (!obj.isMultiActivate) {
+                activated.insert(obj.uniqueId);
+            }
+            usedRegularOrbThisStep = true;
+            state.jumpBuffered = false;
+            metrics.hitOrbOrPad = true;
+            state.onGround = false;
+            state.onSlope = false;
+            state.slopeLaunchVy = 0.f;
+            state.robotBoosting = false;
+
+            if (obj.reversesPlayer) {
+                state.goingLeft = !state.goingLeft;
+            }
+
+            float const gSign = state.upsideDown ? -1.f : 1.f;
+            float const yJump = cubeJumpVelocity(state);
+            float const orbModeScale = (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider)
+                ? 0.7f
+                : (state.mode == PlayerMode::Swing ? 0.6f : 1.0f);
+
+            switch (obj.kind) {
+                case ObjectKind::YellowOrb: {
+                    float mod = (state.mode == PlayerMode::Robot) ? 0.9f : 1.0f;
+                    state.vy = yJump * mod * orbModeScale * gSign;
+                    break;
+                }
+                case ObjectKind::PinkOrb: {
+                    float mod = 0.72f;
+                    if (state.mode == PlayerMode::Ship) mod = 0.37f;
+                    else if (state.mode == PlayerMode::UFO) mod = 0.42f;
+                    else if (state.mode == PlayerMode::Ball) mod = 0.77f;
+                    state.vy = yJump * mod * orbModeScale * gSign;
+                    break;
+                }
+                case ObjectKind::RedOrb: {
+                    float mod = 1.38f;
+                    if (state.mode == PlayerMode::Ship) mod = state.mini ? 1.40f : 1.0f;
+                    else if (state.mode == PlayerMode::UFO) mod = state.mini ? 1.36f : 1.02f;
+                    else if (state.mode == PlayerMode::Ball) mod = 1.34f;
+                    else if (state.mode == PlayerMode::Robot) mod = 1.28f;
+                    else if (state.mode == PlayerMode::Spider) mod = 1.0f;
+                    state.vy = yJump * mod * orbModeScale * gSign;
+                    break;
+                }
+                case ObjectKind::BlueOrb: {
+                    state.vy = yJump * 0.4f * orbModeScale * gSign;
+                    state.upsideDown = !state.upsideDown;
+                    metrics.flippedGravity = true;
+                    break;
+                }
+                case ObjectKind::GreenOrb: {
+                    state.upsideDown = !state.upsideDown;
+                    metrics.flippedGravity = true;
+                    float const ng = state.upsideDown ? -1.f : 1.f;
+                    float mod = (state.mode == PlayerMode::Ship) ? 0.7f : 1.0f;
+                    state.vy = yJump * mod * orbModeScale * ng;
+                    break;
+                }
+                case ObjectKind::BlackOrb: {
+                    bool flying = (state.mode == PlayerMode::Ship || state.mode == PlayerMode::UFO
+                        || state.mode == PlayerMode::Wave || state.mode == PlayerMode::Swing);
+                    float dropUnits = flying
+                        ? (-14.0f * (state.mode == PlayerMode::UFO ? 0.8f : 1.0f))
+                        : (-15.0f * (state.mode == PlayerMode::Spider ? 1.1f : 1.0f));
+                    state.vy = dropUnits * 54.0f * gSign;
+                    break;
+                }
+                case ObjectKind::DashOrb: {
+                    float deg = std::remainder(-obj.rotationDeg, 360.f);
+                    if (std::abs(deg) > 90.f) {
+                        deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
+                    }
+                    state.isDashing = true;
+                    state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                    state.dashSpeed = horizontalSpeed(state);
+                    state.vy = 0.f;
+                    break;
+                }
+                case ObjectKind::GravityDashOrb: {
+                    state.upsideDown = !state.upsideDown;
+                    metrics.flippedGravity = true;
+                    float deg = std::remainder(-obj.rotationDeg, 360.f);
+                    if (std::abs(deg) > 90.f) {
+                        deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
+                    }
+                    state.isDashing = true;
+                    state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                    state.dashSpeed = horizontalSpeed(state);
+                    state.vy = 0.f;
+                    break;
+                }
+                default:
+                    break;
+            }
+            gravSign = state.upsideDown ? -1.f : 1.f;
+            dirX = state.goingLeft ? -1.f : 1.f;
+            vx = horizontalSpeed(state);
+            startVy = state.vy;
+        }
+    }
 
     // 1. Apply input & vertical kinematics for the active gamemode.
     if (state.isDashing) {
@@ -637,7 +783,6 @@ StepMetrics PhysicsSim::step(
 
     bool landedThisStep = false;
     bool touchedSlopeThisStep = false;
-    bool usedRegularOrbThisStep = false;
     float newSlopeLaunchVy = 0.f;
 
     // 2. Floor and ceiling constraints.
@@ -690,10 +835,6 @@ StepMetrics PhysicsSim::step(
             || m == PlayerMode::UFO
             || m == PlayerMode::Wave
             || m == PlayerMode::Swing;
-    };
-
-    auto isObjAlreadyActivated = [isPlayer2](WorldObject const& o) noexcept {
-        return isPlayer2 ? o.alreadyActivatedP2 : o.alreadyActivated;
     };
 
     // ---- Phase A: Modifier blocks, Portals, Triggers, and Jump Pads ----

@@ -3151,6 +3151,110 @@ void testCrazy3AsymmetricDualDashAndStopBlockV210() {
     std::cout << "[PASS] testCrazy3AsymmetricDualDashAndStopBlockV210\n";
 }
 
+void testPreMoveDashOrbAndCrazy3EntryV211() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h, float rot = 0.f) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.rotationDeg = rot;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Exact GD 2.2091 pushButton -> ringJump pre-update activation on a grounded DashOrb:
+    //    Clicking a horizontal DashOrb while grounded must NOT pre-jump +9.55u at 60Hz first!
+    {
+        SimState st{};
+        st.x = 100.f; st.y = 105.f; st.onGround = true; st.mode = PlayerMode::Cube;
+        st.playerSpeed = 0.7f; st.speedMultiplier = 5.77000189f;
+        std::vector<WorldObject> objs{
+            makeBox(9901, ObjectKind::DashOrb, 100.f, 105.f, 24.f, 24.f, 0.f)
+        };
+        ActivatedSet act{};
+        PhysicsSim::step(st, true, 1.f / 60.f, objs, act, 0.5f);
+        assert(st.isDashing && std::abs(st.y - 105.f) < 0.05f && std::abs(st.vy) < 1e-3f
+            && "Grounded DashOrb click at 60Hz must fire pre-update with ZERO +9.55u pre-jump shift!");
+    }
+
+    // 2. CraZy III X=6025..6390 Dual +-8 deg 0.61x/0.63x DashOrb entry -> 6275 double-spike gap
+    //    -> 6350 horizontal middle spike -> split to ceiling/floor at 240Hz!
+    {
+        int uid = 9910;
+        std::vector<WorldObject> w;
+        for (float x : { 6015.f, 6045.f, 6075.f, 6275.f, 6305.f, 6335.f }) {
+            w.push_back(makeBox(uid++, ObjectKind::Solid, x, 1395.f, 30.f, 30.f));
+            w.push_back(makeBox(uid++, ObjectKind::Solid, x, 1515.f, 30.f, 30.f));
+        }
+        w.push_back(makeBox(uid++, ObjectKind::Solid, 6380.f, 1455.f, 30.f, 30.f));
+        for (float x : { 6405.f, 6435.f, 6465.f }) {
+            w.push_back(makeBox(uid++, ObjectKind::Solid, x, 1365.f, 30.f, 30.f));
+            w.push_back(makeBox(uid++, ObjectKind::Solid, x, 1545.f, 30.f, 30.f));
+        }
+        w.push_back(makeBox(uid++, ObjectKind::DashOrb, 6075.f, 1419.f, 36.f * 0.63f, 36.f * 0.63f, -8.f));
+        w.push_back(makeBox(uid++, ObjectKind::DashOrb, 6075.f, 1491.f, 36.f * 0.61f, 36.f * 0.61f, 8.f));
+        for (auto [x, y] : std::vector<std::pair<float, float>>{
+            {6113.9f, 1396.6f}, {6143.5f, 1401.8f}, {6173.0f, 1407.0f}, {6202.5f, 1412.2f}, {6232.1f, 1417.4f}
+        }) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, x, y - 3.f, 6.f, 12.f, -10.f));
+        }
+        w.push_back(makeBox(uid++, ObjectKind::Hazard, 6275.f, 1422.f, 6.f, 12.f, 0.f));
+        w.push_back(makeBox(uid++, ObjectKind::Hazard, 6275.f, 1488.f, 6.f, 12.f, 180.f));
+        w.push_back(makeBox(uid++, ObjectKind::Hazard, 6353.f, 1455.f, 12.f, 6.f, 270.f));
+        w.push_back(makeBox(uid++, ObjectKind::PortalMini, 6405.f, 1505.f, 15.f, 45.f, 0.f));
+
+        SimState p1{}, p2{};
+        p1.mode = PlayerMode::Cube; p2.mode = PlayerMode::Cube;
+        p1.playerSpeed = 0.7f; p2.playerSpeed = 0.7f;
+        p1.speedMultiplier = 5.77000189f; p2.speedMultiplier = 5.77000189f;
+        p1.hasCeiling = true; p2.hasCeiling = true;
+        p1.floorY = 1305.f; p1.ceilingY = 1605.f;
+        p2.floorY = 1305.f; p2.ceilingY = 1605.f;
+        p1.x = 6025.f; p1.y = 1485.f; p1.onGround = true; p1.upsideDown = true;
+        p2.x = 6025.f; p2.y = 1425.f; p2.onGround = true; p2.upsideDown = false;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f; cfg.beamWidth = 32; cfg.replanIntervalTicks = 2;
+        ActivatedSet act1{}, act2{};
+        PlanResult lp{};
+        int tsr = 0, psf = 0;
+        bool p1G = p1.onGround, p1D = p1.isDashing, p2G = p2.onGround, p2D = p2.isDashing;
+
+        for (int tick = 0; tick < 240 * 3 && p1.alive && p2.alive && p1.x < 6390.f; ++tick) {
+            int frame = tick * 2;
+            std::vector<WorldObject> nb;
+            for (auto o : w) {
+                if (o.hitbox.maxX < p1.x - 150.f || o.hitbox.minX > p1.x + 500.f) continue;
+                if (act1.contains(o.uniqueId)) o.alreadyActivated = true;
+                if (act2.contains(o.uniqueId)) o.alreadyActivatedP2 = true;
+                nb.push_back(o);
+            }
+            bool st = (p1.onGround != p1G) || (p1.isDashing != p1D)
+                || (p2.onGround != p2G) || (p2.isDashing != p2D);
+            bool fpU = !lp.survivedHorizon || lp.fallDoomed || lp.minClearance < 4.5f;
+            bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+            int eff = fpU ? 1 : cfg.replanIntervalTicks;
+            if (tsr == 0 || st || fpU || fpC || tsr >= eff) {
+                lp = planner.plan(p1, nb, {}, cfg, &p2);
+                psf = frame; tsr = 0;
+            }
+            int su = std::max(1, lp.stepProgressUnits);
+            size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+            bool hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != hold) {
+                tsr = std::max(tsr, eff - 1);
+            }
+            ++tsr; p1G = p1.onGround; p1D = p1.isDashing; p2G = p2.onGround; p2D = p2.isDashing;
+            PhysicsSim::step(p1, hold, 1.f / 240.f, w, act1, 0.f, false);
+            PhysicsSim::step(p2, hold, 1.f / 240.f, w, act2, 0.f, true);
+        }
+        assert(p1.alive && p2.alive && p1.x >= 6385.f
+            && "AI must clear CraZy III X=6025..6390 Dual +-8 deg DashOrbs + 6275 gap + 6350 spike!");
+    }
+
+    std::cout << "[PASS] testPreMoveDashOrbAndCrazy3EntryV211\n";
+}
+
 } // namespace
 
 int main() {
@@ -3176,6 +3280,7 @@ int main() {
     testRealDemonsAuditV28();
     testSilentClubstepDualAndExact240IntegralV29();
     testCrazy3AsymmetricDualDashAndStopBlockV210();
-    std::cout << "All GD AutoPilot v2.10.0 core tests passed!\n";
+    testPreMoveDashOrbAndCrazy3EntryV211();
+    std::cout << "All GD AutoPilot v2.11.0 core tests passed!\n";
     return 0;
 }

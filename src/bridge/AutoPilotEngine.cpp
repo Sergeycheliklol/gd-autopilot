@@ -401,6 +401,8 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_savedMacro.clear();
     m_memory.clear();
     m_runBreadcrumbs.clear();
+    m_seenUsedRingsP1.clear();
+    m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
 
@@ -423,8 +425,9 @@ void AutoPilotEngine::onLevelReady(PlayLayer* playLayer) {
     m_scanner.indexLevel(playLayer);
 
     log::info(
-        "GD AutoPilot indexed '{}' (id={}): {} static, {} dynamic interactive objects",
-        m_levelName, m_levelId, m_scanner.indexedStaticCount(), m_scanner.indexedDynamicCount()
+        "GD AutoPilot indexed '{}' (id={}): {} static, {} dynamic ({} unbounded-X) interactive objects",
+        m_levelName, m_levelId, m_scanner.indexedStaticCount(),
+        m_scanner.indexedDynamicCount(), m_scanner.indexedUnboundedDynamicCount()
     );
 
     if (m_config.enabled) {
@@ -495,6 +498,8 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     ++m_planVersion;
     m_scanner.resetDynamicMotionTracking();
     m_prevDualMode = false;
+    m_seenUsedRingsP1.clear();
+    m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
 
@@ -616,6 +621,8 @@ void AutoPilotEngine::onLevelQuit() {
     m_solver.reset();
     m_memory.clear();
     m_runBreadcrumbs.clear();
+    m_seenUsedRingsP1.clear();
+    m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
     m_replansThisRenderFrame = 0;
@@ -855,11 +862,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
     }
 
-    auto inspectUsedRings = [&](PlayerObject* p) {
-        if (!p || p->m_usedRings.empty()) return;
+    // Track EACH newly activated orb ONCE on its first activation tick (never ping-ponging
+    // between P1 and P2 in Dual Mode or across multiple held orbs in m_usedRings!).
+    auto inspectUsedRings = [&](PlayerObject* p, std::unordered_set<int>& seen) {
+        if (!p) return;
+        if (p->m_usedRings.empty()) {
+            if (!seen.empty()) seen.clear();
+            return;
+        }
         cocos2d::CCPoint pPos = p->getPosition();
         for (int ringId : p->m_usedRings) {
-            if (ringId != 0 && ringId != m_lastClickedOrbId) {
+            if (ringId != 0 && seen.insert(ringId).second) {
                 m_lastClickedOrbId = ringId;
                 m_lastClickedOrbProgress = frame;
                 m_lastClickedOrbX = pPos.x;
@@ -867,13 +880,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             }
         }
     };
-    inspectUsedRings(playLayer->m_player1);
+    inspectUsedRings(playLayer->m_player1, m_seenUsedRingsP1);
     if (playLayer->m_gameState.m_isDualMode && playLayer->m_player2
         && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode)) {
-        inspectUsedRings(playLayer->m_player2);
+        inspectUsedRings(playLayer->m_player2, m_seenUsedRingsP2);
     }
-    if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 220) {
-        // Survived >= 0.46s cleanly past the orb: immediately exonerate it from trap suspicion!
+    if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 140) {
+        // Survived >= 0.29s cleanly past the orb: immediately exonerate it from trap suspicion!
         m_memory.recordOrbSucceeded(m_lastClickedOrbId);
         m_lastClickedOrbId = 0;
     }
@@ -1235,11 +1248,13 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
-    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.20s ago
-    // (prevents falsely blaming required orbs in Silent Clubstep / Acu / Acheron when dying on the NEXT timing!).
-    // If no orb was clicked recently, auto-exonerate any suspected trap orb we just skipped!
+    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.15s ago
+    // while NOT dashing (mid-dash deaths are release-timing errors, never trap orbs!).
+    // Otherwise auto-exonerate any falsely suspected trap orb near the death point!
+    bool const diedWhileDashing = player->m_isDashing
+        || (playLayer->m_gameState.m_isDualMode && playLayer->m_player2 && playLayer->m_player2->m_isDashing);
     m_memory.recordDeath(deathPos.x, deathPos.y);
-    if (m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 96) {
+    if (!diedWhileDashing && m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 72) {
         m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
     } else {
         m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);

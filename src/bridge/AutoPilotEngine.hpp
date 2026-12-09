@@ -10,6 +10,7 @@
 #include <Geode/Geode.hpp>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace autopilot {
@@ -225,6 +226,8 @@ private:
     std::vector<MacroEvent> m_replayEventsScratch;
     MemorySlice m_memorySliceScratch{};
     std::vector<Vec2> m_runBreadcrumbs;
+    std::unordered_set<int> m_seenUsedRingsP1;
+    std::unordered_set<int> m_seenUsedRingsP2;
     int m_lastClickedOrbId = 0;
     int m_lastClickedOrbProgress = -1;
     float m_lastClickedOrbX = 0.f;
