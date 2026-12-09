@@ -369,11 +369,18 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_prevOnGround = true;
     m_prevUpsideDown = false;
     m_prevPlayerMode = PlayerMode::Cube;
+    m_ticksSinceReplanP2 = 0;
+    m_planStartProgressP2 = 0;
+    m_prevOnGroundP2 = true;
+    m_prevUpsideDownP2 = false;
+    m_prevMiniP2 = false;
+    m_prevPlayerModeP2 = PlayerMode::Cube;
     m_currentPercent = 0.f;
     m_statusNote.clear();
     m_lastLoadedCheckpoint = nullptr;
     m_checkpointFixes.clear();
     m_lastPlan = PlanResult{};
+    m_lastPlanP2 = PlanResult{};
 
     m_planner.reset();
     m_plannerP2.reset();
@@ -456,11 +463,13 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_pendingSolverCheckpoint = false;
     playLayer->m_tryPlaceCheckpoint = false;
     m_ticksSinceReplan = 0;
+    m_ticksSinceReplanP2 = 0;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
     m_planner.reset();
     m_plannerP2.reset();
     m_lastPlan = PlanResult{};
+    m_lastPlanP2 = PlanResult{};
     ++m_planVersion;
     m_scanner.resetDynamicMotionTracking();
     m_prevDualMode = false;
@@ -470,6 +479,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
     m_planStartProgress = frame;
+    m_planStartProgressP2 = frame;
     m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
 
     bool hasActiveCheckpoints = playLayer->m_isPracticeMode
@@ -585,6 +595,7 @@ void AutoPilotEngine::onLevelQuit() {
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
     m_lastPlan = PlanResult{};
+    m_lastPlanP2 = PlanResult{};
 }
 
 void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp) {
@@ -1001,25 +1012,71 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_lastAnchorProgress = frame;
     }
 
-    // Handle 2-player Dual Mode if active.
+    // Handle 2-player Dual Mode independently with its own 240Hz/120Hz/60Hz adaptive cadence,
+    // orb/transition triggers, and action-schedule playback (Duelo Maestro, 2P Dual demons!).
     if (playLayer->m_gameState.m_isDualMode
         && playLayer->m_player2
+        && !playLayer->m_player2->m_isDead
         && playLayer->m_level
         && playLayer->m_level->m_twoPlayerMode
-        && useLiveAI
-        && m_ticksSinceReplan <= 1) {
+        && useLiveAI) {
         SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
-        float lookaheadDist = std::max(
-            280.f,
-            PhysicsSim::horizontalSpeed(p2State) * (m_config.lookaheadSeconds + 0.12f)
-        );
-        m_scanner.queryLookahead(p2State, lookaheadDist, m_nearbyScratch, true, frame);
-        float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDist - 120.f) : (p2State.x - 120.f);
-        float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDist + 120.f);
-        m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
-        MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
-        auto p2Plan = m_plannerP2.plan(p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr);
-        applyButtonP2(playLayer, p2Plan.holdButton, frame);
+        int intervalP2 = std::clamp(m_config.replanIntervalTicks, 1, 16);
+        bool stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
+            || (p2State.mode != m_prevPlayerModeP2)
+            || (p2State.upsideDown != m_prevUpsideDownP2)
+            || (p2State.mini != m_prevMiniP2);
+        bool touchingOrbP2 = (playLayer->m_player2->m_touchingRings
+            && playLayer->m_player2->m_touchingRings->count() > 0);
+        bool waveUrgentP2 = (p2State.mode == PlayerMode::Wave)
+            && (m_ticksSinceReplanP2 >= 2
+                || (m_ticksSinceReplanP2 >= 1 && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 10.f)));
+        bool fpUrgentP2 = !m_lastPlanP2.survivedHorizon
+            || m_lastPlanP2.fallDoomed
+            || (m_lastPlanP2.minClearance < 4.5f);
+        bool fpCrispP2 = (m_lastPlanP2.precision240Hz || m_lastPlanP2.minClearance < 8.f)
+            && (m_ticksSinceReplanP2 >= 2);
+        int effIntervalP2 = fpUrgentP2 ? 1 : intervalP2;
+        if (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || touchingOrbP2
+            || fpUrgentP2 || fpCrispP2 || waveUrgentP2
+            || m_ticksSinceReplanP2 >= effIntervalP2) {
+            float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
+                ? std::min(m_config.lookaheadSeconds, 0.90f)
+                : m_config.lookaheadSeconds;
+            float lookaheadDistP2 = std::max(
+                320.f,
+                PhysicsSim::horizontalSpeed(p2State) * (effLookSecP2 + 0.18f)
+            );
+            m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
+            float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
+            float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
+            m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
+            MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+            m_lastPlanP2 = m_plannerP2.plan(
+                p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr
+            );
+            m_planStartProgressP2 = frame;
+            m_ticksSinceReplanP2 = 0;
+        }
+
+        int stepUnitsP2 = std::max(1, m_lastPlanP2.stepProgressUnits);
+        size_t schedIdxP2 = static_cast<size_t>(std::max(0, (frame - m_planStartProgressP2) / stepUnitsP2));
+        bool desiredHoldP2 = m_botHoldingP2;
+        if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
+            desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
+            if (schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
+                && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
+                m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
+            }
+        } else {
+            desiredHoldP2 = m_lastPlanP2.holdButton;
+        }
+        ++m_ticksSinceReplanP2;
+        m_prevOnGroundP2 = p2State.onGround;
+        m_prevUpsideDownP2 = p2State.upsideDown;
+        m_prevMiniP2 = p2State.mini;
+        m_prevPlayerModeP2 = p2State.mode;
+        applyButtonP2(playLayer, desiredHoldP2, frame);
     }
 
     if (usePracticeSolver) {

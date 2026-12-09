@@ -198,6 +198,12 @@ private:
     bool m_prevMini = false;
     bool m_prevDualMode = false;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
+    int m_ticksSinceReplanP2 = 0;
+    int m_planStartProgressP2 = 0;
+    bool m_prevOnGroundP2 = true;
+    bool m_prevUpsideDownP2 = false;
+    bool m_prevMiniP2 = false;
+    PlayerMode m_prevPlayerModeP2 = PlayerMode::Cube;
     uint64_t m_planVersion = 0;
     float m_currentPercent = 0.f;
     PlayerMode m_lastPlayerMode = PlayerMode::Cube;
@@ -214,6 +220,7 @@ private:
     float m_lastClickedOrbX = 0.f;
     float m_lastClickedOrbY = 0.f;
     PlanResult m_lastPlan{};
+    PlanResult m_lastPlanP2{};
 };
 
 } // namespace autopilot

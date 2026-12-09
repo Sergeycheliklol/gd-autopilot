@@ -1003,7 +1003,7 @@ void testMemoryBrainAndMechanicsV2() {
         std::vector<WorldObject> spiderObjs{ spiderCeil };
         SimState spider{};
         spider.x = 140.f;
-        spider.y = kGroundFloorY + 15.f;
+        spider.y = kGroundFloorY + 13.5f;
         spider.mode = PlayerMode::Spider;
         spider.floorY = kGroundFloorY;
         spider.ceilingY = kGroundFloorY + 300.f;
@@ -1011,8 +1011,8 @@ void testMemoryBrainAndMechanicsV2() {
         ActivatedSet spAct{};
         PhysicsSim::step(spider, true, dt, spiderObjs, spAct, 0.f);
         assert(spider.alive && spider.upsideDown && spider.onGround
-            && std::abs(spider.y - (kGroundFloorY + 135.f)) < 1.f
-            && "Spider must teleport and land cleanly on a Passable ceiling platform!");
+            && std::abs(spider.y - (kGroundFloorY + 136.5f)) < 1.f
+            && "Spider (exact GD 27x27 hitbox, half=13.5) must teleport and land cleanly on a Passable ceiling platform!");
     }
 
     // 4. Deadlocked 89%-95% 3x Speed UFO Gauntlet (rapid alternating high/low barriers with double-tap)!
@@ -2425,6 +2425,274 @@ void testSilentClubstepAndExactGD22091PhysicsV27() {
     std::cout << "[PASS] testSilentClubstepAndExactGD22091PhysicsV27\n";
 }
 
+void testRealDemonsAuditV28() {
+    auto makeBox = [](int id, ObjectKind kind, float cx, float cy, float w, float h, bool facingDown = false) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = kind;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        o.facingDown = facingDown;
+        return o;
+    };
+    auto makeSpikeGD = [&](int id, float cx, float cy, float scale = 1.f, bool ud = false, bool halfH = false) {
+        float w = 6.f * scale;
+        float h = (halfH ? 6.f : 12.f) * scale;
+        float yOff = (halfH ? 1.5f : 3.f) * scale * (ud ? 1.f : -1.f);
+        return makeBox(id, ObjectKind::Hazard, cx, cy + yOff, w, h);
+    };
+    auto makeSolid = [&](int id, float cx, float cy, float scale = 1.f) {
+        return makeBox(id, ObjectKind::Solid, cx, cy, 30.f * scale, 30.f * scale);
+    };
+    auto makeOrb = [&](int id, ObjectKind kind, float cx, float cy, float scale = 1.f) {
+        return makeBox(id, kind, cx, cy, 36.f * scale, 36.f * scale);
+    };
+    auto makePad = [&](int id, ObjectKind kind, float cx, float cy, bool facingDown = false) {
+        return makeBox(id, kind, cx, cy, 28.f, 7.f, facingDown);
+    };
+    auto makePortal = [&](int id, ObjectKind kind, float cx, float cy, float scale = 1.f) {
+        return makeBox(id, kind, cx, cy, 30.f * scale, 90.f * scale);
+    };
+
+    // 1. Exact GD 2.2091 Spider 27x27, Mini Inner 9x9, PortalBall/Spider vy preservation, & Phase A->B ordering
+    {
+        SimState spNorm{}; spNorm.mode = PlayerMode::Spider; spNorm.mini = false;
+        SimState spMini{}; spMini.mode = PlayerMode::Spider; spMini.mini = true;
+        SimState cubeMini{}; cubeMini.mode = PlayerMode::Cube; cubeMini.mini = true;
+        assert(std::abs(PhysicsSim::outerHalfSize(spNorm) - 13.5f) < 0.01f);
+        assert(std::abs(PhysicsSim::outerHalfSize(spMini) - 8.1f) < 0.01f);
+        assert(std::abs(PhysicsSim::innerHalfSize(spMini) - 4.05f) < 0.01f);
+        assert(std::abs(PhysicsSim::innerHalfSize(cubeMini) - 4.5f) < 0.01f
+            && "GD 2.2091 mini inner kill box must be 9x9 (half=4.5), NOT 5.4x5.4 (half=2.7)!");
+
+        // Entering Ball or Spider portal must NOT halve vertical velocity (only Ship/UFO/Wave/Swing halve vy!)
+        SimState bSt{};
+        bSt.x = 100.f; bSt.y = 200.f; bSt.vy = 400.f; bSt.mode = PlayerMode::Cube;
+        std::vector<WorldObject> ballP{ makePortal(9101, ObjectKind::PortalBall, 102.f, 200.f) };
+        ActivatedSet bAct{};
+        PhysicsSim::step(bSt, false, 1.f / 240.f, ballP, bAct, 0.f);
+        assert(bSt.mode == PlayerMode::Ball && bSt.vy > 360.f
+            && "PortalBall must preserve Cube vertical velocity without halving!");
+
+        // Stacked PinkOrb BEFORE PortalUFO in object list: Phase A PortalUFO must execute BEFORE Phase B PinkOrb!
+        SimState uSt{};
+        uSt.x = 298.f; uSt.y = 225.f; uSt.vy = -80.f; uSt.mode = PlayerMode::Spider; uSt.onGround = false;
+        std::vector<WorldObject> stacked{
+            makeOrb(9102, ObjectKind::PinkOrb, 299.f, 225.f, 0.75f),
+            makePortal(9103, ObjectKind::PortalUFO, 299.f, 225.f, 0.75f)
+        };
+        ActivatedSet uAct{};
+        PhysicsSim::step(uSt, true, 1.f / 240.f, stacked, uAct, 0.f);
+        // Expected UFO PinkOrb vy = 603.72 * 0.42 = 253.56 u/s (NOT Spider 289 * 0.5 = 144 u/s!)
+        assert(uSt.mode == PlayerMode::UFO && uSt.vy > 235.f && uSt.vy < 275.f
+            && "Stacked PortalUFO + PinkOrb must apply PortalUFO before PinkOrb!");
+    }
+
+    auto runClosedLoop240 = [](SimState st, std::vector<WorldObject> const& objs, float goalX, int& outSurvZero) {
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.35f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+        ActivatedSet act{};
+        PlanResult lp{};
+        int tsr = 0, psf = 0;
+        bool prevG = st.onGround, prevUD = st.upsideDown, prevMini = st.mini;
+        PlayerMode prevM = st.mode;
+        outSurvZero = 0;
+        constexpr float dt = 1.f / 240.f;
+        for (int tick = 0; tick < 240 * 8 && st.alive && st.x < goalX; ++tick) {
+            int frame = tick * 2;
+            float lookDist = std::max(320.f, PhysicsSim::horizontalSpeed(st) * (cfg.lookaheadSeconds + 0.18f));
+            std::vector<WorldObject> nb;
+            bool touchingOrb = false;
+            Rect pOuter = PhysicsSim::outerRect(st);
+            for (auto o : objs) {
+                if (o.hitbox.maxX < st.x - 150.f || o.hitbox.minX > st.x + lookDist) continue;
+                if (act.contains(o.uniqueId)) o.alreadyActivated = true;
+                if (!o.alreadyActivated && pOuter.intersects(o.hitbox) && (
+                    o.kind == ObjectKind::YellowOrb || o.kind == ObjectKind::PinkOrb ||
+                    o.kind == ObjectKind::RedOrb || o.kind == ObjectKind::BlueOrb ||
+                    o.kind == ObjectKind::GreenOrb || o.kind == ObjectKind::BlackOrb)) {
+                    touchingOrb = true;
+                }
+                nb.push_back(o);
+            }
+            bool trans = (st.onGround != prevG) || (st.mode != prevM) || (st.upsideDown != prevUD) || (st.mini != prevMini);
+            bool fpU = !lp.survivedHorizon || lp.fallDoomed || (lp.minClearance < 4.5f);
+            bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+            int eff = fpU ? 1 : cfg.replanIntervalTicks;
+            if (tsr == 0 || trans || touchingOrb || fpU || fpC || tsr >= eff) {
+                lp = planner.plan(st, nb, {}, cfg);
+                psf = frame; tsr = 0;
+                if (!lp.survivedHorizon) ++outSurvZero;
+            }
+            int su = std::max(1, lp.stepProgressUnits);
+            size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+            bool desired = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != desired) {
+                tsr = std::max(tsr, eff - 1);
+            }
+            ++tsr;
+            prevG = st.onGround; prevUD = st.upsideDown; prevMini = st.mini; prevM = st.mode;
+            PhysicsSim::step(st, desired, dt, objs, act, 0.f);
+        }
+        return st;
+    };
+
+    // 2. Tidal Wave #1 (4x Mini Cube RedPad -> GravInv -> GravNorm -> PinkOrb 465 tight tunnel)
+    {
+        int id = 9200;
+        std::vector<WorldObject> w;
+        w.push_back(makePad(id++, ObjectKind::RedPad, 45.f, 92.5f));
+        for (float x = 95.f; x <= 530.f; x += 25.f) w.push_back(makeBox(id++, ObjectKind::Hazard, x, 115.f, 20.f, 40.f));
+        w.push_back(makePortal(id++, ObjectKind::PortalGravityInverse, 183.f, 243.f));
+        w.push_back(makeSolid(id++, 285.f, 165.f));
+        w.push_back(makeSolid(id++, 285.f, 195.f));
+        w.push_back(makeSpikeGD(id++, 285.f, 218.9f, 0.6f));
+        w.push_back(makePortal(id++, ObjectKind::PortalGravityNormal, 299.f, 301.f));
+        w.push_back(makeSolid(id++, 315.f, 195.f));
+        w.push_back(makeSpikeGD(id++, 315.f, 225.f));
+        w.push_back(makeSolid(id++, 405.f, 195.f));
+        w.push_back(makeSpikeGD(id++, 405.f, 225.f));
+        w.push_back(makeSolid(id++, 435.f, 195.f));
+        w.push_back(makeSpikeGD(id++, 435.f, 218.9f, 0.6f));
+        w.push_back(makeOrb(id++, ObjectKind::PinkOrb, 465.f, 255.f));
+        float dy51 = -30.f;
+        w.push_back(makeSpikeGD(id++, 435.f, 351.1f + dy51, 0.6f, true));
+        w.push_back(makeSolid(id++, 435.f, 375.f + dy51));
+        w.push_back(makeSpikeGD(id++, 465.f, 321.1f + dy51, 0.6f, true));
+        w.push_back(makeSolid(id++, 465.f, 345.f + dy51));
+        w.push_back(makeSolid(id++, 495.f, 203.f));
+        w.push_back(makeSpikeGD(id++, 495.f, 226.4f, 0.6f));
+        w.push_back(makeSpikeGD(id++, 495.f, 315.f + dy51, 1.f, true));
+        w.push_back(makeSolid(id++, 495.f, 345.f + dy51));
+        w.push_back(makeSpikeGD(id++, 525.f, 315.f + dy51, 1.f, true));
+        w.push_back(makeSolid(id++, 525.f, 345.f + dy51));
+        WorldObject saw1 = makeBox(id++, ObjectKind::Hazard, 558.5f, 210.f, 40.f, 40.f); saw1.isCircle = true;
+        WorldObject saw2 = makeBox(id++, ObjectKind::Hazard, 570.5f, 311.f, 34.f, 34.f); saw2.isCircle = true;
+        w.push_back(saw1); w.push_back(saw2);
+
+        SimState s{}; s.x = 0.f; s.y = 99.f; s.mode = PlayerMode::Cube; s.mini = true; s.onGround = true;
+        s.playerSpeed = 1.6f; s.speedMultiplier = 6.000002f;
+        int survZero = 0;
+        SimState end = runClosedLoop240(s, w, 580.f, survZero);
+        assert(end.alive && end.x >= 580.f && survZero == 0
+            && "AI must clear Tidal Wave 4x Mini Cube PinkOrb corridor cleanly at 240Hz!");
+    }
+
+    // 3. Amethyst Opening (27x27 Spider -> RedPad -> stacked PinkOrb+PortalUFO+0.5x -> spike keyhole)
+    {
+        int id = 9300;
+        std::vector<WorldObject> w;
+        for (float x : {15.f, 45.f, 75.f, 105.f}) w.push_back(makeSolid(id++, x, 135.f));
+        w.push_back(makePad(id++, ObjectKind::RedPad, 165.f, 92.5f));
+        w.push_back(makeOrb(id++, ObjectKind::PinkOrb, 299.f, 225.f, 0.75f));
+        w.push_back(makePortal(id++, ObjectKind::PortalUFO, 299.f, 225.f, 0.75f));
+        w.push_back(makePortal(id++, ObjectKind::PortalSpeedSlow, 299.f, 225.f, 1.f));
+        w.push_back(makeSpikeGD(id++, 316.5f, 283.5f, 1.f, true, true));
+        w.push_back(makeSolid(id++, 330.f, 322.5f, 2.f));
+        w.push_back(makeSpikeGD(id++, 345.f, 200.f, 1.f, false));
+        w.push_back(makeSpikeGD(id++, 345.f, 247.5f, 1.f, true));
+        w.push_back(makeSolid(id++, 360.f, 155.f, 2.f));
+        w.push_back(makeSolid(id++, 360.f, 292.5f, 2.f));
+        w.push_back(makeSpikeGD(id++, 373.5f, 194.f, 1.f, false, true));
+        w.push_back(makeSpikeGD(id++, 375.f, 247.5f, 1.f, true));
+        w.push_back(makeSolid(id++, 390.f, 125.f, 2.f));
+        w.push_back(makeOrb(id++, ObjectKind::PinkOrb, 391.f, 217.f, 0.5f));
+        w.push_back(makeSpikeGD(id++, 403.5f, 164.f, 1.f, false, true));
+        WorldObject saw = makeBox(id++, ObjectKind::Hazard, 419.f, 285.f, 26.f, 26.f); saw.isCircle = true;
+        w.push_back(saw);
+        w.push_back(makePortal(id++, ObjectKind::PortalMini, 431.f, 229.f, 0.25f));
+        w.push_back(makePortal(id++, ObjectKind::PortalSpeedNormal, 435.f, 223.f, 0.5f));
+        w.push_back(makePortal(id++, ObjectKind::PortalGravityInverse, 435.f, 229.f, 0.5f));
+
+        SimState s{}; s.x = 0.f; s.y = 103.5f; s.mode = PlayerMode::Spider; s.onGround = true;
+        s.hasCeiling = true; s.floorY = 90.f; s.ceilingY = 360.f;
+        s.playerSpeed = 0.9f; s.speedMultiplier = 5.77000189f;
+        int survZero = 0;
+        SimState end = runClosedLoop240(s, w, 445.f, survZero);
+        assert(end.alive && end.x >= 445.f && "AI must clear Amethyst Spider -> UFO PinkOrb spike keyhole!");
+    }
+
+    // 4. Silent Clubstep X=4605..5060 (3x upside-down Cube -> 4845 GravNorm+1x -> 4935.5..5006.5 4-spike)
+    {
+        int id = 9400;
+        std::vector<WorldObject> w;
+        for (float x = 4575.f; x <= 5115.f; x += 30.f) {
+            w.push_back(makeSolid(id++, x, 405.f));
+            w.push_back(makeSolid(id++, x, 555.f));
+        }
+        w.push_back(makeSpikeGD(id++, 4575.f, 525.f, 1.f, true));
+        for (float x : {4695.f, 4725.f, 4755.f, 4785.f, 4815.f}) w.push_back(makeSpikeGD(id++, x, 525.f, 1.f, true));
+        w.push_back(makePortal(id++, ObjectKind::PortalGravityNormal, 4845.f, 481.f));
+        w.push_back(makePortal(id++, ObjectKind::PortalSpeedNormal, 4845.f, 481.f));
+        for (float x : {4935.5f, 4959.5f, 4982.5f, 5006.5f}) w.push_back(makeSpikeGD(id++, x, 435.f, 1.f, false));
+
+        SimState s{}; s.x = 4605.f; s.y = 525.f; s.mode = PlayerMode::Cube; s.upsideDown = true; s.onGround = true;
+        s.playerSpeed = 1.3f; s.speedMultiplier = 6.000002f;
+        int survZero = 0;
+        SimState end = runClosedLoop240(s, w, 5060.f, survZero);
+        assert(end.alive && end.x >= 5060.f && survZero == 0
+            && "AI must clear Silent Clubstep X=4605..5060 with zero step-2 blind-spot flickers!");
+    }
+
+    // 5. Every End X=9705..10700 (pure 1x Cube coyote-edge +30u climbs + headbonk spike)
+    {
+        int id = 9500;
+        std::vector<WorldObject> w;
+        for (float x = 9705.f; x <= 10785.f; x += 30.f) w.push_back(makeSolid(id++, x, 405.f));
+        w.push_back(makeSolid(id++, 9705.f, 495.f));
+        w.push_back(makeSolid(id++, 9735.f, 495.f));
+        w.push_back(makeSpikeGD(id++, 9735.f, 525.f));
+        w.push_back(makeSolid(id++, 9765.f, 495.f));
+        w.push_back(makeSolid(id++, 9765.f, 525.f));
+        w.push_back(makeSpikeGD(id++, 9765.f, 555.f));
+        w.push_back(makeSolid(id++, 9795.f, 525.f));
+        w.push_back(makeSolid(id++, 9825.f, 525.f));
+        for (float x : {9825.f, 9855.f, 9885.f, 9915.f, 10005.f, 10035.f, 10065.f, 10095.f, 10125.f, 10215.f, 10245.f, 10335.f, 10425.f, 10455.f, 10485.f, 10575.f, 10605.f, 10695.f, 10725.f})
+            w.push_back(makeSpikeGD(id++, x, 435.f));
+        w.push_back(makeSolid(id++, 9975.f, 555.f));
+        w.push_back(makeSolid(id++, 10005.f, 555.f));
+        w.push_back(makeSolid(id++, 10125.f, 585.f));
+        w.push_back(makeSpikeGD(id++, 10125.f, 675.f, 1.f, true));
+        w.push_back(makeSolid(id++, 10125.f, 705.f));
+        w.push_back(makeSolid(id++, 10155.f, 585.f));
+        w.push_back(makeSpikeGD(id++, 10155.f, 615.f));
+        w.push_back(makeSolid(id++, 10245.f, 615.f));
+        w.push_back(makeSolid(id++, 10365.f, 645.f));
+        w.push_back(makeSolid(id++, 10515.f, 675.f));
+        w.push_back(makeSolid(id++, 10545.f, 675.f));
+        w.push_back(makeSolid(id++, 10635.f, 675.f));
+        w.push_back(makeSolid(id++, 10635.f, 705.f));
+        w.push_back(makeSolid(id++, 10635.f, 765.f));
+        w.push_back(makeSpikeGD(id++, 10635.f, 795.f));
+        w.push_back(makeSolid(id++, 10725.f, 735.f));
+        w.push_back(makeSpikeGD(id++, 10725.f, 765.f));
+
+        SimState s{}; s.x = 9705.f; s.y = 525.f; s.mode = PlayerMode::Cube; s.onGround = true;
+        s.playerSpeed = 0.9f; s.speedMultiplier = 5.77000189f;
+        int survZero = 0;
+        SimState end = runClosedLoop240(s, w, 10700.f, survZero);
+        assert(end.alive && end.x >= 10700.f && survZero == 0
+            && "AI must clear Every End X=9705..10700 elevated coyote-edge jumps without wall-snap errors!");
+    }
+
+    // 6. Capped Moving-Object Velocity Extrapolation (Deadlocked fast Move trigger vy = -517 u/s!)
+    {
+        WorldObject fastCeil = makeSolid(9601, 200.f, 260.f);
+        fastCeil.vy = -517.f; // Drops 60u in 0.116s in Deadlocked: must NOT extrapolate -284u into floor!
+        std::vector<WorldObject> objs{ fastCeil };
+        SimState s{}; s.x = 0.f; s.y = kGroundFloorY + 15.f; s.mode = PlayerMode::Cube; s.onGround = true;
+        LivePlanner planner;
+        BotConfig cfg{}; cfg.lookaheadSeconds = 1.2f; cfg.beamWidth = 24;
+        auto plan = planner.plan(s, objs, {}, cfg);
+        assert(plan.survivedHorizon && !plan.holdButton
+            && "Capped moving-object extrapolation must not hallucinate a ceiling block crushing the ground!");
+    }
+
+    std::cout << "[PASS] testRealDemonsAuditV28\n";
+}
+
 } // namespace
 
 int main() {
@@ -2447,6 +2715,7 @@ int main() {
     testFramePerfect240HzAndFallVisionV25();
     testExtremeDemonsV26();
     testSilentClubstepAndExactGD22091PhysicsV27();
-    std::cout << "All GD AutoPilot v2.7.0 core tests passed!\n";
+    testRealDemonsAuditV28();
+    std::cout << "All GD AutoPilot v2.8.0 core tests passed!\n";
     return 0;
 }

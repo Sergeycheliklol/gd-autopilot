@@ -643,8 +643,10 @@ PlanResult LivePlanner::runBeamPass(
 
         // Build per-depth active object slice (typically ~8..18 objects instead of ~250!)
         // and extrapolate live velocity of moving boss lasers/blocks into this time slice.
+        // Cap extrapolation to 0.14s and +-42u so brief high-speed GD Move triggers (e.g. Deadlocked
+        // grp=21 dropping -60u in 0.116s at -517 u/s!) NEVER hallucinate platforms 284u off-screen!
         std::span<WorldObject const> stepObjects = nearbyObjects;
-        float const extT = std::min(elapsed + 0.5f * segDuration, 0.55f);
+        float const extT = std::min(elapsed + 0.5f * segDuration, 0.14f);
 
         if (useSpatialSlice) {
             float xLo = m_frontier.front().state.x;
@@ -675,8 +677,8 @@ PlanResult LivePlanner::runBeamPass(
                 if (it->hitbox.maxX + band.maxMoveMarginX < xLo - travel - 30.f) continue;
                 WorldObject o = *it;
                 if (band.hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
-                    float dx = o.vx * extT;
-                    float dy = o.vy * extT;
+                    float dx = std::clamp(o.vx * extT, -42.f, 42.f);
+                    float dy = std::clamp(o.vy * extT, -42.f, 42.f);
                     o.hitbox.minX += dx;
                     o.hitbox.maxX += dx;
                     o.hitbox.minY += dy;
@@ -689,8 +691,8 @@ PlanResult LivePlanner::runBeamPass(
             m_depthObjs.assign(m_sortedObjs.begin(), m_sortedObjs.end());
             for (auto& o : m_depthObjs) {
                 if (o.vx != 0.f || o.vy != 0.f) {
-                    float dx = o.vx * extT;
-                    float dy = o.vy * extT;
+                    float dx = std::clamp(o.vx * extT, -42.f, 42.f);
+                    float dy = std::clamp(o.vy * extT, -42.f, 42.f);
                     o.hitbox.minX += dx;
                     o.hitbox.maxX += dx;
                     o.hitbox.minY += dy;
@@ -728,8 +730,9 @@ PlanResult LivePlanner::runBeamPass(
             // - For Cube/Robot/Ball/UFO/Spider: expose ALL 4 exact single-substep edge offsets!
             bool const useExact4TickEdges = precision240Hz && (steps == 4);
             bool const useExact4StraightFlySpam = useExact4TickEdges && (parentWave || parentShip);
-            bool const allowRobotMicroHop = useExact4TickEdges && !useExact4StraightFlySpam
-                && parentRobot && !parent.lastAction && parent.state.onGround;
+            bool const allowExact4CrispTap = useExact4TickEdges && !useExact4StraightFlySpam
+                && !parent.lastAction
+                && (isTapCapableMode(parent.state.mode, parent.state.onGround) || orbNear);
             bool const allowOrbReclick4 = useExact4TickEdges && !useExact4StraightFlySpam
                 && parent.lastAction && orbNear;
 
@@ -754,7 +757,7 @@ PlanResult LivePlanner::runBeamPass(
             if (useExact4StraightFlySpam) {
                 numActions = 6;
             } else if (useExact4TickEdges) {
-                numActions = (allowRobotMicroHop || allowOrbReclick4) ? 6 : 5;
+                numActions = (allowExact4CrispTap || allowOrbReclick4) ? 6 : 5;
             } else if (allowPulse4 || allowRobotBoost4) {
                 numActions = 4;
             } else if (allowTap4) {
@@ -762,7 +765,7 @@ PlanResult LivePlanner::runBeamPass(
             } else if (allowOrbChain) {
                 numActions = parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 5 : 4);
             } else if (allowGroundedDelayedTap) {
-                numActions = 4;
+                numActions = 5;
             } else if (allowTap) {
                 numActions = 3;
             }
@@ -854,12 +857,13 @@ PlanResult LivePlanner::runBeamPass(
                             else                     input = (s == 2);
                         }
                     } else if (allowGroundedDelayedTap) {
-                        // Grounded Cube/Ball/Spider 4-action set:
-                        // 0: F..F, 1: T..T (hold), 2: T,F.. (immediate tap), 3: F,T,F (delayed tap!)
+                        // Grounded Cube/Ball/Spider full 5-action set (zero step-2 blind spot!):
+                        // 0: F,F,F, 1: T,T,T (hold), 2: T,F,F (step 0), 3: F,T,F (step 1), 4: F,F,T (step 2!)
                         if (actionIdx == 0)      input = false;
                         else if (actionIdx == 1) input = true;
                         else if (actionIdx == 2) input = (s == 0);
-                        else                     input = (s == 1);
+                        else if (actionIdx == 3) input = (s == 1);
+                        else                     input = (s == 2);
                     } else if (actionIdx == 0) {
                         input = false;
                     } else if (actionIdx == 1) {
@@ -1259,13 +1263,32 @@ PlanResult LivePlanner::plan(
     float const aheadMinX = currentState.goingLeft ? (currentState.x - 1200.f) : (currentState.x - 35.f);
     float const aheadMaxX = currentState.goingLeft ? (currentState.x + 35.f) : (currentState.x + 1200.f);
 
+    float const orbImmAhead = std::max(75.f, PhysicsSim::horizontalSpeed(currentState) * 0.18f);
+    float const orbImmMinX = currentState.goingLeft ? (currentState.x - orbImmAhead) : (currentState.x - 24.f);
+    float const orbImmMaxX = currentState.goingLeft ? (currentState.x + 24.f) : (currentState.x + orbImmAhead);
+    bool orbImminent = false;
+
     for (auto const& obj : nearbyObjects) {
         float w = obj.hitbox.width();
         if (w > band.maxObjWidth) band.maxObjWidth = w;
         if (obj.vx != 0.f || obj.vy != 0.f) {
             band.hasMoving = true;
-            float mx = std::abs(obj.vx) * 0.55f;
+            float mx = std::min(std::abs(obj.vx) * 0.14f, 42.f);
             if (mx > band.maxMoveMarginX) band.maxMoveMarginX = mx;
+        }
+        if (!orbImminent && isOrbKind(obj.kind) && !obj.alreadyActivated
+            && obj.kind != ObjectKind::DashOrb
+            && obj.kind != ObjectKind::GravityDashOrb
+            && obj.kind != ObjectKind::TriggerOrb) {
+            if (obj.hitbox.maxX >= orbImmMinX && obj.hitbox.minX <= orbImmMaxX) {
+                orbImminent = true;
+            } else if (hasDual) {
+                float dMinX = dualPartner->goingLeft ? (dualPartner->x - orbImmAhead) : (dualPartner->x - 24.f);
+                float dMaxX = dualPartner->goingLeft ? (dualPartner->x + 24.f) : (dualPartner->x + orbImmAhead);
+                if (obj.hitbox.maxX >= dMinX && obj.hitbox.minX <= dMaxX) {
+                    orbImminent = true;
+                }
+            }
         }
         bool isLineTrig = (obj.kind == ObjectKind::TriggerReverse
             || obj.kind == ObjectKind::TriggerTimeWarp
@@ -1367,16 +1390,20 @@ PlanResult LivePlanner::plan(
         band, useSpatialSlice, false
     );
 
-    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect & Straight-Fly/Spam Rescue):
-    // Runs ONLY when Pass 1 couldn't survive cleanly, saw a fatal pit-fall, or hit tight clearance
-    // (< 4.5u in Ship/Wave for Bloodbath/Slaughterhouse/GRIEF/Tidal Wave, < 3.5u in Cube/Ball/Robot/UFO
-    // so 60Hz coarse steps NEVER jump 3 ticks early or corner-tunnel through tight 4-spike / 0.5x jumps!).
+    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect, High-Speed Orb, & Straight-Fly Rescue):
+    // Runs whenever Pass 1 couldn't survive cleanly, saw a fatal pit-fall, hit tight clearance,
+    // OR has an imminent unactivated orb (at 4x speed / fast falls like Tidal Wave's PinkOrb at X=465,
+    // 60Hz Pass 1 moves +-10u before firing the orb, so exact 240Hz timing is mandatory!).
     bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
         || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
-    float const tightClrThresh = isShipOrWave ? 4.5f : 3.5f;
+    float const tightClrThresh = isShipOrWave
+        ? 4.5f
+        : (currentState.playerSpeed >= 1.25f ? 7.5f : 5.0f);
+    bool const tightOrbImminent = orbImminent && (pass1.minClearance < 12.0f);
     bool const needPrecision240Hz = !pass1.survivedHorizon
         || pass1.fallDoomed
-        || (pass1.minClearance < tightClrThresh);
+        || (pass1.minClearance < tightClrThresh)
+        || tightOrbImminent;
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
@@ -1396,14 +1423,17 @@ PlanResult LivePlanner::plan(
                 // only replace a clean Pass 1 with Pass 2 when Pass 2 actually opens cleaner clearance
                 // or clearly outscores Pass 1 over the same horizon (never replace with a 0u solid-slide Pass 2!).
                 if (pass2.minClearance > pass1.minClearance + 0.8f
-                    || (pass2.minClearance >= pass1.minClearance - 0.1f && pass2.score > pass1.score + 25.f)) {
+                    || (pass2.minClearance >= pass1.minClearance - 0.1f && pass2.score > pass1.score + 25.f)
+                    || (tightOrbImminent && pass2.minClearance >= 1.5f)) {
                     pickPass2 = true;
                 }
             } else {
-                // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can corner-tunnel on 6u spikes or jump
-                // 3 ticks early on tight 4-spike / 0.5x jumps (Silent Clubstep!), so trust clean 240Hz
-                // Pass 2 whenever Pass 1 scraped tightly (< 2.2u) or Pass 2 improves clearance / score!
-                if (pass1.minClearance < 2.2f
+                // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can corner-tunnel on 6u spikes, jump
+                // 3 ticks early on tight 4-spike jumps, or fire high-velocity orbs 7-10u off altitude!
+                // Always trust clean 240Hz Pass 2 on tight imminent orbs (< 12u), tight scrapes (< 2.2u),
+                // or better clearance / score.
+                if (tightOrbImminent
+                    || pass1.minClearance < 2.2f
                     || pass2.minClearance > pass1.minClearance + 0.25f
                     || pass2.score > pass1.score + 15.f) {
                     pickPass2 = true;

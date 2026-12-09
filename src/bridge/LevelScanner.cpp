@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 using namespace geode::prelude;
 
@@ -20,6 +21,29 @@ inline bool isBoundedPlayerMode(PlayerMode m) noexcept {
         || m == PlayerMode::Wave
         || m == PlayerMode::Spider
         || m == PlayerMode::Swing;
+}
+
+inline bool isNonMotionTriggerId(int id) noexcept {
+    switch (id) {
+        // Color, Pulse, Alpha, Toggle, Spawn, Stop, Shake, Audio, Camera, Shaders, Events, Counters,
+        // and Speed/Reverse/TimeWarp/Gravity triggers never translate/rotate/scale object hitboxes.
+        case 29: case 30: case 105: case 200: case 201: case 202: case 203: case 744:
+        case 899: case 900: case 915: case 1006: case 1007: case 1049: case 1268: case 1334:
+        case 1520: case 1585: case 1595: case 1611: case 1612: case 1613: case 1616:
+        case 1811: case 1812: case 1815: case 1817: case 1912: case 1913: case 1914:
+        case 1915: case 1916: case 1917: case 1931: case 1932: case 1934: case 1935:
+        case 2015: case 2016: case 2062: case 2063: case 2064: case 2065: case 2066: case 2068:
+        case 2899: case 2900: case 2901: case 2903: case 2904: case 2905: case 2907:
+        case 2909: case 2910: case 2911: case 2912: case 2913: case 2914: case 2915:
+        case 2916: case 2917: case 2919: case 2920: case 2921: case 2922: case 2923:
+        case 2924: case 2925: case 3022: case 3033:
+        case 3600: case 3602: case 3603: case 3604: case 3605: case 3606: case 3607:
+        case 3608: case 3609: case 3612: case 3613: case 3614: case 3615: case 3617:
+        case 3618: case 3619: case 3620:
+            return true;
+        default:
+            return false;
+    }
 }
 
 } // namespace
@@ -148,6 +172,29 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
     m_staticObjects.reserve(std::min<size_t>(objects.size() / 3 + 64, 16384));
     m_dynamicObjects.reserve(512);
 
+    // Pre-scan triggers ONCE at level load to discover which trigger groups can actually move,
+    // rotate, follow, or scale! On 150k-326k-object demons (Every End 99% grouped, Invisible
+    // Deadlocked 100% grouped, Amethyst 83%, Society 89%), keeping Alpha/Pulse/Toggle-only
+    // grouped blocks in O(log N) binary-searched m_staticObjects eliminates 10x-50x scan lag
+    // while still checking live m_isDisabled / m_isGroupDisabled on every query!
+    std::unordered_set<int> motionGroups;
+    motionGroups.reserve(256);
+    bool hasGlobalAreaMotion = false;
+    for (auto* obj : objects) {
+        if (!obj || obj->m_objectType != GameObjectType::Modifier) continue;
+        int const oid = obj->m_objectID;
+        if (isNonMotionTriggerId(oid)) continue;
+        if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
+            if (eff->m_targetGroupID > 0) motionGroups.insert(eff->m_targetGroupID);
+            if (eff->m_centerGroupID > 0) motionGroups.insert(eff->m_centerGroupID);
+            if (eff->m_rotationTargetID > 0) motionGroups.insert(eff->m_rotationTargetID);
+            // Un-grouped Area Move/Rotate/Scale triggers can affect objects across all groups.
+            if (oid >= 3009 && oid <= 3015 && eff->m_targetGroupID == 0) {
+                hasGlobalAreaMotion = true;
+            }
+        }
+    }
+
     for (auto* obj : objects) {
         ObjectKind kind = classifyObject(obj);
         if (kind == ObjectKind::None) continue;
@@ -275,8 +322,25 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         CCPoint startPos = obj->m_startPosition;
         entry.sortX = (startPos.x != 0.f || startPos.y != 0.f) ? startPos.x : obj->getRealPosition().x;
 
-        // Objects belonging to trigger groups may be moved or toggled dynamically during gameplay.
+        // Route grouped objects to m_dynamicObjects ONLY when at least one of their groups is
+        // targeted by a motion/rotate/scale/follow trigger (or a global Area trigger exists).
+        // Stationary Alpha/Pulse/Toggle-only grouped objects stay O(log N) binary-searched in
+        // m_staticObjects (with live m_isGroupDisabled & position-drift checks in appendStaticIfLive!).
+        bool isMotionDynamic = false;
         if (obj->m_groupCount > 0) {
+            if (hasGlobalAreaMotion || !obj->m_groups || obj->m_groupCount > 10) {
+                isMotionDynamic = true;
+            } else {
+                auto const& grpArr = *obj->m_groups;
+                for (int gi = 0; gi < obj->m_groupCount; ++gi) {
+                    if (motionGroups.contains(static_cast<int>(grpArr[static_cast<size_t>(gi)]))) {
+                        isMotionDynamic = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (isMotionDynamic) {
             m_dynamicObjects.push_back(entry);
         } else {
             m_staticObjects.push_back(entry);
@@ -403,6 +467,28 @@ void LevelScanner::appendStaticIfLive(
     if (!entry.isLineTrigger && (hb.maxY < minY || hb.minY > maxY)) return;
 
     WorldObject wo = entry.cached;
+    // Defensive live-rect refresh if a stationary grouped object was unexpectedly moved
+    // by an exotic 2.2 trigger (e.g., Spawn-remapped Move or Link).
+    if (obj->m_groupCount > 0 && !entry.isLineTrigger) {
+        float const liveX = static_cast<float>(obj->m_positionX);
+        float const liveY = static_cast<float>(obj->m_positionY);
+        if (std::abs(liveX - wo.hitbox.centerX()) > 1.5f || std::abs(liveY - wo.hitbox.centerY()) > 1.5f) {
+            if (wo.isCircle && entry.circleRadius > 0.1f) {
+                CCPoint center = obj->getRealPosition();
+                wo.hitbox = Rect{
+                    center.x - entry.circleRadius,
+                    center.y - entry.circleRadius,
+                    center.x + entry.circleRadius,
+                    center.y + entry.circleRadius
+                };
+            } else {
+                CCRect const& r = obj->getObjectRect();
+                if (r.size.width > 0.1f && r.size.height > 0.1f) {
+                    wo.hitbox = Rect{ r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height };
+                }
+            }
+        }
+    }
     if (entry.isLineTrigger) {
         wo.hitbox.minY = minY;
         wo.hitbox.maxY = maxY;
