@@ -33,7 +33,7 @@ public:
 
 private:
     struct BeamNode {
-        static constexpr size_t kMaxActions = 256;
+        static constexpr size_t kMaxActions = 512;
         static constexpr size_t kMaxPathPts = 56;
 
         SimState state{};
@@ -53,7 +53,7 @@ private:
         int elevatedGroundSteps = 0;
 
         // Bit-packed actions & inline path avoid thousands of heap allocations per replan!
-        std::array<uint64_t, 4> actionBits{};
+        std::array<uint64_t, 8> actionBits{};
         uint16_t actionCount = 0;
         std::array<Vec2, kMaxPathPts> path{};
         uint8_t pathCount = 0;
@@ -158,7 +158,8 @@ private:
         BandInfo const& band,
         bool useSpatialSlice,
         float horizonSec,
-        PlanResult& outResult
+        PlanResult& outResult,
+        bool requireFullHorizon = false
     );
 
     // Reusable scratch buffers keep steady-state heap allocations at ZERO per replan.

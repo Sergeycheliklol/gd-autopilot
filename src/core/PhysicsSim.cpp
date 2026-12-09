@@ -1540,7 +1540,12 @@ StepMetrics PhysicsSim::step(
                         if (dist < metrics.nearestHazardDist) {
                             metrics.nearestHazardDist = dist;
                         }
-                    } else if (!canSlideCeiling && !obj.passable) {
+                    } else if (!canSlideCeiling && !obj.passable
+                        && (state.mode != PlayerMode::Spider || !state.onGround)) {
+                        // Cube/Robot jump vertically into overhead blocks, so track inner-box clearance
+                        // for them (and for airborne Spider). Grounded Spider never jumps vertically into
+                        // a non-overlapping ceiling, so avoid fake dangerExposure that makes it flip onto
+                        // low ceilings unnecessarily (Amethyst 0% Spider -> RedPad -> UFO)!
                         bool overhead = (!state.upsideDown && obj.hitbox.minY >= state.y)
                             || (state.upsideDown && obj.hitbox.maxY <= state.y);
                         if (overhead) {

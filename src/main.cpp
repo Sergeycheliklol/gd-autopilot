@@ -62,5 +62,5 @@ $on_mod(Loaded) {
         }
     });
 
-    log::info("GD AutoPilot v2.12.0 loaded (Geode v6 / GD 2.2091)");
+    log::info("GD AutoPilot v2.13.0 loaded (Geode v6 / GD 2.2091)");
 }

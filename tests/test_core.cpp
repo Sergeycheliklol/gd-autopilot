@@ -3465,6 +3465,10 @@ void testAmethystOpeningAndUfoOrbPhysicsV212() {
                 }
                 ++tsr;
                 prevG = s.onGround; prevUD = s.upsideDown; prevMini = s.mini; prevM = s.mode;
+                if (s.mode == PlayerMode::Spider) {
+                    assert(!s.upsideDown && !hold
+                        && "Amethyst opening Spider must NEVER flip upside-down before entering PortalUFO!");
+                }
                 PhysicsSim::step(s, hold, 1.f / 240.f, w, act, 0.f);
             }
 
@@ -3474,6 +3478,147 @@ void testAmethystOpeningAndUfoOrbPhysicsV212() {
     }
 
     std::cout << "[PASS] testAmethystOpeningAndUfoOrbPhysicsV212\n";
+}
+
+void testAmethystSpiderNoFlipUnderCeilingV213() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Grounded Spider walking under harmless 1-block ceiling (Amethyst X=15..105, Y=135):
+    //    PhysicsSim must NOT emit fake non-overlapping overhead solid danger (< 18u) that causes
+    //    LivePlanner to flip the Spider upside-down on tick 0!
+    {
+        std::vector<WorldObject> ceiling{
+            makeBox(9980, ObjectKind::Solid, 15.f, 135.f, 30.f, 30.f),
+            makeBox(9981, ObjectKind::Solid, 45.f, 135.f, 30.f, 30.f)
+        };
+        SimState st{};
+        st.x = 15.f; st.y = 103.5f; st.mode = PlayerMode::Spider; st.onGround = true;
+        st.hasCeiling = true; st.floorY = 90.f; st.ceilingY = 360.f;
+        st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+        ActivatedSet act{};
+        StepMetrics m = PhysicsSim::step(st, false, 1.f / 240.f, ceiling, act, 0.f);
+        assert(st.alive && !st.upsideDown && m.nearestHazardDist > 50.f
+            && "Grounded Spider under a 1-block ceiling must NOT accumulate fake overhead danger!");
+    }
+
+    // 2. Exact real-GD Amethyst opening with RedPad (y=92.5, h=7 -> padHits=TRUE!) across BOTH
+    //    narrow 30x90 AND real-GD 40x90 PortalUFO hitboxes: Spider must NEVER click or flip
+    //    upside-down on any tick, enter PortalUFO upright, fire PinkOrb 192, and clear X=345..420!
+    for (float ufoBaseW : { 30.f, 40.f }) {
+        auto addSolid = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Solid, cx, cy, 30.f * s, 30.f * s));
+        };
+        auto addOrb = [&](std::vector<WorldObject>& w, int id, ObjectKind k, float cx, float cy, float s = 1.f) {
+            w.push_back(makeBox(id, k, cx, cy, 36.f * s, 36.f * s));
+        };
+        auto addPortal = [&](std::vector<WorldObject>& w, int& uid, ObjectKind k, float cx, float cy, float bw, float bh, float sx = 1.f, float sy = 1.f) {
+            w.push_back(makeBox(uid++, k, cx, cy, bw * sx, bh * sy));
+        };
+        auto addSpike8 = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, bool flipY = false, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (flipY ? 3.f * s : -3.f * s), 6.f * s, 12.f * s));
+        };
+        auto addSpike103 = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, bool flipY = false, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (flipY ? 1.5f * s : -1.5f * s), 6.f * s, 6.f * s));
+        };
+        auto addSaw = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, float r) {
+            WorldObject o = makeBox(uid++, ObjectKind::Hazard, cx, cy, r * 2.f, r * 2.f);
+            o.isCircle = true;
+            w.push_back(o);
+        };
+
+        int uid = 9990;
+        std::vector<WorldObject> w;
+        for (float x : { 15.f, 45.f, 75.f, 105.f }) addSolid(w, uid, x, 135.f);
+        w.push_back(makeBox(uid++, ObjectKind::RedPad, 165.f, 92.5f, 28.f, 7.f));
+        addPortal(w, uid, ObjectKind::PortalUFO, 299.f, 225.f, ufoBaseW, 90.f, 0.75f, 0.75f);
+        addOrb(w, 192, ObjectKind::PinkOrb, 299.f, 225.f, 0.75f);
+        addPortal(w, uid, ObjectKind::PortalSpeedSlow, 299.f, 225.f, 30.f, 85.f, 1.f, 1.f);
+        addSpike103(w, uid, 316.5f, 283.5f, true);
+        addSolid(w, uid, 330.f, 322.5f, 2.f);
+        addSpike8(w, uid, 345.f, 200.f, false);
+        addSpike8(w, uid, 345.f, 247.5f, true);
+        addSolid(w, uid, 360.f, 155.f, 2.f);
+        addSolid(w, uid, 360.f, 292.5f, 2.f);
+        addSpike103(w, uid, 373.5f, 194.f, false);
+        addSpike8(w, uid, 375.f, 247.5f, true);
+        addSolid(w, uid, 390.f, 125.f, 2.f);
+        addOrb(w, uid++, ObjectKind::PinkOrb, 391.f, 217.f, 0.5f);
+        addSpike103(w, uid, 403.5f, 164.f, false);
+        addSaw(w, uid, 419.f, 285.f, 13.f);
+        addPortal(w, uid, ObjectKind::PortalMini, 431.f, 229.f, 30.f, 90.f, 0.25f, 0.25f);
+        addPortal(w, uid, ObjectKind::PortalSpeedNormal, 435.f, 223.f, 40.f, 85.f, 0.5f, 0.5f);
+        addPortal(w, uid, ObjectKind::PortalGravityInverse, 435.f, 229.f, 30.f, 90.f, 0.5f, 0.5f);
+        addSpike8(w, uid, 465.f, 165.f, false);
+        addSaw(w, uid, 465.f, 315.f, 23.f);
+        addSolid(w, uid, 480.f, 120.f, 2.f);
+
+        SimState s{};
+        s.x = 0.f; s.y = 103.5f; s.mode = PlayerMode::Spider; s.onGround = true;
+        s.hasCeiling = true; s.floorY = 90.f; s.ceilingY = 360.f;
+        s.playerSpeed = 0.9f; s.speedMultiplier = 5.77000189f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        ActivatedSet act{};
+        PlanResult lp{};
+        int tsr = 0, psf = 0;
+        bool prevG = s.onGround, prevUD = s.upsideDown, prevMini = s.mini;
+        PlayerMode prevM = s.mode;
+        bool enteredUfoUpright = false;
+
+        for (int tick = 0; tick < 360 && s.alive && s.x < 420.f; ++tick) {
+            int frame = tick * 2;
+            bool st = (s.onGround != prevG) || (s.mode != prevM)
+                || (s.upsideDown != prevUD) || (s.mini != prevMini);
+            bool fpU = !lp.survivedHorizon || lp.fallDoomed || lp.minClearance < 4.5f;
+            bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+            int eff = fpU ? 1 : cfg.replanIntervalTicks;
+            if (tsr == 0 || st || fpU || fpC || tsr >= eff) {
+                std::vector<WorldObject> nb;
+                float dist = std::max(320.f, PhysicsSim::horizontalSpeed(s) * (cfg.lookaheadSeconds + 0.18f));
+                for (auto o : w) {
+                    if (o.hitbox.maxX < s.x - 150.f || o.hitbox.minX > s.x + dist) continue;
+                    if (act.contains(o.uniqueId)) o.alreadyActivated = true;
+                    nb.push_back(o);
+                }
+                lp = planner.plan(s, nb, {}, cfg);
+                psf = frame;
+                tsr = 0;
+            }
+            int su = std::max(1, lp.stepProgressUnits);
+            size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+            bool hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != hold) {
+                tsr = std::max(tsr, eff - 1);
+            }
+            ++tsr;
+            prevG = s.onGround; prevUD = s.upsideDown; prevMini = s.mini; prevM = s.mode;
+            if (s.mode == PlayerMode::Spider) {
+                assert(!s.upsideDown && !hold
+                    && "Real-GD Amethyst Spider must NEVER flip upside-down (zero Spider clicks before PortalUFO)!");
+            }
+            if (s.mode == PlayerMode::UFO && !enteredUfoUpright) {
+                assert(!s.upsideDown && "Player must enter Amethyst PortalUFO right-side-up!");
+                enteredUfoUpright = true;
+            }
+            PhysicsSim::step(s, hold, 1.f / 240.f, w, act, 0.f);
+        }
+
+        assert(s.alive && enteredUfoUpright && act.contains(192) && s.x >= 400.f
+            && "Real-GD Amethyst opening must keep Spider upright, enter UFO upright, fire PinkOrb 192, and pass X=400!");
+    }
+
+    std::cout << "[PASS] testAmethystSpiderNoFlipUnderCeilingV213\n";
 }
 
 } // namespace
@@ -3503,6 +3648,7 @@ int main() {
     testCrazy3AsymmetricDualDashAndStopBlockV210();
     testPreMoveDashOrbAndCrazy3EntryV211();
     testAmethystOpeningAndUfoOrbPhysicsV212();
-    std::cout << "All GD AutoPilot v2.12.0 core tests passed!\n";
+    testAmethystSpiderNoFlipUnderCeilingV213();
+    std::cout << "All GD AutoPilot v2.13.0 core tests passed!\n";
     return 0;
 }

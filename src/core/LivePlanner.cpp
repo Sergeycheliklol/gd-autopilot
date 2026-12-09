@@ -1038,7 +1038,10 @@ PlanResult LivePlanner::runBeamPass(
                     }
 
                     if (m.jumped && isGroundedJumpMode(stepMode)) {
-                        child.stepActionPenalty += 34.f;
+                        float const jumpCost = (stepMode == PlayerMode::Spider || stepMode == PlayerMode::Ball)
+                            ? 85.f
+                            : 34.f;
+                        child.stepActionPenalty += jumpCost;
                     }
                     if (m.hitGamemodePortal) {
                         // Strongly reward flying dead-center through gamemode portals so Mini Wave /
@@ -1353,7 +1356,8 @@ bool LivePlanner::tryCachedPlanRescue(
     BandInfo const& band,
     bool useSpatialSlice,
     float horizonSec,
-    PlanResult& outResult
+    PlanResult& outResult,
+    bool requireFullHorizon
 ) {
     if (!m_hasCachedPlan || m_cachedSchedule240.size() < 48 || currentState.goingLeft != m_cachedGoingLeft) {
         return false;
@@ -1372,8 +1376,12 @@ bool LivePlanner::tryCachedPlanRescue(
     }
 
     bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
-    int const targetTicks = std::min(totalLen - baseOffset, std::max(120, static_cast<int>(std::lround(horizonSec * 240.0f))));
-    int const minRequiredTicks = std::min(targetTicks, 120); // >= 0.50s exact 240Hz verified survival!
+    int const fullTargetTicks = std::max(120, static_cast<int>(std::lround(horizonSec * 240.0f)));
+    int const minRequiredTicks = requireFullHorizon
+        ? std::max(120, fullTargetTicks - 20)
+        : std::min(std::min(totalLen - baseOffset, fullTargetTicks), 120); // >= 0.50s exact 240Hz verified survival!
+
+    constexpr float kRescueDtScale = kFramePerfectDt / kSimDt;
 
     bool foundRescue = false;
     float bestScore = -1e30f;
@@ -1382,7 +1390,10 @@ bool LivePlanner::tryCachedPlanRescue(
     int const offsets[3] = { baseOffset, baseOffset - 1, baseOffset + 1 };
     for (int off : offsets) {
         if (off < 0 || totalLen - off < minRequiredTicks) continue;
-        int const simTicks = std::min(totalLen - off, targetTicks);
+        int const availableTicks = totalLen - off;
+        int const simTicks = requireFullHorizon
+            ? fullTargetTicks
+            : std::min(availableTicks, fullTargetTicks);
 
         BeamNode node{};
         node.state = currentState;
@@ -1395,7 +1406,31 @@ bool LivePlanner::tryCachedPlanRescue(
         node.pushPath({ currentState.x, currentState.y });
 
         for (int t = 0; t < simTicks; ++t) {
-            bool const input = (m_cachedSchedule240[static_cast<size_t>(off + t)] != 0);
+            bool input = false;
+            if (off + t < totalLen) {
+                input = (m_cachedSchedule240[static_cast<size_t>(off + t)] != 0);
+            } else {
+                // Only used for the final <= 20 ticks of a requireFullHorizon comparison so the
+                // evaluated horizon length matches the fresh beam plan tick-for-tick.
+                input = isGroundedJumpMode(node.state.mode) ? false : (m_cachedSchedule240.back() != 0);
+            }
+
+            PlayerMode const stepMode = node.state.mode;
+            if (input != node.lastAction) {
+                float stepSwCost = (stepMode == PlayerMode::Wave)
+                    ? 0.25f
+                    : ((stepMode == PlayerMode::Ship)
+                        ? 0.55f
+                        : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing) ? 0.65f : 2.0f));
+                node.stepActionPenalty += stepSwCost;
+            }
+            if (input && isGroundedJumpMode(stepMode)
+                && stepMode != PlayerMode::Robot
+                && !node.state.isDashing
+                && !(node.hasDual && node.dualState.isDashing)) {
+                node.stepActionPenalty += 1.4f * kRescueDtScale;
+            }
+
             std::span<WorldObject const> slice = nearbyObjects;
             if (useSpatialSlice) {
                 float const xLo = node.hasDual ? std::min(node.state.x, node.dualState.x) : node.state.x;
@@ -1425,12 +1460,12 @@ bool LivePlanner::tryCachedPlanRescue(
             }
 
             StepMetrics m = PhysicsSim::step(node.state, input, kFramePerfectDt, slice, node.activated, 0.0f);
-            if (m.nearestHazardDist < node.minClearance) node.minClearance = m.nearestHazardDist;
+            float stepClearance = m.nearestHazardDist;
             if (!node.state.alive) break;
 
             if (node.hasDual) {
                 StepMetrics m2 = PhysicsSim::step(node.dualState, input, kFramePerfectDt, slice, node.dualActivated, 0.0f, true);
-                if (m2.nearestHazardDist < node.minClearance) node.minClearance = m2.nearestHazardDist;
+                stepClearance = std::min(stepClearance, m2.nearestHazardDist);
                 if (!node.dualState.alive) {
                     node.state.alive = false;
                     break;
@@ -1458,6 +1493,33 @@ bool LivePlanner::tryCachedPlanRescue(
                 node.dualActivated = node.activated;
             }
 
+            if (m.jumped && isGroundedJumpMode(stepMode)) {
+                float const jumpCost = (stepMode == PlayerMode::Spider || stepMode == PlayerMode::Ball)
+                    ? 85.f
+                    : 34.f;
+                node.stepActionPenalty += jumpCost;
+            }
+            if (m.hitGamemodePortal) {
+                node.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 10.0f;
+            } else if (m.hitSizeOrSpeedPortal) {
+                node.portalBonus += 320.f;
+            }
+            if ((t & 3) == 0 && isGroundedJumpMode(stepMode) && node.state.onGround && !node.state.upsideDown
+                && node.state.y > node.state.floorY + PhysicsSim::outerHalfSize(node.state) + 12.f) {
+                node.elevatedGroundSteps += 1;
+            }
+            if (stepClearance < node.minClearance) {
+                node.minClearance = stepClearance;
+            }
+            float const dangerRange = (stepMode == PlayerMode::Wave
+                || stepMode == PlayerMode::Ship
+                || stepMode == PlayerMode::UFO
+                || stepMode == PlayerMode::Swing) ? 24.f : 18.f;
+            if (stepClearance < dangerRange) {
+                float ratio = 1.f - (stepClearance / dangerRange);
+                node.dangerExposure += ratio * ratio * kRescueDtScale;
+            }
+
             node.survivedSec += kFramePerfectDt;
             node.lastAction = input;
             if ((t & 7) == 7) {
@@ -1483,7 +1545,7 @@ bool LivePlanner::tryCachedPlanRescue(
             bestPlan.minClearance = node.minClearance;
             bestPlan.score = node.score;
             bestPlan.actionSchedule.clear();
-            bestPlan.actionSchedule.reserve(static_cast<size_t>(totalLen - off));
+            bestPlan.actionSchedule.reserve(static_cast<size_t>(availableTicks));
             for (int k = off; k < totalLen; ++k) {
                 bestPlan.actionSchedule.push_back(m_cachedSchedule240[static_cast<size_t>(k)] != 0);
             }
@@ -1694,12 +1756,15 @@ PlanResult LivePlanner::plan(
                     pickPass2 = true;
                 }
             } else {
-                // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can corner-tunnel on 6u spikes, jump
-                // 3 ticks early on tight 4-spike jumps, or fire high-velocity orbs 7-10u off altitude!
-                // Always trust clean 240Hz Pass 2 on tight imminent orbs (< 12u), tight scrapes (< 2.2u),
-                // or better clearance / score.
-                if (tightOrbImminent
-                    || pass1.minClearance < 2.2f
+                // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can jump 3 ticks early on tight
+                // 4-spike jumps or fire high-velocity orbs 7-10u off altitude — trust clean 240Hz
+                // Pass 2 on imminent orbs, tight scrapes (< 2.2u), or better clearance/score,
+                // EXCEPT never discard a clean, higher-scoring, higher-clearance Pass 1 route when
+                // Pass 2's narrower 24-slot beam fell back to a significantly worse route!
+                bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f)
+                    || (pass2.minClearance >= pass1.minClearance - 0.15f);
+                if ((tightOrbImminent && pass2.minClearance >= 0.5f && pass2.score >= pass1.score - 400.f)
+                    || (pass1.minClearance < 2.2f && pass2NotDegraded)
                     || pass2.minClearance > pass1.minClearance + 0.25f
                     || pass2.score > pass1.score + 15.f) {
                     pickPass2 = true;
@@ -1718,20 +1783,42 @@ PlanResult LivePlanner::plan(
         result = std::move(pass1);
     }
 
-    // Warm-start MPC 240Hz rescue: if fresh beam search flickered to !survivedHorizon / fallDoomed
-    // due to a 1-tick segment-grid shift, verify the shifted previously solved schedule at exact
-    // 240Hz against the LIVE state & objects before panicking!
+    // Warm-start MPC 240Hz rescue & route-stability comparison:
+    // 1. If fresh beam search flickered to !survivedHorizon / fallDoomed due to a 1-tick segment-grid
+    //    shift, verify the shifted previously solved schedule at exact 240Hz before panicking.
+    // 2. If fresh beam search survived a tight corridor (< 4.5u) or suddenly proposes a grounded
+    //    jump/flip, verify whether the shifted previously solved 240Hz schedule STILL clears the full
+    //    horizon with a decisively higher quality score (+60 pts) and comparable clearance — eliminating
+    //    1-tick 60Hz phase glitches that would otherwise trigger spurious Spider/Ball flips!
+    bool usedCachedRescue = false;
     if ((!result.survivedHorizon || result.fallDoomed) && m_hasCachedPlan) {
         float const rescueHorizon = std::clamp(config.lookaheadSeconds, 0.70f, 1.55f);
         PlanResult rescued{};
         if (tryCachedPlanRescue(
                 currentState, nearbyObjects, deathZones, dualPartner, activeMemory,
-                band, useSpatialSlice, rescueHorizon, rescued)) {
+                band, useSpatialSlice, rescueHorizon, rescued, false)) {
             result = std::move(rescued);
+            usedCachedRescue = true;
+        }
+    } else if (result.survivedHorizon && !result.fallDoomed && m_hasCachedPlan
+               && (result.minClearance < 4.5f
+                   || (isGroundedJumpMode(currentState.mode) && currentState.onGround
+                       && result.holdButton && !currentState.holding))) {
+        float const cmpHorizon = std::clamp(result.survivedSeconds, 0.70f, 1.85f);
+        PlanResult rescued{};
+        if (tryCachedPlanRescue(
+                currentState, nearbyObjects, deathZones, dualPartner, activeMemory,
+                band, useSpatialSlice, cmpHorizon, rescued, true)) {
+            float const resQual = result.score - result.survivedSeconds * 2500.f;
+            float const rscQual = rescued.score - rescued.survivedSeconds * 2500.f;
+            if (rscQual > resQual + 60.f && rescued.minClearance >= result.minClearance - 0.15f) {
+                result = std::move(rescued);
+                usedCachedRescue = true;
+            }
         }
     }
 
-    if (result.survivedHorizon && !result.fallDoomed && !result.actionSchedule.empty()) {
+    if (!usedCachedRescue && result.survivedHorizon && !result.fallDoomed && !result.actionSchedule.empty()) {
         int const rep = std::clamp(result.stepProgressUnits / 2, 1, 4);
         m_cachedSchedule240.clear();
         m_cachedSchedule240.reserve(std::min<size_t>(512, result.actionSchedule.size() * static_cast<size_t>(rep)));
