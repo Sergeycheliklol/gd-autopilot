@@ -230,6 +230,7 @@ private:
     std::unordered_set<int> m_seenUsedRingsP2;
     int m_lastClickedOrbId = 0;
     int m_lastClickedOrbProgress = -1;
+    int m_lastSolverOverrideProgress = -10000;
     float m_lastClickedOrbX = 0.f;
     float m_lastClickedOrbY = 0.f;
     PlanResult m_lastPlan{};

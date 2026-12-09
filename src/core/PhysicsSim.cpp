@@ -293,13 +293,17 @@ void PhysicsSim::performSpiderTeleport(
         : (state.floorY + half);
 
     // Search for the nearest solid/slope surface directly above/below player X.
+    // Exact GD 2.2091 PlayerObject::spiderTestJumpInternal (0x4f25f0):
+    // Classic mode probes the front half [x, x + half + 1] (right) or [x - half - 1, x] (left)!
+    float const probeMinX = state.goingLeft ? (state.x - half - 1.0f) : state.x;
+    float const probeMaxX = state.goingLeft ? state.x : (state.x + half + 1.0f);
     for (auto const& obj : objects) {
         if (obj.kind != ObjectKind::Solid
             && obj.kind != ObjectKind::Breakable
             && obj.kind != ObjectKind::Slope) {
             continue;
         }
-        if (state.x + half * 0.8f < obj.hitbox.minX || state.x - half * 0.8f > obj.hitbox.maxX) {
+        if (probeMaxX < obj.hitbox.minX || probeMinX > obj.hitbox.maxX) {
             continue;
         }
         if (obj.kind == ObjectKind::Slope) {
@@ -382,14 +386,27 @@ StepMetrics PhysicsSim::step(
         return isPlayer2 ? o.alreadyActivatedP2 : o.alreadyActivated;
     };
 
+    auto isFlyingToggleMode = [](PlayerMode m) noexcept {
+        return m == PlayerMode::Ship
+            || m == PlayerMode::UFO
+            || m == PlayerMode::Wave
+            || m == PlayerMode::Swing;
+    };
+
     bool usedRegularOrbThisStep = false;
+    bool deferredStackedPortalOrb = false;
 
     // Exact GD 2.2091 PlayerObject::pushButton -> ringJump() pre-update orb activation:
-    // If already overlapping an unactivated DashOrb (or any regular orb while grounded) with no
-    // unactivated Portal/Pad stacked at the same spot, fire the orb BEFORE updateJump() so a
-    // grounded Cube never pre-jumps +9.55u off the floor before dashing (CraZy III X=6075!) and
-    // coarse 60Hz DashOrbs start immediately without 4-tick discretization lag!
-    if (!state.isDashing && (risingEdge || state.jumpBuffered)) {
+    // - On risingEdge (or buffered hold for non-flying modes), if ALREADY overlapping an
+    //   unactivated orb (with no unactivated Portal/Pad stacked at the same spot), fire the
+    //   orb BEFORE updateJump() and consume the press so:
+    //     1) UFO NEVER fires a phantom +378 u/s UFO hop on top of PinkOrb (+240.9 u/s)
+    //        (which caused +2.3u vertical error at 60Hz / +0.6u at 240Hz on Amethyst 0-2%!),
+    //     2) Swing NEVER flips gravity before firing an orb,
+    //     3) Grounded Cube NEVER pre-jumps +9.55u off the floor before a DashOrb (CraZy III!),
+    //     4) Ship/UFO/Wave/Swing NEVER activate orbs via buffered pre-hold (playerTouchedRing).
+    bool const canBufferOrbPre = !isFlyingToggleMode(state.mode);
+    if (!state.isDashing && (risingEdge || (canBufferOrbPre && state.jumpBuffered))) {
         Rect const startOuter = outerRect(state);
         bool hasUnactivatedPortalOrPad = false;
         WorldObject const* preOrb = nullptr;
@@ -405,10 +422,11 @@ StepMetrics PhysicsSim::step(
                     hasUnactivatedPortalOrPad = true;
                     break;
                 }
-            } else if (!preOrb && (ok == ObjectKind::DashOrb || ok == ObjectKind::GravityDashOrb
-                || (state.onGround && (ok == ObjectKind::YellowOrb || ok == ObjectKind::PinkOrb
-                    || ok == ObjectKind::RedOrb || ok == ObjectKind::BlueOrb
-                    || ok == ObjectKind::GreenOrb || ok == ObjectKind::BlackOrb)))) {
+            } else if (!preOrb && (ok == ObjectKind::YellowOrb || ok == ObjectKind::PinkOrb
+                || ok == ObjectKind::RedOrb || ok == ObjectKind::BlueOrb
+                || ok == ObjectKind::GreenOrb || ok == ObjectKind::BlackOrb
+                || ok == ObjectKind::SpiderOrb || ok == ObjectKind::DashOrb
+                || ok == ObjectKind::GravityDashOrb || ok == ObjectKind::TeleportOrb)) {
                 float const orbInset = (hazardPadding > 0.f
                     && obj.hitbox.width() > 10.f
                     && obj.hitbox.height() > 10.f)
@@ -420,7 +438,9 @@ StepMetrics PhysicsSim::step(
             }
         }
 
-        if (preOrb && !hasUnactivatedPortalOrPad) {
+        if (hasUnactivatedPortalOrPad) {
+            deferredStackedPortalOrb = true;
+        } else if (preOrb) {
             WorldObject const& obj = *preOrb;
             if (!obj.isMultiActivate) {
                 activated.insert(obj.uniqueId);
@@ -482,12 +502,22 @@ StepMetrics PhysicsSim::step(
                     break;
                 }
                 case ObjectKind::BlackOrb: {
-                    bool flying = (state.mode == PlayerMode::Ship || state.mode == PlayerMode::UFO
-                        || state.mode == PlayerMode::Wave || state.mode == PlayerMode::Swing);
+                    bool flying = isFlyingToggleMode(state.mode);
                     float dropUnits = flying
                         ? (-14.0f * (state.mode == PlayerMode::UFO ? 0.8f : 1.0f))
                         : (-15.0f * (state.mode == PlayerMode::Spider ? 1.1f : 1.0f));
                     state.vy = dropUnits * 54.0f * gSign;
+                    break;
+                }
+                case ObjectKind::SpiderOrb: {
+                    if (state.upsideDown != obj.facingDown) {
+                        state.upsideDown = !state.upsideDown;
+                    }
+                    performSpiderTeleport(state, objects, hazardPadding);
+                    if (!state.alive) {
+                        state.holding = holdButton;
+                        return metrics;
+                    }
                     break;
                 }
                 case ObjectKind::DashOrb: {
@@ -512,6 +542,29 @@ StepMetrics PhysicsSim::step(
                     state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
                     state.dashSpeed = horizontalSpeed(state);
                     state.vy = 0.f;
+                    break;
+                }
+                case ObjectKind::TeleportOrb: {
+                    if (obj.hasTeleportTarget) {
+                        if (!obj.teleportIgnoreX) {
+                            state.x = obj.teleportSaveOffset
+                                ? (obj.teleportX + (state.x - obj.hitbox.centerX()))
+                                : obj.teleportX;
+                        }
+                        if (!obj.teleportIgnoreY) {
+                            state.y = obj.teleportSaveOffset
+                                ? (obj.teleportY + (state.y - obj.hitbox.centerY()))
+                                : obj.teleportY;
+                            if (state.hasCeiling) {
+                                float span = std::max(state.ceilingY - state.floorY, 240.f);
+                                state.floorY = std::max(kGroundFloorY, state.y - span * 0.5f);
+                                state.ceilingY = state.floorY + span;
+                            }
+                        }
+                        if (obj.teleportGravityMode == 1) state.upsideDown = false;
+                        else if (obj.teleportGravityMode == 2) state.upsideDown = true;
+                        else if (obj.teleportGravityMode == 3) state.upsideDown = !state.upsideDown;
+                    }
                     break;
                 }
                 default:
@@ -642,7 +695,7 @@ StepMetrics PhysicsSim::step(
             }
             case PlayerMode::UFO: {
                 float const sizeFactor = state.mini ? 0.85f : 1.0f;
-                if (risingEdge) {
+                if (risingEdge && !usedRegularOrbThisStep) {
                     float const jumpSpeed = (state.mini ? (8.0f * 0.85f) : 7.0f) * 54.0f;
                     if (state.vy * gravSign < jumpSpeed) {
                         state.vy = jumpSpeed * gravSign;
@@ -737,7 +790,7 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Swing: {
-                if (risingEdge) {
+                if (risingEdge && !usedRegularOrbThisStep) {
                     state.upsideDown = !state.upsideDown;
                     state.vy *= 0.8f;
                     startVy = state.vy;
@@ -829,13 +882,6 @@ StepMetrics PhysicsSim::step(
     bool touchedHBlock = false;
     bool touchedJBlock = false;
     bool touchedFBlock = false;
-
-    auto isFlyingToggleMode = [](PlayerMode m) noexcept {
-        return m == PlayerMode::Ship
-            || m == PlayerMode::UFO
-            || m == PlayerMode::Wave
-            || m == PlayerMode::Swing;
-    };
 
     // ---- Phase A: Modifier blocks, Portals, Triggers, and Jump Pads ----
     bool sawAnyOrb = false;
@@ -1194,8 +1240,15 @@ StepMetrics PhysicsSim::step(
     }
 
     // ---- Phase B: Jump Orbs (after Portals/Pads so stacked Portal+Orb uses new mode/size/speed!) ----
-    // Exact GD 2.2091 PlayerObject::ringJump (0x4f6f50): cannot trigger another orb while dashing.
-    if (sawAnyOrb && !state.isDashing && (risingEdge || state.jumpBuffered)) {
+    // Exact GD 2.2091 GJBaseGameLayer::playerTouchedRing (0x31f5a0) + PlayerObject::ringJump (0x4f6f50):
+    // - Cannot trigger another orb while dashing.
+    // - Ship / UFO / Wave / Swing NEVER activate orbs via buffered hold on touch — only via
+    //   pre-update pushButton->ringJump (or a deferred stacked Portal+Orb risingEdge).
+    // - Cube / Ball / Robot / Spider activate on touch whenever jumpBuffered is still armed
+    //   (not already consumed by a jump/ring this step), or on a deferred stacked Portal+Orb press.
+    bool const canPhaseBOrb = (!isFlyingToggleMode(state.mode) && state.jumpBuffered)
+        || (deferredStackedPortalOrb && risingEdge);
+    if (sawAnyOrb && !state.isDashing && canPhaseBOrb) {
         for (auto const& obj : objects) {
             if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
                 continue;

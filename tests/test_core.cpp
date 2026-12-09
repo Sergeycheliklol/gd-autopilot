@@ -3255,6 +3255,227 @@ void testPreMoveDashOrbAndCrazy3EntryV211() {
     std::cout << "[PASS] testPreMoveDashOrbAndCrazy3EntryV211\n";
 }
 
+void testAmethystOpeningAndUfoOrbPhysicsV212() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h, float rot = 0.f) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.rotationDeg = rot;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Exact GD 2.2091 pushButton -> ringJump for UFO on PinkOrb at 60Hz AND 240Hz:
+    //    Clicking while overlapping PinkOrb must fire PinkOrb (+240.9 u/s at 0.5x) immediately
+    //    WITHOUT firing a phantom +378 u/s UFO hop first!
+    {
+        std::vector<WorldObject> objs{
+            makeBox(9950, ObjectKind::PinkOrb, 299.f, 225.f, 27.f, 27.f)
+        };
+        SimState s60{};
+        s60.x = 304.f; s60.y = 212.f; s60.vy = -170.f;
+        s60.mode = PlayerMode::UFO; s60.playerSpeed = 0.7f; s60.speedMultiplier = 5.980002f;
+        s60.hasCeiling = true; s60.floorY = 90.f; s60.ceilingY = 360.f;
+        ActivatedSet a60{};
+        PhysicsSim::step(s60, true, 1.f / 60.f, objs, a60, 0.f);
+        assert(a60.contains(9950) && s60.y < 216.2f && s60.y > 215.2f && s60.vy < 220.f && s60.vy > 205.f
+            && "UFO PinkOrb click at 60Hz must integrate +240.9 u/s (NOT phantom +378 u/s UFO hop)!");
+
+        // 4x 240Hz ticks must match 1x 60Hz step tightly!
+        SimState s240{};
+        s240.x = 304.f; s240.y = 212.f; s240.vy = -170.f;
+        s240.mode = PlayerMode::UFO; s240.playerSpeed = 0.7f; s240.speedMultiplier = 5.980002f;
+        s240.hasCeiling = true; s240.floorY = 90.f; s240.ceilingY = 360.f;
+        ActivatedSet a240{};
+        for (int i = 0; i < 4; ++i) {
+            PhysicsSim::step(s240, i == 0, 1.f / 240.f, objs, a240, 0.f);
+        }
+        assert(a240.contains(9950) && std::abs(s60.y - s240.y) < 0.15f && std::abs(s60.vy - s240.vy) < 1.0f
+            && "60Hz and 240Hz UFO PinkOrb arcs must match within 0.15u!");
+    }
+
+    // 2. Exact GD 2.2091 playerTouchedRing (0x31f5a0): UFO/Ship/Wave/Swing NEVER buffer orbs on hold!
+    //    Holding before touching PinkOrb must NOT trigger it when drifting into its hitbox.
+    {
+        std::vector<WorldObject> objs{
+            makeBox(9951, ObjectKind::PinkOrb, 320.f, 225.f, 27.f, 27.f)
+        };
+        SimState st{};
+        st.x = 290.f; st.y = 225.f; st.vy = 0.f; st.holding = true; st.jumpBuffered = true;
+        st.mode = PlayerMode::UFO; st.playerSpeed = 0.7f; st.speedMultiplier = 5.980002f;
+        st.hasCeiling = true; st.floorY = 90.f; st.ceilingY = 360.f;
+        ActivatedSet act{};
+        for (int i = 0; i < 30; ++i) {
+            PhysicsSim::step(st, true, 1.f / 240.f, objs, act, 0.f);
+        }
+        assert(!act.contains(9951)
+            && "UFO must NOT activate PinkOrb via buffered pre-hold (must press risingEdge inside orb)!");
+    }
+
+    // 3. Swing clicking YellowOrb must fire YellowOrb WITHOUT flipping Swing gravity!
+    {
+        std::vector<WorldObject> objs{
+            makeBox(9952, ObjectKind::YellowOrb, 200.f, 220.f, 36.f, 36.f)
+        };
+        SimState st{};
+        st.x = 200.f; st.y = 220.f; st.vy = -120.f; st.upsideDown = false;
+        st.mode = PlayerMode::Swing; st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+        st.hasCeiling = true; st.floorY = 90.f; st.ceilingY = 390.f;
+        ActivatedSet act{};
+        PhysicsSim::step(st, true, 1.f / 240.f, objs, act, 0.f);
+        assert(act.contains(9952) && !st.upsideDown && st.vy > 300.f
+            && "Swing clicking YellowOrb must NOT flip gravity before firing the orb!");
+    }
+
+    // 4. Full Amethyst (id=119550490) 0%-4% opening (Spider -> RedPad -> PortalUFO+PinkOrb+0.5x
+    //    -> tight 345/375 spike tunnel -> PinkOrb 391 -> Mini/InvGrav -> GreenOrb 615 -> X=820):
+    //    Must pass cleanly at 240Hz BOTH with clean memory AND with poisoned blind-sweep memory!
+    {
+        auto addSolid = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Solid, cx, cy, 30.f * s, 30.f * s));
+        };
+        auto addOrb = [&](std::vector<WorldObject>& w, int id, ObjectKind k, float cx, float cy, float s = 1.f) {
+            w.push_back(makeBox(id, k, cx, cy, 36.f * s, 36.f * s));
+        };
+        auto addPortal = [&](std::vector<WorldObject>& w, int& uid, ObjectKind k, float cx, float cy, float bw, float bh, float sx = 1.f, float sy = 1.f) {
+            w.push_back(makeBox(uid++, k, cx, cy, bw * sx, bh * sy));
+        };
+        auto addSpike8 = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, bool flipY = false, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (flipY ? 3.f * s : -3.f * s), 6.f * s, 12.f * s));
+        };
+        auto addSpike103 = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, bool flipY = false, float s = 1.f) {
+            w.push_back(makeBox(uid++, ObjectKind::Hazard, cx, cy + (flipY ? 1.5f * s : -1.5f * s), 6.f * s, 6.f * s));
+        };
+        auto addSaw = [&](std::vector<WorldObject>& w, int& uid, float cx, float cy, float r) {
+            WorldObject o = makeBox(uid++, ObjectKind::Hazard, cx, cy, r * 2.f, r * 2.f);
+            o.isCircle = true;
+            w.push_back(o);
+        };
+
+        int uid = 9960;
+        std::vector<WorldObject> w;
+        for (float x : { 15.f, 45.f, 75.f, 105.f }) addSolid(w, uid, x, 135.f);
+        w.push_back(makeBox(uid++, ObjectKind::RedPad, 165.f, 89.5f, 28.f, 6.f));
+        addPortal(w, uid, ObjectKind::PortalUFO, 299.f, 225.f, 30.f, 90.f, 0.75f, 0.75f);
+        addOrb(w, 192, ObjectKind::PinkOrb, 299.f, 225.f, 0.75f);
+        addPortal(w, uid, ObjectKind::PortalSpeedSlow, 299.f, 225.f, 30.f, 85.f, 1.f, 1.f);
+        addSpike103(w, uid, 316.5f, 283.5f, true);
+        addSolid(w, uid, 330.f, 322.5f, 2.f);
+        addSpike8(w, uid, 345.f, 200.f, false);
+        addSpike8(w, uid, 345.f, 247.5f, true);
+        addSolid(w, uid, 360.f, 155.f, 2.f);
+        addSolid(w, uid, 360.f, 292.5f, 2.f);
+        addSpike103(w, uid, 373.5f, 194.f, false);
+        addSpike8(w, uid, 375.f, 247.5f, true);
+        addSolid(w, uid, 390.f, 125.f, 2.f);
+        addOrb(w, uid++, ObjectKind::PinkOrb, 391.f, 217.f, 0.5f);
+        addSpike103(w, uid, 403.5f, 164.f, false);
+        addSaw(w, uid, 419.f, 285.f, 13.f);
+        addPortal(w, uid, ObjectKind::PortalMini, 431.f, 229.f, 30.f, 90.f, 0.25f, 0.25f);
+        addPortal(w, uid, ObjectKind::PortalSpeedNormal, 435.f, 223.f, 40.f, 85.f, 0.5f, 0.5f);
+        addPortal(w, uid, ObjectKind::PortalGravityInverse, 435.f, 229.f, 30.f, 90.f, 0.5f, 0.5f);
+        addSpike8(w, uid, 465.f, 165.f, false);
+        addSaw(w, uid, 465.f, 315.f, 23.f);
+        addSolid(w, uid, 480.f, 120.f, 2.f);
+        addPortal(w, uid, ObjectKind::PortalRegular, 491.f, 201.f, 30.f, 90.f, 0.25f, 0.25f);
+        addPortal(w, uid, ObjectKind::PortalGravityNormal, 493.9f, 201.f, 30.f, 90.f, 0.5f, 0.5f);
+        addSpike8(w, uid, 495.f, 165.f, false);
+        addSpike8(w, uid, 525.f, 261.f, true);
+        addSolid(w, uid, 540.f, 306.f, 2.f);
+        addSpike103(w, uid, 555.f, 267.f, true);
+        addSpike8(w, uid, 567.f, 209.f, false);
+        addSaw(w, uid, 573.f, 151.f, 36.f);
+        addSpike8(w, uid, 593.f, 199.f, false);
+        addPortal(w, uid, ObjectKind::PortalSpeedSlow, 615.f, 225.f, 40.f, 85.f, 1.f, 1.f);
+        addOrb(w, uid++, ObjectKind::GreenOrb, 615.f, 225.f, 1.f);
+        addSpike103(w, uid, 616.5f, 267.f, true);
+        addSolid(w, uid, 630.f, 306.f, 2.f);
+        addSpike8(w, uid, 645.f, 229.f, true);
+        addPortal(w, uid, ObjectKind::PortalMini, 653.f, 181.f, 30.f, 90.f, 0.5f, 0.5f);
+        addSolid(w, uid, 658.f, 274.f, 2.f);
+        addPortal(w, uid, ObjectKind::PortalSpeedNormal, 661.f, 179.f, 40.f, 85.f, 1.f, 1.f);
+        addPortal(w, uid, ObjectKind::PortalGravityNormal, 661.f, 181.f, 30.f, 90.f, 0.75f, 0.75f);
+        addSpike103(w, uid, 675.f, 231.f, true);
+        addPortal(w, uid, ObjectKind::PortalRegular, 701.f, 211.f, 30.f, 90.f, 0.3f, 0.3f);
+        addSpike8(w, uid, 705.f, 179.f, false);
+        addPortal(w, uid, ObjectKind::PortalGravityInverse, 705.f, 211.f, 30.f, 90.f, 0.5f, 0.5f);
+        addSolid(w, uid, 720.f, 134.f, 2.f);
+        addSpike103(w, uid, 735.f, 171.f, false);
+        w.push_back(makeBox(uid++, ObjectKind::Hazard, 735.f, 253.f, 14.4f, 7.2f));
+        addSaw(w, uid, 735.f, 285.f, 33.f);
+        addSpike8(w, uid, 779.f, 213.f, true, 1.2f);
+        addSolid(w, uid, 810.f, 122.f, 2.f);
+        addSpike8(w, uid, 825.f, 223.f, true);
+        addSpike103(w, uid, 828.f, 164.f, false, 1.3f);
+        addSpike8(w, uid, 855.f, 223.f, true);
+        addSolid(w, uid, 855.f, 283.f, 3.f);
+
+        for (bool poisonedMem : { false, true }) {
+            LevelMemory mem;
+            if (poisonedMem) {
+                bool ok = mem.deserializeJson(
+                    R"({"format":"gd-autopilot-mem-v4","danger":[[337.887,236.238,22,12,0],[357.018,103.5,22,10,0],[307.538,271.621,22,12,0],[296.001,346.5,22,2,0],[327.342,200.712,22,12,0],[352.458,226.883,22,2,0]],"safe":[],"traps":[[192,3,299.0,225.0]]})"
+                );
+                assert(ok && "LevelMemory must deserialize Amethyst v4 danger+trap snapshot!");
+            }
+
+            SimState s{};
+            s.x = 0.f; s.y = 103.5f; s.mode = PlayerMode::Spider; s.onGround = true;
+            s.hasCeiling = true; s.floorY = 90.f; s.ceilingY = 360.f;
+            s.playerSpeed = 0.9f; s.speedMultiplier = 5.77000189f;
+
+            LivePlanner planner;
+            BotConfig cfg{};
+            cfg.lookaheadSeconds = 1.55f;
+            cfg.beamWidth = 32;
+            cfg.replanIntervalTicks = 2;
+
+            ActivatedSet act{};
+            PlanResult lp{};
+            int tsr = 0, psf = 0;
+            bool prevG = s.onGround, prevUD = s.upsideDown, prevMini = s.mini;
+            PlayerMode prevM = s.mode;
+
+            for (int tick = 0; tick < 240 * 5 && s.alive && s.x < 820.f; ++tick) {
+                int frame = tick * 2;
+                bool st = (s.onGround != prevG) || (s.mode != prevM)
+                    || (s.upsideDown != prevUD) || (s.mini != prevMini);
+                bool fpU = !lp.survivedHorizon || lp.fallDoomed || lp.minClearance < 4.5f;
+                bool fpC = (lp.precision240Hz || lp.minClearance < 8.f) && (tsr >= 2);
+                int eff = fpU ? 1 : cfg.replanIntervalTicks;
+                if (tsr == 0 || st || fpU || fpC || tsr >= eff) {
+                    std::vector<WorldObject> nb;
+                    float dist = std::max(320.f, PhysicsSim::horizontalSpeed(s) * (cfg.lookaheadSeconds + 0.18f));
+                    for (auto o : w) {
+                        if (o.hitbox.maxX < s.x - 150.f || o.hitbox.minX > s.x + dist) continue;
+                        if (act.contains(o.uniqueId)) o.alreadyActivated = true;
+                        nb.push_back(o);
+                    }
+                    MemorySlice ms{};
+                    mem.queryWindow(s.x - 120.f, s.x + dist + 120.f, ms);
+                    lp = planner.plan(s, nb, {}, cfg, nullptr, ms.empty() ? nullptr : &ms);
+                    psf = frame;
+                    tsr = 0;
+                }
+                int su = std::max(1, lp.stepProgressUnits);
+                size_t idx = static_cast<size_t>(std::max(0, (frame - psf) / su));
+                bool hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+                if (idx + 1 < lp.actionSchedule.size() && lp.actionSchedule[idx + 1] != hold) {
+                    tsr = std::max(tsr, eff - 1);
+                }
+                ++tsr;
+                prevG = s.onGround; prevUD = s.upsideDown; prevMini = s.mini; prevM = s.mode;
+                PhysicsSim::step(s, hold, 1.f / 240.f, w, act, 0.f);
+            }
+
+            assert(s.alive && s.x >= 820.f && act.contains(192)
+                && "AI must clear Amethyst 0%-4% opening (RedPad -> PortalUFO+PinkOrb -> 345/375 tunnel -> GreenOrb -> X=820)!");
+        }
+    }
+
+    std::cout << "[PASS] testAmethystOpeningAndUfoOrbPhysicsV212\n";
+}
+
 } // namespace
 
 int main() {
@@ -3281,6 +3502,7 @@ int main() {
     testSilentClubstepDualAndExact240IntegralV29();
     testCrazy3AsymmetricDualDashAndStopBlockV210();
     testPreMoveDashOrbAndCrazy3EntryV211();
-    std::cout << "All GD AutoPilot v2.11.0 core tests passed!\n";
+    testAmethystOpeningAndUfoOrbPhysicsV212();
+    std::cout << "All GD AutoPilot v2.12.0 core tests passed!\n";
     return 0;
 }

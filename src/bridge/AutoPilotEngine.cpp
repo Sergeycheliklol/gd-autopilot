@@ -405,6 +405,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastSolverOverrideProgress = -10000;
 
     if (level) {
         m_levelId = level->m_levelID.value();
@@ -502,6 +503,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastSolverOverrideProgress = -10000;
 
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
@@ -625,6 +627,7 @@ void AutoPilotEngine::onLevelQuit() {
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastSolverOverrideProgress = -10000;
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
     m_prevTouchingOrbP1 = nullptr;
@@ -935,6 +938,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     if (solverOverride.has_value()) {
         desiredHoldP1 = *solverOverride;
+        m_lastSolverOverrideProgress = frame;
         m_ticksSinceReplan = 0; // Immediately replan on handoff back to Live AI
         m_statusNote = fmt::format("Solver: {}", m_solver.activeStrategyName());
     } else if (useLiveAI) {
@@ -1249,18 +1253,24 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     }
 
     // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.15s ago
-    // while NOT dashing (mid-dash deaths are release-timing errors, never trap orbs!).
+    // during genuine Live AI control (never during dashing or PracticeSolver blind sweeps,
+    // which click orbs at arbitrary wrong frames and smash into narrow tunnels!).
     // Otherwise auto-exonerate any falsely suspected trap orb near the death point!
     bool const diedWhileDashing = player->m_isDashing
         || (playLayer->m_gameState.m_isDualMode && playLayer->m_player2 && playLayer->m_player2->m_isDashing);
-    m_memory.recordDeath(deathPos.x, deathPos.y);
-    if (!diedWhileDashing && m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 72) {
-        m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
-    } else {
-        m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
+    bool const diedInSolverSweep = (m_lastSolverOverrideProgress >= 0)
+        && (deathFrame - m_lastSolverOverrideProgress <= 180);
+    if (!diedInSolverSweep) {
+        m_memory.recordDeath(deathPos.x, deathPos.y);
+        if (!diedWhileDashing && m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 72) {
+            m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
+        } else {
+            m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
+        }
     }
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastSolverOverrideProgress = -10000;
     m_lastClickedOrbX = 0.f;
     m_lastClickedOrbY = 0.f;
 

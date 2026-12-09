@@ -396,6 +396,7 @@ float LivePlanner::evaluateNode(
     if (memory && !memory->empty()) {
         if (node.pathCount > 0) {
             float maxBacktrackPenalty = 0.f;
+            float nonBacktrackDangerTotal = 0.f;
             for (auto const& dz : memory->dangerZones) {
                 float const r2 = dz.radius * dz.radius;
                 for (uint8_t i = 0; i < node.pathCount; ++i) {
@@ -411,13 +412,15 @@ float LivePlanner::evaluateNode(
                             float p = 4600.f + 350.f * static_cast<float>(std::min(dz.weight, 6));
                             if (p > maxBacktrackPenalty) maxBacktrackPenalty = p;
                         } else {
-                            score -= 180.f * static_cast<float>(std::min(dz.weight, 8));
+                            nonBacktrackDangerTotal += 160.f * static_cast<float>(std::min(dz.weight, 6));
                         }
                         break;
                     }
                 }
             }
-            score -= maxBacktrackPenalty;
+            // Cap non-backtrack single-corridor danger stacking so repeated precision deaths in
+            // one narrow tunnel (e.g. Amethyst 0-2%) can NEVER outweigh genuine survival or route memory!
+            score -= maxBacktrackPenalty + std::min(nonBacktrackDangerTotal, 1200.f);
 
             float safeBonusTotal = 0.f;
             constexpr float kSafeWpRadius2 = 44.f * 44.f;
@@ -800,9 +803,13 @@ PlanResult LivePlanner::runBeamPass(
             } else if (allowDashRelease4) {
                 numActions = orbNear ? 5 : 4;
             } else if (allowTap4) {
-                numActions = (steps == 2 && parent.lastAction) ? 3 : 4;
+                if (!parent.lastAction) {
+                    numActions = (steps >= 3) ? 5 : 4;
+                } else {
+                    numActions = (steps == 2) ? 3 : 4;
+                }
             } else if (allowOrbChain) {
-                numActions = parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 5 : 4);
+                numActions = parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 6 : 4);
             } else if (allowGroundedDelayedTap) {
                 numActions = 5;
             } else if (allowTap) {
@@ -827,15 +834,26 @@ PlanResult LivePlanner::runBeamPass(
                     } else if (useExact4TickEdges) {
                         if (!parent.lastAction) {
                             // Exact 1-tick rising-edge matrix across 4 consecutive 240Hz/120Hz ticks:
-                            // 0: FFFF, 1: TTTT (tick 0), 2: FTTT (tick 1), 3: FFTT (tick 2), 4: FFFT (tick 3)
-                            // + 5: TFFF (crisp 1-tick tap/hop), + 6: TFTF (rapid orb+UFO / orb-chain double-tap!)
-                            if (actionIdx == 0)      input = false;
-                            else if (actionIdx == 1) input = true;
-                            else if (actionIdx == 2) input = (s >= 1);
-                            else if (actionIdx == 3) input = (s >= 2);
-                            else if (actionIdx == 4) input = (s >= 3);
-                            else if (actionIdx == 5) input = (s == 0);
-                            else                     input = (s == 0 || s == 2);
+                            // - For UFO/Swing (non-dashing): crisp 1-tick taps at every offset (TFFF, FTFF, FFTF, FFFT)
+                            //   so a tap never stays held and locks out the next orb/UFO tap, plus TTTT & TFTF!
+                            // - For Cube/Robot/Ball/Spider/Dash: FFFF, TTTT, FTTT, FFTT, FFFT, TFFF, TFTF!
+                            if (parentUfoOrSwing && !anyDashing) {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = (s == 0);
+                                else if (actionIdx == 2) input = (s == 1);
+                                else if (actionIdx == 3) input = (s == 2);
+                                else if (actionIdx == 4) input = (s == 3);
+                                else if (actionIdx == 5) input = true;
+                                else                     input = (s == 0 || s == 2);
+                            } else {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = true;
+                                else if (actionIdx == 2) input = (s >= 1);
+                                else if (actionIdx == 3) input = (s >= 2);
+                                else if (actionIdx == 4) input = (s >= 3);
+                                else if (actionIdx == 5) input = (s == 0);
+                                else                     input = (s == 0 || s == 2);
+                            }
                         } else {
                             // Exact 1-tick falling-edge matrix across 4 consecutive 240Hz ticks:
                             // 0: FFFF (cut tick 0), 1: TTTT, 2: TFFF (cut tick 1), 3: TTFF (cut tick 2),
@@ -848,8 +866,9 @@ PlanResult LivePlanner::runBeamPass(
                             else                     input = (s == 1);
                         }
                     } else if (allowTap4) {
-                        // Crisp UFO / Swing tap matrix: glide, immediate single-tap, delayed tap,
-                        // and rapid 3x-speed double-tap (T,F,T) without locking out next-segment taps!
+                        // Complete UFO / Swing tap matrix (ZERO step-2 blind spot!):
+                        // steps==2 (!held): 0: FF, 1: TF, 2: FT, 3: TT
+                        // steps>=3 (!held): 0: FFF, 1: TFF, 2: FTF, 3: FFT (step 2!), 4: TFT (double-tap!)
                         if (!parent.lastAction) {
                             if (steps == 2) {
                                 if (actionIdx == 0)      input = false;
@@ -860,6 +879,7 @@ PlanResult LivePlanner::runBeamPass(
                                 if (actionIdx == 0)      input = false;
                                 else if (actionIdx == 1) input = (s == 0);
                                 else if (actionIdx == 2) input = (s == 1);
+                                else if (actionIdx == 3) input = (s == 2);
                                 else                     input = (s == 0 || s == 2);
                             }
                         } else {
@@ -890,14 +910,22 @@ PlanResult LivePlanner::runBeamPass(
                         else if (actionIdx == 3) input = (s <= 1);
                         else                     input = (s == 1);
                     } else if (allowOrbChain) {
-                        // Dedicated orb-chain action matrix: handles tight jump->orb and orb->orb
-                        // timings (Deadlocked 3%!) including rapid release-and-reclick and double-tap!
+                        // Complete orb-chain action matrix (ZERO step-2 blind spot!):
+                        // steps>=3 (!held): 0: FFF, 1: TTT, 2: TFF, 3: FTF, 4: FFT, 5: TFT
                         if (!parent.lastAction) {
-                            if (actionIdx == 0)      input = false;
-                            else if (actionIdx == 1) input = true;
-                            else if (actionIdx == 2) input = (s == 0);
-                            else if (actionIdx == 3) input = (s == 1);
-                            else                     input = (s == 0 || s == 2);
+                            if (steps == 2) {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = true;
+                                else if (actionIdx == 2) input = (s == 0);
+                                else                     input = (s == 1);
+                            } else {
+                                if (actionIdx == 0)      input = false;
+                                else if (actionIdx == 1) input = true;
+                                else if (actionIdx == 2) input = (s == 0);
+                                else if (actionIdx == 3) input = (s == 1);
+                                else if (actionIdx == 4) input = (s == 2);
+                                else                     input = (s == 0 || s == 2);
+                            }
                         } else {
                             if (actionIdx == 0)      input = false;
                             else if (actionIdx == 1) input = true;
@@ -1053,7 +1081,7 @@ PlanResult LivePlanner::runBeamPass(
                 } else {
                     if (!child.firstAction
                         && (!hasBestWaitDead
-                            || (std::abs(child.score - bestWaitDead.score) > 3500.f
+                            || (std::abs(child.score - bestWaitDead.score) > 4200.f
                                 ? (child.score > bestWaitDead.score)
                                 : ((std::abs(child.survivedSec - bestWaitDead.survivedSec) > 0.04f)
                                     ? (child.survivedSec > bestWaitDead.survivedSec)
@@ -1273,8 +1301,8 @@ PlanResult LivePlanner::runBeamPass(
             m_deadBest.begin(), m_deadBest.end(),
             [](BeamNode const& a, BeamNode const& b) {
                 // Prioritize clearly longer survival when all branches die, while letting
-                // strong LevelMemory dead-end penalties override near-equal survival times.
-                if (std::abs(a.score - b.score) > 3500.f) {
+                // strong LevelMemory backtrack dead-end penalties (>= 4600) override near-equal survival.
+                if (std::abs(a.score - b.score) > 4200.f) {
                     return a.score < b.score;
                 }
                 if (std::abs(a.survivedSec - b.survivedSec) > 0.04f) {
@@ -1295,7 +1323,7 @@ PlanResult LivePlanner::runBeamPass(
             && hasBestWaitDead
             && bestWaitDead.survivedSec >= 0.22f
             && (bestWaitDead.survivedSec >= chosen->survivedSec - 0.055f)
-            && (chosen->score - bestWaitDead.score <= 3500.f);
+            && (chosen->score - bestWaitDead.score <= 4200.f);
         if (groundedWaitSafe) {
             chosen = &bestWaitDead;
         }
