@@ -51,7 +51,7 @@ int computeReplanIntervalTicks(
 
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
-    bool const isBall = (state.mode == PlayerMode::Ball);
+    bool const isBallOrSpider = (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider);
     bool const isUfoOrSwing = (state.mode == PlayerMode::UFO || state.mode == PlayerMode::Swing);
     bool const isRobotBoost = (state.mode == PlayerMode::Robot) && state.robotBoosting;
 
@@ -64,13 +64,14 @@ int computeReplanIntervalTicks(
         return msToTicks(16.f * userScale);
     }
 
-    // Crisp ~25ms (40 Hz) cadence for tight clearance, Wave, moving triggers, tight Ball, or Robot boost.
+    // Crisp ~25ms (40 Hz) cadence for tight clearance, Wave, moving triggers, dashing, tight Ball/Spider, or Robot boost.
     bool const needsCrisp = plan.hasMovingObjects
         || plan.precision240Hz
+        || state.isDashing
         || (plan.minClearance < 8.f)
         || isWave
         || isRobotBoost
-        || (isBall && plan.minClearance < 12.f)
+        || (isBallOrSpider && plan.minClearance < 12.f)
         || ((isShip || isUfoOrSwing) && plan.minClearance < 14.f)
         || (hasRecentRetry && plan.minClearance < 16.f);
     if (needsCrisp) {
@@ -525,8 +526,14 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_prevMini = false;
     m_prevIsDashing = false;
     m_prevDualMode = false;
+    m_wasTwoPlayerDualActive = false;
     m_prevDualP2OnGround = true;
     m_prevDualP2IsDashing = false;
+    m_prevDualP2UpsideDown = false;
+    m_prevDualP2Mini = false;
+    m_prevDualP2Mode = PlayerMode::Cube;
+    m_prevPlayerSpeed = 0.9f;
+    m_prevDualP2Speed = 0.9f;
     m_prevPlayerMode = PlayerMode::Cube;
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
@@ -538,6 +545,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_prevUpsideDownP2 = false;
     m_prevMiniP2 = false;
     m_prevIsDashingP2 = false;
+    m_prevPlayerSpeedP2 = 0.9f;
     m_prevPlayerModeP2 = PlayerMode::Cube;
     m_prevTouchingOrbP2 = nullptr;
     m_prevTouchingOrbCountP2 = 0;
@@ -551,16 +559,21 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_planner.reset();
     m_plannerP2.reset();
     m_solver.reset();
+    m_solverP2.reset();
     m_scanner.clear();
     m_savedMacro.clear();
     m_memory.clear();
     m_runBreadcrumbs.clear();
     m_recentTrace.clear();
+    m_recentTraceP2.clear();
     m_seenUsedRingsP1.clear();
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastClickedOrbIdP2 = 0;
+    m_lastClickedOrbProgressP2 = -1;
     m_lastSolverOverrideProgress = -10000;
+    m_lastSolverOverrideProgressP2 = -10000;
 
     if (level) {
         m_levelId = level->m_levelID.value();
@@ -646,6 +659,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_lastConquerCheckProgress = 0;
     refreshConfiguredFps();
     m_recentTrace.clear();
+    m_recentTraceP2.clear();
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
     m_prevTouchingOrbP2 = nullptr;
@@ -653,7 +667,13 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_prevDualP2OnGround = true;
     m_prevIsDashing = false;
     m_prevDualP2IsDashing = false;
+    m_prevDualP2UpsideDown = false;
+    m_prevDualP2Mini = false;
+    m_prevDualP2Mode = PlayerMode::Cube;
+    m_prevPlayerSpeed = 0.9f;
+    m_prevDualP2Speed = 0.9f;
     m_prevIsDashingP2 = false;
+    m_prevPlayerSpeedP2 = 0.9f;
     m_botHoldingP1 = false;
     m_botHoldingP2 = false;
     m_planner.reset();
@@ -663,11 +683,15 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     ++m_planVersion;
     m_scanner.resetDynamicMotionTracking();
     m_prevDualMode = false;
+    m_wasTwoPlayerDualActive = false;
     m_seenUsedRingsP1.clear();
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastClickedOrbIdP2 = 0;
+    m_lastClickedOrbProgressP2 = -1;
     m_lastSolverOverrideProgress = -10000;
+    m_lastSolverOverrideProgressP2 = -10000;
 
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     m_currentProgress = frame;
@@ -743,6 +767,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
                 return pt.progress > frame;
             });
             m_solver.onRespawnAtCheckpoint(frame);
+            m_solverP2.onRespawnAtCheckpoint(frame);
         }
     } else {
         m_currentProgress = 0;
@@ -753,12 +778,14 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
         m_botUsedThisAttempt = m_config.enabled;
         m_runBreadcrumbs.clear();
         m_recentTrace.clear();
+        m_recentTraceP2.clear();
 
         if (m_config.mode == BotMode::Replay) {
             m_savedMacro.resetReplayCursor(0);
         } else {
             m_recordingMacro.startRecording(m_levelId, m_levelName);
             m_solver.onRespawnAtCheckpoint(0);
+            m_solverP2.onRespawnAtCheckpoint(0);
         }
     }
 }
@@ -804,9 +831,12 @@ void AutoPilotEngine::onLevelQuit() {
     m_planner.reset();
     m_plannerP2.reset();
     m_solver.reset();
+    m_solverP2.reset();
     m_memory.clear();
     m_runBreadcrumbs.clear();
     m_recentTrace.clear();
+    m_recentTraceP2.clear();
+    m_wasTwoPlayerDualActive = false;
     m_wasPaused = false;
     m_fpsRefreshFrameCounter = 0;
     m_substepInRenderFrame = 0;
@@ -816,7 +846,10 @@ void AutoPilotEngine::onLevelQuit() {
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastClickedOrbIdP2 = 0;
+    m_lastClickedOrbProgressP2 = -1;
     m_lastSolverOverrideProgress = -10000;
+    m_lastSolverOverrideProgressP2 = -10000;
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
     m_pendingUrgentReplan = false;
@@ -849,8 +882,18 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
             ? detectPlayerMode(playLayer->m_player1)
             : PlayerMode::Cube;
         m_solver.onCheckpointPlaced(frame, pos.x, pos.y, m_botHoldingP1, cpMode);
+
+        // Keep P2's checkpoint stack 1-to-1 aligned for 2-Player Asymmetric Duals (Duelo Maestro!).
+        bool const hasDualP2 = playLayer->m_gameState.m_isDualMode && playLayer->m_player2;
+        cocos2d::CCPoint pos2 = hasDualP2 ? playLayer->m_player2->getPosition() : pos;
+        PlayerMode const cpMode2 = hasDualP2 ? detectPlayerMode(playLayer->m_player2) : cpMode;
+        m_solverP2.onCheckpointPlaced(frame, pos2.x, pos2.y, m_botHoldingP2, cpMode2);
+
         if (m_solver.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0) {
             m_memory.recordSafePath(m_solver.lastSafeSegment());
+        }
+        if (hasDualP2 && (m_solverP2.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0)) {
+            m_memory.recordSafePath(m_solverP2.lastSafeSegment());
         }
         m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
     }
@@ -1050,10 +1093,46 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         && playLayer->m_isPracticeMode;
     bool useLiveAI = (m_config.mode == BotMode::Hybrid || m_config.mode == BotMode::LiveAI);
 
-    // Record breadcrumbs, recent causal trace (~1.0s), & track recently clicked orbs for persistent LevelMemory learning.
+    bool const isTwoPlayerDual = playLayer->m_gameState.m_isDualMode
+        && playLayer->m_player2
+        && !playLayer->m_player2->m_isDead
+        && playLayer->m_level
+        && playLayer->m_level->m_twoPlayerMode;
+    bool const isOnePlayerDual = playLayer->m_gameState.m_isDualMode
+        && playLayer->m_player2
+        && !playLayer->m_player2->m_isDead
+        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
+
+    // Cleanly wake up or release P2 when entering/exiting 2-Player Dual sections (Duelo Maestro!).
+    if (isTwoPlayerDual && !m_wasTwoPlayerDualActive) {
+        m_plannerP2.reset();
+        m_ticksSinceReplanP2 = 0;
+        m_pendingUrgentReplanP2 = true;
+        m_recentTraceP2.clear();
+        m_lastPlanP2 = PlanResult{};
+    } else if (!isTwoPlayerDual && m_wasTwoPlayerDualActive) {
+        applyButtonP2(playLayer, false, frame);
+        m_lastPlanP2 = PlanResult{};
+        m_recentTraceP2.clear();
+    }
+    m_wasTwoPlayerDualActive = isTwoPlayerDual;
+
+    // Extract P2 state once when Dual Mode is active (used for tracing, 2P planning, and checkpoint safety!).
+    SimState p2LiveState{};
+    bool const hasLiveDualP2 = (isOnePlayerDual || isTwoPlayerDual);
+    if (hasLiveDualP2) {
+        p2LiveState = LevelScanner::extractPlayerState(
+            playLayer, playLayer->m_player2, isTwoPlayerDual ? m_botHoldingP2 : m_botHoldingP1
+        );
+    }
+
+    // Record breadcrumbs, recent causal traces (~1.6s for BOTH P1 & P2!), & clicked orbs for LevelMemory learning.
     if (!isHalfTick) {
         if (usePracticeSolver) {
             m_solver.observePosition(p1State.x, p1State.y);
+            if (isTwoPlayerDual) {
+                m_solverP2.observePosition(p2LiveState.x, p2LiveState.y);
+            }
         }
         if (m_recentTrace.empty() || frame - m_recentTrace.back().progress >= 12) {
             if (m_recentTrace.size() >= 64) {
@@ -1068,10 +1147,26 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 p1State.upsideDown
             });
         }
+        if (hasLiveDualP2 && (m_recentTraceP2.empty() || frame - m_recentTraceP2.back().progress >= 12)) {
+            if (m_recentTraceP2.size() >= 64) {
+                m_recentTraceP2.erase(m_recentTraceP2.begin());
+            }
+            m_recentTraceP2.push_back(TraceSample{
+                p2LiveState.x,
+                p2LiveState.y,
+                frame,
+                isTwoPlayerDual ? m_botHoldingP2 : m_botHoldingP1,
+                p2LiveState.mode,
+                p2LiveState.upsideDown
+            });
+        }
         if ((useLiveAI || usePracticeSolver)
             && (m_memory.deathLessonCount() > 0 || m_memory.dangerZoneCount() > 0)
             && frame - m_lastConquerCheckProgress >= 48) {
             m_memory.recordConqueredRegion(m_recentTrace, p1State.x, p1State.goingLeft);
+            if (hasLiveDualP2 && !m_recentTraceP2.empty()) {
+                m_memory.recordConqueredRegion(m_recentTraceP2, p2LiveState.x, p2LiveState.goingLeft);
+            }
             m_lastConquerCheckProgress = frame;
         }
         if (m_runBreadcrumbs.size() < 2048) {
@@ -1088,9 +1183,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         }
     }
 
-    // Track EACH newly activated orb ONCE on its first activation tick (never ping-ponging
-    // between P1 and P2 in Dual Mode or across multiple held orbs in m_usedRings!).
-    auto inspectUsedRings = [&](PlayerObject* p, std::unordered_set<int>& seen) {
+    // Track EACH newly activated orb ONCE per player so trap-orb learning works in Solo, 1P Dual, AND 2P Dual!
+    auto inspectUsedRings = [&](PlayerObject* p, std::unordered_set<int>& seen,
+                                int& outId, int& outProg, float& outX, float& outY) {
         if (!p) return;
         if (p->m_usedRings.empty()) {
             if (!seen.empty()) seen.clear();
@@ -1099,27 +1194,30 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         cocos2d::CCPoint pPos = p->getPosition();
         for (int ringId : p->m_usedRings) {
             if (ringId != 0 && seen.insert(ringId).second) {
-                m_lastClickedOrbId = ringId;
-                m_lastClickedOrbProgress = frame;
-                m_lastClickedOrbX = pPos.x;
-                m_lastClickedOrbY = pPos.y;
+                outId = ringId;
+                outProg = frame;
+                outX = pPos.x;
+                outY = pPos.y;
             }
         }
     };
-    inspectUsedRings(playLayer->m_player1, m_seenUsedRingsP1);
-    if (playLayer->m_gameState.m_isDualMode && playLayer->m_player2
-        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode)) {
-        inspectUsedRings(playLayer->m_player2, m_seenUsedRingsP2);
+    inspectUsedRings(playLayer->m_player1, m_seenUsedRingsP1,
+                     m_lastClickedOrbId, m_lastClickedOrbProgress, m_lastClickedOrbX, m_lastClickedOrbY);
+    if (isOnePlayerDual) {
+        inspectUsedRings(playLayer->m_player2, m_seenUsedRingsP2,
+                         m_lastClickedOrbId, m_lastClickedOrbProgress, m_lastClickedOrbX, m_lastClickedOrbY);
+    } else if (isTwoPlayerDual) {
+        inspectUsedRings(playLayer->m_player2, m_seenUsedRingsP2,
+                         m_lastClickedOrbIdP2, m_lastClickedOrbProgressP2, m_lastClickedOrbXP2, m_lastClickedOrbYP2);
     }
     if (m_lastClickedOrbId != 0 && frame - m_lastClickedOrbProgress >= 140) {
-        // Survived >= 0.29s cleanly past the orb: immediately exonerate it from trap suspicion!
         m_memory.recordOrbSucceeded(m_lastClickedOrbId);
         m_lastClickedOrbId = 0;
     }
-
-    bool const isOnePlayerDual = playLayer->m_gameState.m_isDualMode
-        && playLayer->m_player2
-        && !(playLayer->m_level && playLayer->m_level->m_twoPlayerMode);
+    if (m_lastClickedOrbIdP2 != 0 && frame - m_lastClickedOrbProgressP2 >= 140) {
+        m_memory.recordOrbSucceeded(m_lastClickedOrbIdP2);
+        m_lastClickedOrbIdP2 = 0;
+    }
 
     // Edge-triggered orb detection: triggers an instant crisp replan when entering a NEW orb,
     // without spamming 240 replans/sec while coasting through a 40-orb wall (Silent Clubstep 2%!).
@@ -1137,9 +1235,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
     bool enteredNewOrbDualP2 = false;
     bool dualP2OnGroundNow = m_prevDualP2OnGround;
     bool dualP2IsDashingNow = m_prevDualP2IsDashing;
+    bool dualP2UpsideDownNow = m_prevDualP2UpsideDown;
+    bool dualP2MiniNow = m_prevDualP2Mini;
+    PlayerMode dualP2ModeNow = m_prevDualP2Mode;
+    float dualP2SpeedNow = m_prevDualP2Speed;
     if (isOnePlayerDual) {
-        dualP2OnGroundNow = playLayer->m_player2->m_isOnGround;
-        dualP2IsDashingNow = playLayer->m_player2->m_isDashing;
+        dualP2OnGroundNow = p2LiveState.onGround;
+        dualP2IsDashingNow = p2LiveState.isDashing;
+        dualP2UpsideDownNow = p2LiveState.upsideDown;
+        dualP2MiniNow = p2LiveState.mini;
+        dualP2ModeNow = p2LiveState.mode;
+        dualP2SpeedNow = p2LiveState.playerSpeed;
         orbCountDualP2 = playLayer->m_player2->m_touchingRings
             ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
             : 0;
@@ -1181,9 +1287,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             || (p1State.upsideDown != m_prevUpsideDown)
             || (p1State.mini != m_prevMini)
             || (p1State.isDashing != m_prevIsDashing)
+            || (std::abs(p1State.playerSpeed - m_prevPlayerSpeed) > 0.02f)
             || (isOnePlayerDual != m_prevDualMode)
-            || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround))
-            || (isOnePlayerDual && (dualP2IsDashingNow != m_prevDualP2IsDashing));
+            || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround
+                || dualP2IsDashingNow != m_prevDualP2IsDashing
+                || dualP2ModeNow != m_prevDualP2Mode
+                || dualP2UpsideDownNow != m_prevDualP2UpsideDown
+                || dualP2MiniNow != m_prevDualP2Mini
+                || std::abs(dualP2SpeedNow - m_prevDualP2Speed) > 0.02f));
 
         float const curStepUnitsF = std::max(1.f, m_lastPlan.stepProgressUnitsF);
         size_t const curSchedIdx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgress) / curStepUnitsF));
@@ -1249,6 +1360,23 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
 
                 m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch, false, frame);
+                // In 2-Player Asymmetric Dual (Duelo Maestro!), a Speed Portal placed ONLY in P2's lane
+                // globally changes P1's speed when P2 hits it — project any partner-hit speed portal to P1!
+                if (isTwoPlayerDual && !m_lastPlanP2.bestPath.empty()) {
+                    for (auto& obj : m_nearbyScratch) {
+                        if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
+                            && !obj.alreadyActivated) {
+                            for (auto const& pt : m_lastPlanP2.bestPath) {
+                                if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
+                                    && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
+                                    obj.hitbox.minY = std::min(obj.hitbox.minY, p1State.y - 450.f);
+                                    obj.hitbox.maxY = std::max(obj.hitbox.maxY, p1State.y + 450.f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 m_lastPlan = m_planner.plan(
                     p1State,
                     m_nearbyScratch,
@@ -1277,7 +1405,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 || p1State.mode == PlayerMode::Wave
                 || p1State.mode == PlayerMode::Swing);
             int const minEdgeTicks = std::max(1, static_cast<int>(std::lround(0.020f * activeFps)));
-            if (!continuousFlight
+            if ((!continuousFlight || p1State.isDashing)
                 && m_ticksSinceReplan >= minEdgeTicks
                 && schedIdx + 1 < m_lastPlan.actionSchedule.size()
                 && m_lastPlan.actionSchedule[schedIdx + 1] != desiredHoldP1) {
@@ -1289,7 +1417,9 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
 
         ++m_ticksSinceReplan;
         int const dispFps = static_cast<int>(std::lround(m_lastPlan.plannedFps > 1.f ? m_lastPlan.plannedFps : activeFps));
-        if (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0) {
+        if (m_lastPlan.appliedMemoryLesson && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed) {
+            m_statusNote = fmt::format("AI {}Hz [Learned L:{}] ({:.1f}u)", dispFps, m_memory.deathLessonCount(), std::min(m_lastPlan.minClearance, 99.f));
+        } else if (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0) {
             m_statusNote = fmt::format(
                 "AI {}Hz retry #{} ({:.1f}u)",
                 dispFps,
@@ -1315,9 +1445,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         m_prevUpsideDown = p1State.upsideDown;
         m_prevMini = p1State.mini;
         m_prevIsDashing = p1State.isDashing;
+        m_prevPlayerSpeed = p1State.playerSpeed;
         m_prevDualMode = isOnePlayerDual;
         m_prevDualP2OnGround = dualP2OnGroundNow;
         m_prevDualP2IsDashing = dualP2IsDashingNow;
+        m_prevDualP2Mode = dualP2ModeNow;
+        m_prevDualP2UpsideDown = dualP2UpsideDownNow;
+        m_prevDualP2Mini = dualP2MiniNow;
+        m_prevDualP2Speed = dualP2SpeedNow;
         m_prevPlayerMode = p1State.mode;
         m_prevTouchingOrbP1 = firstOrbP1;
         m_prevTouchingOrbCountP1 = orbCountP1;
@@ -1341,101 +1476,136 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         m_lastAnchorProgress = frame;
     }
 
-    // Handle 2-player Dual Mode independently, synchronized with the player's game FPS!
-    if (playLayer->m_gameState.m_isDualMode
-        && playLayer->m_player2
-        && !playLayer->m_player2->m_isDead
-        && playLayer->m_level
-        && playLayer->m_level->m_twoPlayerMode
-        && useLiveAI) {
+    // Handle 2-Player Asymmetric Dual Mode (Duelo Maestro!) with independent Live AI + dedicated P2 PracticeSolver!
+    int orbCount2PLive = 0;
+    if (isTwoPlayerDual && (useLiveAI || usePracticeSolver)) {
         cocos2d::CCPoint const prePosP2 = playLayer->m_player2->getPosition();
         double const preYVelP2 = playLayer->m_player2->m_yVelocity;
+        orbCount2PLive = playLayer->m_player2->m_touchingRings
+            ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
+            : 0;
         if (!holdWithinRenderFrame) {
-            SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
-            bool const stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
-                || (p2State.mode != m_prevPlayerModeP2)
-                || (p2State.upsideDown != m_prevUpsideDownP2)
-                || (p2State.mini != m_prevMiniP2)
-                || (p2State.isDashing != m_prevIsDashingP2);
-            int const orbCount2P = playLayer->m_player2->m_touchingRings
-                ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
-                : 0;
-            void* const firstOrb2P = (orbCount2P > 0)
+            SimState const& p2State = p2LiveState;
+            std::optional<bool> solverOverrideP2;
+            if (usePracticeSolver) {
+                solverOverrideP2 = m_solverP2.decideInput(frame);
+            }
+
+            void* const firstOrb2P = (orbCount2PLive > 0)
                 ? static_cast<void*>(playLayer->m_player2->m_touchingRings->objectAtIndex(0))
                 : nullptr;
-            bool const enteredNewOrbP2 = (orbCount2P > 0)
-                && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2P != m_prevTouchingOrbCountP2);
+            bool const enteredNewOrbP2 = (orbCount2PLive > 0)
+                && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2PLive != m_prevTouchingOrbCountP2);
 
-            float const curStepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
-            size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / curStepUnitsP2F));
-            bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
-                && !m_lastPlanP2.fallDoomed
-                && !m_lastPlanP2.actionSchedule.empty()
-                && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
-            bool const schedLowP2 = m_lastPlanP2.actionSchedule.empty()
-                || (curSchedIdxP2 + 4 >= m_lastPlanP2.actionSchedule.size());
-
-            int const effIntervalP2 = computeReplanIntervalTicks(
-                p2State, m_lastPlanP2, hasValidSchedP2, activeFps, m_config.replanIntervalTicks, false
-            );
-            bool const urgentEventP2 = stateTransitionP2 || enteredNewOrbP2 || schedLowP2 || m_pendingUrgentReplanP2;
-            bool const wantReplanP2 = (m_ticksSinceReplanP2 == 0)
-                || urgentEventP2
-                || (m_ticksSinceReplanP2 >= effIntervalP2);
-            bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0);
-            if (!withinBudgetP2 && urgentEventP2) {
-                m_pendingUrgentReplanP2 = true;
-            }
-
-            if (withinBudgetP2 && wantReplanP2) {
-                float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
-                    ? std::min(m_config.lookaheadSeconds, 0.90f)
-                    : m_config.lookaheadSeconds;
-                float const scanSpeedP2 = std::max(PhysicsSim::horizontalSpeed(p2State), 420.f);
-                float lookaheadDistP2 = std::max(
-                    420.f,
-                    scanSpeedP2 * (effLookSecP2 + 0.18f)
-                );
-                m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
-                float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
-                float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
-                m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
-                MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
-                m_lastPlanP2 = m_plannerP2.plan(
-                    p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr
-                );
-                ++m_replansThisRenderFrameP2;
-                m_planStartProgressP2 = frame;
+            bool desiredHoldP2 = m_botHoldingP2;
+            if (solverOverrideP2.has_value()) {
+                desiredHoldP2 = *solverOverrideP2;
+                m_lastSolverOverrideProgressP2 = frame;
                 m_ticksSinceReplanP2 = 0;
                 m_pendingUrgentReplanP2 = false;
+                if (!solverOverride.has_value()) {
+                    m_statusNote = fmt::format("P2 Solver: {}", m_solverP2.activeStrategyName());
+                }
+            } else if (useLiveAI) {
+                bool const stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
+                    || (p2State.mode != m_prevPlayerModeP2)
+                    || (p2State.upsideDown != m_prevUpsideDownP2)
+                    || (p2State.mini != m_prevMiniP2)
+                    || (p2State.isDashing != m_prevIsDashingP2)
+                    || (std::abs(p2State.playerSpeed - m_prevPlayerSpeedP2) > 0.02f);
+
+                float const curStepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
+                size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / curStepUnitsP2F));
+                bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
+                    && !m_lastPlanP2.fallDoomed
+                    && !m_lastPlanP2.actionSchedule.empty()
+                    && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
+                bool const schedLowP2 = m_lastPlanP2.actionSchedule.empty()
+                    || (curSchedIdxP2 + 4 >= m_lastPlanP2.actionSchedule.size());
+
+                bool const hasRecentRetryP2 = usePracticeSolver && (m_solverP2.stats().currentCheckpointAttempts > 0);
+                int const effIntervalP2 = computeReplanIntervalTicks(
+                    p2State, m_lastPlanP2, hasValidSchedP2, activeFps, m_config.replanIntervalTicks, hasRecentRetryP2
+                );
+                bool const urgentEventP2 = stateTransitionP2 || enteredNewOrbP2 || schedLowP2 || m_pendingUrgentReplanP2;
+                bool const wantReplanP2 = (m_ticksSinceReplanP2 == 0)
+                    || urgentEventP2
+                    || (m_ticksSinceReplanP2 >= effIntervalP2);
+                bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0);
+                if (!withinBudgetP2 && urgentEventP2) {
+                    m_pendingUrgentReplanP2 = true;
+                }
+
+                if (withinBudgetP2 && wantReplanP2) {
+                    float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
+                        ? std::min(m_config.lookaheadSeconds, 0.90f)
+                        : m_config.lookaheadSeconds;
+                    float const scanSpeedP2 = std::max(PhysicsSim::horizontalSpeed(p2State), 420.f);
+                    float lookaheadDistP2 = std::max(
+                        420.f,
+                        scanSpeedP2 * (effLookSecP2 + 0.18f)
+                    );
+                    m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
+                    // Project any Speed Portal that P1's planned trajectory hits so P2 anticipates global speed changes!
+                    if (!m_lastPlan.bestPath.empty()) {
+                        for (auto& obj : m_nearbyScratch) {
+                            if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
+                                && !obj.alreadyActivatedP2) {
+                                for (auto const& pt : m_lastPlan.bestPath) {
+                                    if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
+                                        && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
+                                        obj.hitbox.minY = std::min(obj.hitbox.minY, p2State.y - 450.f);
+                                        obj.hitbox.maxY = std::max(obj.hitbox.maxY, p2State.y + 450.f);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
+                    float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
+                    m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
+                    MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+                    m_lastPlanP2 = m_plannerP2.plan(
+                        p2State, m_nearbyScratch, m_solverP2.deathZones(), m_config, nullptr, p2MemPtr
+                    );
+                    ++m_planVersion;
+                    ++m_replansThisRenderFrameP2;
+                    m_planStartProgressP2 = frame;
+                    m_ticksSinceReplanP2 = 0;
+                    m_pendingUrgentReplanP2 = false;
+                }
+
+                float const stepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
+                size_t schedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / stepUnitsP2F));
+                if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
+                    desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
+                    bool const contFlightP2 = (p2State.mode == PlayerMode::Ship
+                        || p2State.mode == PlayerMode::Wave
+                        || p2State.mode == PlayerMode::Swing);
+                    int const minEdgeTicksP2 = std::max(1, static_cast<int>(std::lround(0.020f * activeFps)));
+                    if ((!contFlightP2 || p2State.isDashing)
+                        && m_ticksSinceReplanP2 >= minEdgeTicksP2
+                        && schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
+                        && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
+                        m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
+                    }
+                } else {
+                    desiredHoldP2 = m_lastPlanP2.holdButton;
+                }
+                ++m_ticksSinceReplanP2;
+            } else {
+                desiredHoldP2 = false;
             }
 
-            float const stepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
-            size_t schedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / stepUnitsP2F));
-            bool desiredHoldP2 = m_botHoldingP2;
-            if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
-                desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
-                bool const contFlightP2 = (p2State.mode == PlayerMode::Ship
-                    || p2State.mode == PlayerMode::Wave
-                    || p2State.mode == PlayerMode::Swing);
-                int const minEdgeTicksP2 = std::max(1, static_cast<int>(std::lround(0.020f * activeFps)));
-                if (!contFlightP2
-                    && m_ticksSinceReplanP2 >= minEdgeTicksP2
-                    && schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
-                    && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
-                    m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
-                }
-            } else {
-                desiredHoldP2 = m_lastPlanP2.holdButton;
-            }
-            ++m_ticksSinceReplanP2;
             m_prevOnGroundP2 = p2State.onGround;
             m_prevUpsideDownP2 = p2State.upsideDown;
             m_prevMiniP2 = p2State.mini;
             m_prevIsDashingP2 = p2State.isDashing;
+            m_prevPlayerSpeedP2 = p2State.playerSpeed;
             m_prevPlayerModeP2 = p2State.mode;
             m_prevTouchingOrbP2 = firstOrb2P;
-            m_prevTouchingOrbCountP2 = orbCount2P;
+            m_prevTouchingOrbCountP2 = orbCount2PLive;
             applyButtonP2(playLayer, desiredHoldP2, frame);
         }
         if (!isHalfTick && frame > 0 && frame - m_lastAnchorProgressP2 >= 120) {
@@ -1447,29 +1617,35 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
     if (usePracticeSolver || useLiveAI) {
         // Track applied inputs in BOTH Hybrid AND LiveAI so DeathZone::wasHolding is always accurate!
         m_solver.observeAppliedInput(frame, m_botHoldingP1);
+        if (isTwoPlayerDual) {
+            m_solverP2.observeAppliedInput(frame, m_botHoldingP2);
+        }
     }
 
     if (usePracticeSolver && !isHalfTick) {
-        // Place progress checkpoints when safely advancing and NOT inside an orb wall, mid-dash,
-        // mid-air on Dual P2 grounded mode, escaping into sky, or plunging into an unverified pit!
+        // Place progress checkpoints when BOTH players are safely advancing (including P2 in 2P Dual!).
         bool isSafeAir = p1State.mode == PlayerMode::Ship
             || p1State.mode == PlayerMode::Wave
             || p1State.mode == PlayerMode::UFO
             || p1State.mode == PlayerMode::Swing;
         bool escapingIntoSky = p1State.upsideDown && !p1State.hasCeiling && p1State.vy > 150.f;
         bool plungingUnbounded = !p1State.upsideDown && !p1State.hasCeiling && !p1State.onGround && p1State.vy < -280.f;
-        bool p2UnstableAir = false;
-        if (isOnePlayerDual && playLayer->m_player2) {
-            PlayerMode p2m = detectPlayerMode(playLayer->m_player2);
-            bool p2SafeAir = (p2m == PlayerMode::Ship || p2m == PlayerMode::Wave
-                || p2m == PlayerMode::UFO || p2m == PlayerMode::Swing);
-            p2UnstableAir = !playLayer->m_player2->m_isOnGround && !p2SafeAir;
+        bool p2Unsafe = false;
+        if (hasLiveDualP2) {
+            bool p2SafeAir = (p2LiveState.mode == PlayerMode::Ship || p2LiveState.mode == PlayerMode::Wave
+                || p2LiveState.mode == PlayerMode::UFO || p2LiveState.mode == PlayerMode::Swing);
+            bool p2UnstableAir = !p2LiveState.onGround && !p2SafeAir;
+            bool p2Sky = p2LiveState.upsideDown && !p2LiveState.hasCeiling && p2LiveState.vy > 150.f;
+            bool p2Pit = !p2LiveState.upsideDown && !p2LiveState.hasCeiling && !p2LiveState.onGround && p2LiveState.vy < -280.f;
+            bool p2PlanUnsafe = isTwoPlayerDual && useLiveAI
+                && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.fallDoomed || m_lastPlanP2.minClearance <= 1.35f);
+            p2Unsafe = p2LiveState.isDashing || p2UnstableAir || p2Sky || p2Pit || p2PlanUnsafe
+                || (isTwoPlayerDual && orbCount2PLive > 0);
         }
 
         bool isStable = !p1State.isDashing
-            && !(isOnePlayerDual && playLayer->m_player2 && playLayer->m_player2->m_isDashing)
             && !touchingOrbNow
-            && !p2UnstableAir
+            && !p2Unsafe
             && !escapingIntoSky
             && !plungingUnbounded
             && (!useLiveAI || (m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 1.35f))
@@ -1493,7 +1669,14 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     int deathFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     cocos2d::CCPoint deathPos = player->getPosition();
     PlayerMode const deathMode = detectPlayerMode(player);
-    bool const deathHolding = (player == playLayer->m_player2) ? m_botHoldingP2 : m_botHoldingP1;
+    bool const diedP2 = (playLayer->m_player2 && player == playLayer->m_player2);
+    bool const isTwoPlayerDual = playLayer->m_gameState.m_isDualMode
+        && playLayer->m_player2
+        && playLayer->m_level
+        && playLayer->m_level->m_twoPlayerMode;
+    bool const deathHolding = diedP2
+        ? (isTwoPlayerDual ? m_botHoldingP2 : m_botHoldingP1)
+        : m_botHoldingP1;
     bool const deathUpsideDown = player->m_isUpsideDown;
     releaseBotButtons(playLayer);
 
@@ -1502,35 +1685,54 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
-    // Feed persistent LevelMemory (BOTH Live AI AND Hybrid Mode!):
-    // record causal DeathLesson (death spot + upstream approach trace) & blame ONLY an orb clicked
-    // <= 0.15s ago during genuine Live AI control (never during dashing or PracticeSolver sweeps!).
+    // Feed persistent LevelMemory (BOTH Live AI AND Hybrid Mode!) using the DEAD player's own
+    // pre-death trace & clicked orb so 1P Dual AND 2P Dual (Duelo Maestro!) learn accurately!
     bool const diedWhileDashing = player->m_isDashing
         || (playLayer->m_gameState.m_isDualMode && playLayer->m_player2 && playLayer->m_player2->m_isDashing);
-    bool const diedInSolverSweep = (m_lastSolverOverrideProgress >= 0)
-        && (deathFrame - m_lastSolverOverrideProgress <= 180);
+    int const activeOverrideProg = (diedP2 && isTwoPlayerDual)
+        ? m_lastSolverOverrideProgressP2
+        : m_lastSolverOverrideProgress;
+    bool const diedInSolverSweep = (activeOverrideProg >= 0)
+        && (deathFrame - activeOverrideProg <= 180);
+    std::vector<TraceSample> const& deathTrace = (diedP2 && !m_recentTraceP2.empty())
+        ? m_recentTraceP2
+        : m_recentTrace;
+    int const lastOrbId = (diedP2 && isTwoPlayerDual) ? m_lastClickedOrbIdP2 : m_lastClickedOrbId;
+    int const lastOrbProg = (diedP2 && isTwoPlayerDual) ? m_lastClickedOrbProgressP2 : m_lastClickedOrbProgress;
+    float const lastOrbX = (diedP2 && isTwoPlayerDual) ? m_lastClickedOrbXP2 : m_lastClickedOrbX;
+    float const lastOrbY = (diedP2 && isTwoPlayerDual) ? m_lastClickedOrbYP2 : m_lastClickedOrbY;
+
     if (!diedInSolverSweep) {
         m_memory.recordDeathWithTrace(
-            deathPos.x, deathPos.y, deathMode, deathUpsideDown, deathHolding, m_recentTrace
+            deathPos.x, deathPos.y, deathMode, deathUpsideDown, deathHolding, deathTrace
         );
-        if (!diedWhileDashing && m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 72) {
-            m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
+        if (!diedWhileDashing && lastOrbId != 0 && deathFrame - lastOrbProg <= 72) {
+            m_memory.recordOrbLedToDeath(lastOrbId, lastOrbX, lastOrbY);
         } else {
             m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
         }
         ++m_deathsSinceMemorySave;
-        if (m_deathsSinceMemorySave >= 4) {
+        // Persist promptly (every death in Live AI, every 2 deaths in Hybrid) so lessons are never lost!
+        if (m_config.mode == BotMode::LiveAI || m_deathsSinceMemorySave >= 2) {
             (void)saveMemoryForCurrentLevel();
             m_deathsSinceMemorySave = 0;
         }
     }
     m_lastClickedOrbId = 0;
     m_lastClickedOrbProgress = -1;
+    m_lastClickedOrbIdP2 = 0;
+    m_lastClickedOrbProgressP2 = -1;
     m_lastSolverOverrideProgress = -10000;
+    m_lastSolverOverrideProgressP2 = -10000;
     m_lastClickedOrbX = 0.f;
     m_lastClickedOrbY = 0.f;
+    m_lastClickedOrbXP2 = 0.f;
+    m_lastClickedOrbYP2 = 0.f;
 
-    SolverAction action = m_solver.onPlayerDeath(
+    // Route P2 deaths in 2-Player Dual to m_solverP2 (mutates ONLY P2 while Live AI keeps flying P1!)
+    // and P1 deaths to m_solver (mutates ONLY P1 while Live AI keeps flying P2!).
+    PracticeSolver& targetSolver = (diedP2 && isTwoPlayerDual) ? m_solverP2 : m_solver;
+    SolverAction action = targetSolver.onPlayerDeath(
         deathFrame,
         deathPos.x,
         deathPos.y,
@@ -1539,12 +1741,10 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
     );
 
     if (action == SolverAction::BacktrackPopCheckpoint && playLayer->m_isPracticeMode) {
-        auto const& btInfo = m_solver.lastBacktrackInfo();
+        auto const& btInfo = targetSolver.lastBacktrackInfo();
         if (!btInfo.crossModeOrDistant) {
             m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
         } else {
-            // Distant or cross-mode death (e.g. Ship CP -> Ball timing death 800u ahead):
-            // avoid poisoning the earlier corridor with a massive fromBacktrack wall!
             m_memory.recordDeath(btInfo.doomedX, btInfo.doomedY);
         }
         (void)saveMemoryForCurrentLevel();
@@ -1552,7 +1752,7 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
         if (playLayer->m_checkpointArray && playLayer->m_checkpointArray->count() > 0) {
             playLayer->removeCheckpoint(false);
-            m_statusNote = fmt::format("Memorized dead-end (BT #{})", m_solver.stats().backtracks);
+            m_statusNote = fmt::format("Memorized dead-end (BT #{})", targetSolver.stats().backtracks);
         }
     }
 }
@@ -1606,7 +1806,9 @@ void AutoPilotEngine::startPracticeSolveNow() {
             pl->togglePracticeMode(true);
         }
         m_solver.reset();
+        m_solverP2.reset();
         m_lastAnchorProgress = 0;
+        m_lastAnchorProgressP2 = 0;
         m_recordingMacro.startRecording(m_levelId, m_levelName);
         pl->resetLevelFromStart();
         Notification::create("AutoPilot: Solving in Practice Mode!", NotificationIcon::Info, 2.0f)->show();
@@ -1639,9 +1841,12 @@ HudSnapshot AutoPilotEngine::hudSnapshot() const {
     snap.safeMode = m_config.safeMode;
     snap.isPlatformer = m_isPlatformer;
     snap.holdingP1 = m_botHoldingP1;
+    snap.holdingP2 = m_botHoldingP2;
+    snap.isTwoPlayerDual = m_wasTwoPlayerDualActive;
     snap.hasSavedMacro = m_savedMacro.hasCompletedMacro();
-    snap.usingMutatedTrial = m_solver.stats().usingMutatedTrial;
-    snap.survivedHorizon = m_lastPlan.survivedHorizon;
+    snap.usingMutatedTrial = m_solver.stats().usingMutatedTrial || m_solverP2.stats().usingMutatedTrial;
+    snap.survivedHorizon = m_lastPlan.survivedHorizon && (!m_wasTwoPlayerDualActive || m_lastPlanP2.survivedHorizon);
+    snap.appliedMemoryLesson = m_lastPlan.appliedMemoryLesson || (m_wasTwoPlayerDualActive && m_lastPlanP2.appliedMemoryLesson);
     snap.mode = m_config.mode;
     snap.playerMode = m_lastPlayerMode;
     snap.currentTick = m_currentProgress;
@@ -1650,6 +1855,8 @@ HudSnapshot AutoPilotEngine::hudSnapshot() const {
     snap.memoryNodes = memoryEntryCount();
     snap.deathLessons = m_memory.deathLessonCount();
     snap.solverStats = m_solver.stats();
+    snap.solverStats.totalAttempts += m_solverP2.stats().totalAttempts;
+    snap.solverStats.backtracks += m_solverP2.stats().backtracks;
     snap.statusNote = m_statusNote;
     return snap;
 }

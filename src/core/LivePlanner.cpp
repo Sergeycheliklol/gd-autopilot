@@ -181,6 +181,23 @@ inline bool isPortalKind(ObjectKind k) noexcept {
         || k == ObjectKind::PortalTeleport;
 }
 
+inline float distPointToSeg2(float px, float py, Vec2 a, Vec2 b) noexcept {
+    float const vx = b.x - a.x;
+    float const vy = b.y - a.y;
+    float const len2 = vx * vx + vy * vy;
+    if (len2 < 1e-4f) {
+        float const dx = px - a.x;
+        float const dy = py - a.y;
+        return dx * dx + dy * dy;
+    }
+    float const t = std::clamp(((px - a.x) * vx + (py - a.y) * vy) / len2, 0.f, 1.f);
+    float const cx = a.x + t * vx;
+    float const cy = a.y + t * vy;
+    float const dx = px - cx;
+    float const dy = py - cy;
+    return dx * dx + dy * dy;
+}
+
 } // namespace
 
 void LivePlanner::reset() noexcept {
@@ -212,23 +229,22 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
     SimState const& state = node.state;
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
-    bool const isBall = (state.mode == PlayerMode::Ball);
+    bool const isBallOrSpider = (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider);
     bool const isUFO = (state.mode == PlayerMode::UFO);
     bool const isSwing = (state.mode == PlayerMode::Swing);
     bool const isRobot = (state.mode == PlayerMode::Robot);
     float const yStep = finePrecision
-        ? (isWave ? 2.f : 3.f)
-        : (isWave ? 6.f : (isBall ? 8.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f))));
+        ? ((isWave || state.isDashing) ? 2.f : 3.f)
+        : (state.isDashing ? 4.f : (isWave ? 6.f : (isBallOrSpider ? 8.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f)))));
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
     // Use std::round for vy so vy == 0 sits centered in bucket 0 (prevents vy=-1 from trapping
     // accelerating Ship/UFO/Swing dives inside the same bucket as level flight!).
     // In 240Hz precision mode, 1 single 240Hz tick separates two jump parabolas by Δvy = g/240 = 11.6 u/s,
     // so vyStep = 10.f guarantees adjacent 240 FPS jump timings NEVER collide & evict each other at the apex!
-    // For Ball in Pass 1, vy starts at 181 u/s (145 mini) and changes 28 u/s per 60Hz tick, so
-    // vyStep = 42.f prevents adjacent Ball flip timings from merging & evicting each other!
+    // For Ball/Spider in Pass 1, vyStep = 42.f prevents adjacent flip/teleport timings from merging!
     float const vyStep = finePrecision
         ? (isShip ? 12.f : 10.f)
-        : (isShip ? 38.f : (isBall ? 42.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f))));
+        : (isShip ? 38.f : (isBallOrSpider ? 42.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f))));
     int vyBucket = isWave
         ? (state.holding ? 1 : 0)
         : static_cast<int>(std::round(state.vy / vyStep));
@@ -295,12 +311,13 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
 }
 
 float LivePlanner::evaluateNode(
-    BeamNode const& node,
+    BeamNode& node,
     float horizonSec,
     BandInfo const& band,
     std::span<DeathZone const> deathZones,
     MemorySlice const* memory
 ) noexcept {
+    node.lessonPenalty = 0.f;
     float score = 0.f;
     bool const isWave = (node.state.mode == PlayerMode::Wave)
         || (node.hasDual && node.dualState.mode == PlayerMode::Wave);
@@ -393,23 +410,26 @@ float LivePlanner::evaluateNode(
         }
     }
 
-    // 6. Escalating real-engine DeathZone avoidance:
-    //    Uses the actual planned action AT path[i] (not tick-0 firstAction!) so deaths further
-    //    ahead in the lookahead window penalize the exact matching button state at impact.
+    // 6. Escalating real-engine DeathZone avoidance (continuous segment-checked so 3x/4x speed
+    //    trajectories never step over a death zone between sampled path vertices!).
     if (!deathZones.empty() && node.pathCount > 0) {
         for (auto const& dz : deathZones) {
-            float const r = (dz.weight >= 3) ? 24.f : 16.f;
+            float const r = (dz.weight >= 3) ? 26.f : 18.f;
             float const r2 = r * r;
             for (uint8_t i = 0; i < node.pathCount; ++i) {
-                float dx = node.path[i].x - dz.x;
-                float dy = node.path[i].y - dz.y;
-                if (dx * dx + dy * dy < r2) {
+                float const d2 = (i > 0)
+                    ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
+                    : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
+                        + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
+                if (d2 < r2) {
                     bool const holdAtImpact = node.pathHolding(i);
-                    float penalty = (holdAtImpact == dz.wasHolding) ? 300.f : 95.f;
+                    float penalty = (holdAtImpact == dz.wasHolding) ? 420.f : 140.f;
                     if (dz.weight >= 4) {
                         penalty *= 2.5f;
                     }
-                    score -= penalty * static_cast<float>(std::min(dz.weight, 6));
+                    float const totalP = penalty * static_cast<float>(std::min(dz.weight, 6));
+                    score -= totalP;
+                    node.lessonPenalty += totalP;
                     break;
                 }
             }
@@ -417,59 +437,75 @@ float LivePlanner::evaluateNode(
                 float dx2 = node.dualState.x - dz.x;
                 float dy2 = node.dualState.y - dz.y;
                 if (dx2 * dx2 + dy2 * dy2 < r2) {
-                    float penalty = (node.lastAction == dz.wasHolding) ? 300.f : 95.f;
+                    float penalty = (node.lastAction == dz.wasHolding) ? 420.f : 140.f;
                     if (dz.weight >= 4) penalty *= 2.5f;
-                    score -= penalty * static_cast<float>(std::min(dz.weight, 6));
+                    float const totalP = penalty * static_cast<float>(std::min(dz.weight, 6));
+                    score -= totalP;
+                    node.lessonPenalty += totalP;
                 }
             }
         }
     }
 
-    // 8. Persistent LevelMemory guidance:
-    //    - Causal DeathLesson credit assignment (BOTH Live AI & Hybrid Mode!):
-    //      penalizes repeating the fatal (x, y, mode, gravity, hold) AND its upstream approach trace
-    //      0.08s..0.48s before impact so the AI proactively shifts click timing or trajectory!
+    // 8. Persistent LevelMemory guidance (BOTH Live AI & Hybrid Mode!):
+    //    - Segment-continuous Causal DeathLesson credit assignment (0.08s..0.88s upstream trace):
+    //      never skips a learned death circle at 3x/4x speed, and shifts route on the VERY NEXT try!
     //    - Strongly steer away from backpropagated dead-end memory corridors BEFORE entering the fork!
-    //    - Gently reward following memorized verified safe waypoints.
+    //    - Reward following memorized verified safe waypoints.
     //    - Strongly avoid clicking proven fake/trap orbs!
     if (memory && !memory->empty()) {
         if (node.pathCount > 0) {
             float lessonPenaltyTotal = 0.f;
             if (!memory->deathLessons.empty()) {
-                static constexpr float kApproachDecay[4] = { 0.72f, 0.50f, 0.34f, 0.22f };
+                static constexpr float kApproachDecay[DeathLesson::kMaxApproach] = {
+                    0.85f, 0.65f, 0.48f, 0.34f, 0.24f, 0.16f
+                };
                 for (auto const& lesson : memory->deathLessons) {
                     uint8_t const lessonMode = static_cast<uint8_t>(lesson.mode);
                     float const weightF = static_cast<float>(std::min(lesson.failCount, 6));
-                    float const deathR = 16.f + static_cast<float>(std::min(lesson.failCount, 4)) * 1.5f;
+                    float const deathR = 18.f + static_cast<float>(std::min(lesson.failCount, 4)) * 2.0f;
                     float const deathR2 = deathR * deathR;
 
                     for (uint8_t i = 0; i < node.pathCount; ++i) {
                         if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
                             continue;
                         }
-                        float dx = node.path[i].x - lesson.deathX;
-                        float dy = node.path[i].y - lesson.deathY;
-                        if (dx * dx + dy * dy < deathR2) {
-                            bool const sameHold = (node.pathHolding(i) == lesson.wasHolding);
-                            lessonPenaltyTotal += (sameHold ? 420.f : 220.f) * weightF;
+                        bool const segSameMode = (i > 0)
+                            && (node.pathMode[i - 1] == lessonMode)
+                            && (node.pathUpsideDown(i - 1) == lesson.upsideDown);
+                        float const d2 = segSameMode
+                            ? distPointToSeg2(lesson.deathX, lesson.deathY, node.path[i - 1], node.path[i])
+                            : ((node.path[i].x - lesson.deathX) * (node.path[i].x - lesson.deathX)
+                                + (node.path[i].y - lesson.deathY) * (node.path[i].y - lesson.deathY));
+                        if (d2 < deathR2) {
+                            bool const sameHold = (node.pathHolding(i) == lesson.wasHolding)
+                                || (segSameMode && node.pathHolding(i - 1) == lesson.wasHolding);
+                            lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
                             break;
                         }
                     }
 
                     // Upstream credit assignment: discourage repeating the exact approach (x, y, hold)
-                    // that previously led into this death (gives Live AI early fork/timing correction!).
-                    constexpr float kAppR2 = 16.f * 16.f;
-                    for (uint8_t k = 0; k < lesson.approachCount; ++k) {
+                    // up to 0.88s before death so Live AI & Hybrid Mode pivot early on the next attempt!
+                    constexpr float kAppR2 = 18.f * 18.f;
+                    for (uint8_t k = 0; k < lesson.approachCount && k < DeathLesson::kMaxApproach; ++k) {
                         auto const& ap = lesson.approach[k];
                         for (uint8_t i = 0; i < node.pathCount; ++i) {
                             if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
                                 continue;
                             }
-                            if (node.pathHolding(i) != ap.holding) continue;
-                            float dx = node.path[i].x - ap.x;
-                            float dy = node.path[i].y - ap.y;
-                            if (dx * dx + dy * dy < kAppR2) {
-                                lessonPenaltyTotal += kApproachDecay[k] * 300.f * weightF;
+                            bool const segSameMode = (i > 0)
+                                && (node.pathMode[i - 1] == lessonMode)
+                                && (node.pathUpsideDown(i - 1) == lesson.upsideDown);
+                            bool const matchedHold = (node.pathHolding(i) == ap.holding)
+                                || (segSameMode && node.pathHolding(i - 1) == ap.holding);
+                            if (!matchedHold) continue;
+                            float const d2 = segSameMode
+                                ? distPointToSeg2(ap.x, ap.y, node.path[i - 1], node.path[i])
+                                : ((node.path[i].x - ap.x) * (node.path[i].x - ap.x)
+                                    + (node.path[i].y - ap.y) * (node.path[i].y - ap.y));
+                            if (d2 < kAppR2) {
+                                lessonPenaltyTotal += kApproachDecay[k] * 420.f * weightF;
                                 break;
                             }
                         }
@@ -482,21 +518,25 @@ float LivePlanner::evaluateNode(
                         float dy2 = node.dualState.y - lesson.deathY;
                         if (dx2 * dx2 + dy2 * dy2 < deathR2) {
                             bool const sameHold = (node.lastAction == lesson.wasHolding);
-                            lessonPenaltyTotal += (sameHold ? 420.f : 220.f) * weightF;
+                            lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
                         }
                     }
                 }
             }
-            score -= std::min(lessonPenaltyTotal, 3600.f);
+            float const clampedLessonP = std::min(lessonPenaltyTotal, 4500.f);
+            score -= clampedLessonP;
+            node.lessonPenalty += clampedLessonP;
 
             float maxBacktrackPenalty = 0.f;
             float nonBacktrackDangerTotal = 0.f;
             for (auto const& dz : memory->dangerZones) {
                 float const r2 = dz.radius * dz.radius;
                 for (uint8_t i = 0; i < node.pathCount; ++i) {
-                    float dx = node.path[i].x - dz.x;
-                    float dy = node.path[i].y - dz.y;
-                    if (dx * dx + dy * dy < r2) {
+                    float const d2 = (i > 0)
+                        ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
+                        : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
+                            + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
+                    if (d2 < r2) {
                         if (dz.fromBacktrack) {
                             // Flat max penalty per path (NOT stacking across consecutive breadcrumbs):
                             // - Real memory forks (LIMBO / Deadlocked 95% / Sonic Wave): clean alternate fork
@@ -506,7 +546,7 @@ float LivePlanner::evaluateNode(
                             float p = 4600.f + 350.f * static_cast<float>(std::min(dz.weight, 6));
                             if (p > maxBacktrackPenalty) maxBacktrackPenalty = p;
                         } else {
-                            nonBacktrackDangerTotal += 160.f * static_cast<float>(std::min(dz.weight, 6));
+                            nonBacktrackDangerTotal += 180.f * static_cast<float>(std::min(dz.weight, 6));
                         }
                         break;
                     }
@@ -514,27 +554,32 @@ float LivePlanner::evaluateNode(
             }
             // Cap non-backtrack single-corridor danger stacking so repeated precision deaths in
             // one narrow tunnel (e.g. Amethyst 0-2%) can NEVER outweigh genuine survival or route memory!
-            score -= maxBacktrackPenalty + std::min(nonBacktrackDangerTotal, 1200.f);
+            float const totalDangerP = maxBacktrackPenalty + std::min(nonBacktrackDangerTotal, 1400.f);
+            score -= totalDangerP;
+            node.lessonPenalty += totalDangerP;
 
             float safeBonusTotal = 0.f;
             constexpr float kSafeWpRadius2 = 44.f * 44.f;
             for (auto const& wp : memory->safeWaypoints) {
                 for (uint8_t i = 0; i < node.pathCount; ++i) {
-                    float dx = node.path[i].x - wp.x;
-                    float dy = node.path[i].y - wp.y;
-                    if (dx * dx + dy * dy < kSafeWpRadius2) {
-                        safeBonusTotal += 55.f * static_cast<float>(std::min(wp.confidence, 4));
+                    float const d2 = (i > 0)
+                        ? distPointToSeg2(wp.x, wp.y, node.path[i - 1], node.path[i])
+                        : ((node.path[i].x - wp.x) * (node.path[i].x - wp.x)
+                            + (node.path[i].y - wp.y) * (node.path[i].y - wp.y));
+                    if (d2 < kSafeWpRadius2) {
+                        safeBonusTotal += 65.f * static_cast<float>(std::min(wp.confidence, 4));
                         break;
                     }
                 }
             }
-            score += std::min(safeBonusTotal, 440.f);
+            score += std::min(safeBonusTotal, 520.f);
         }
 
         for (int trapId : memory->trapOrbIds) {
             if (node.activated.contains(trapId)
                 || (node.hasDual && node.dualActivated.contains(trapId))) {
                 score -= 3800.f;
+                node.lessonPenalty += 3800.f;
             }
         }
     }
@@ -899,8 +944,8 @@ PlanResult LivePlanner::runBeamPass(
                 || parent.state.mode == PlayerMode::Swing
                 || (parent.hasDual && (parent.dualState.mode == PlayerMode::UFO || parent.dualState.mode == PlayerMode::Swing))
             );
-            bool const parentBall = (parent.state.mode == PlayerMode::Ball)
-                || (parent.hasDual && parent.dualState.mode == PlayerMode::Ball);
+            bool const parentBallOrSpider = (parent.state.mode == PlayerMode::Ball || parent.state.mode == PlayerMode::Spider)
+                || (parent.hasDual && (parent.dualState.mode == PlayerMode::Ball || parent.dualState.mode == PlayerMode::Spider));
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = band.hasAnyOrb && (
                 hasNearbyOrb(parent.state, stepObjects)
@@ -908,9 +953,10 @@ PlanResult LivePlanner::runBeamPass(
             );
 
             // In 240Hz Precision mode at `steps == 4` (240Hz substeps depth 6..17 AND 120Hz depth 18..23):
-            // - For Ship & Wave: expose 120-CPS (T,F,T,F)/(F,T,F,T) laser straight-fly & 4x Mini-Wave
-            //   micro-spam alongside climbs, dives, half-pivots, and 1-tick edges!
-            // - For Cube/Robot/Ball/UFO/Spider: expose ALL 4 exact single-substep edge offsets!
+            // - For Ship & Wave (when NOT dashing): expose 120-CPS (T,F,T,F)/(F,T,F,T) laser straight-fly!
+            // - For Cube/Robot/Ball/Spider/UFO/Swing/Dash: expose ALL 4 exact single-substep edge offsets!
+            bool const anyDashing = parent.state.isDashing
+                || (parent.hasDual && parent.dualState.isDashing);
             bool const anyGrounded = parent.state.onGround
                 || (parent.hasDual && parent.dualState.onGround);
             bool const anyGroundedMode = isGroundedJumpMode(parent.state.mode)
@@ -919,34 +965,31 @@ PlanResult LivePlanner::runBeamPass(
                 || (parent.hasDual && isTapCapableMode(parent.dualState.mode, parent.dualState.onGround));
 
             bool const useExact4TickEdges = precision240Hz && (steps == 4);
-            bool const useExact4StraightFlySpam = useExact4TickEdges && (parentWave || parentShip);
+            bool const useExact4StraightFlySpam = useExact4TickEdges && !anyDashing && (parentWave || parentShip);
             bool const allowExact4CrispTap = useExact4TickEdges && !useExact4StraightFlySpam
                 && !parent.lastAction
                 && (anyTapCapable || orbNear);
-            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || parentBall || orbNear);
+            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || parentBallOrSpider || orbNear);
             bool const allowOrbReclick4 = useExact4TickEdges && !useExact4StraightFlySpam
-                && parent.lastAction && (orbNear || parentUfoOrSwing || parentBall);
+                && parent.lastAction && (orbNear || parentUfoOrSwing || parentBallOrSpider || anyDashing);
 
-            bool allowPulse4 = !useExact4TickEdges && (parentWave || parentShip) && (steps >= 2);
-            bool allowTap4 = !useExact4TickEdges && parentUfoOrSwing && (steps >= 2);
-            bool allowRobotBoost4 = !useExact4TickEdges && parentRobot && parent.state.robotBoosting
+            // Dash release matrix MUST take priority over Ship/Wave pulse & UFO tap so a dashing Ship/Wave/UFO
+            // explores exact release substeps (steps==2: FF,TT,TF,FT; steps>=3: FFF,TTT,TFF,TTF,FTF)!
+            bool allowDashRelease4 = !useExact4TickEdges && anyDashing && parent.lastAction && (steps >= 2);
+            bool allowPulse4 = !useExact4TickEdges && !allowDashRelease4 && (parentWave || parentShip) && (steps >= 2);
+            bool allowTap4 = !useExact4TickEdges && !allowDashRelease4 && parentUfoOrSwing && (steps >= 2);
+            bool allowRobotBoost4 = !useExact4TickEdges && !allowDashRelease4 && parentRobot && parent.state.robotBoosting
                 && parent.lastAction && (steps >= 3);
-            bool const anyDashing = parent.state.isDashing
-                || (parent.hasDual && parent.dualState.isDashing);
-            bool allowDashRelease4 = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4
-                && anyDashing && parent.lastAction && (steps >= 3);
-            // Complete zero-blind-spot tap/buffer/reclick matrix for BOTH orb chains AND Ball mode
-            // (Bloodbath & Cataclysm Ball require mid-air buffered landing flips, step-1 flips at depth 2..5,
-            // and immediate release+reclick sequences on consecutive 1-block platforms & orb chains!).
-            bool allowOrbChain = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4
-                && (orbNear || parentBall) && (steps >= 2);
-            bool allowGroundedDelayedTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4 && !allowOrbChain
+            // Complete zero-blind-spot tap/buffer/reclick/dash-hold matrix for Orbs, Ball, AND Spider!
+            bool allowOrbChain = !useExact4TickEdges && !allowDashRelease4 && !allowPulse4 && !allowTap4 && !allowRobotBoost4
+                && (orbNear || parentBallOrSpider) && (steps >= 2);
+            bool allowGroundedDelayedTap = !useExact4TickEdges && !allowDashRelease4 && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
                 && (steps >= 3)
                 && !parent.lastAction
                 && !parentRobot
                 && anyGroundedMode
                 && anyGrounded;
-            bool allowTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4 && !allowOrbChain && !allowGroundedDelayedTap
+            bool allowTap = !useExact4TickEdges && !allowDashRelease4 && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain && !allowGroundedDelayedTap
                 && (steps >= 2)
                 && (anyTapCapable
                     || (parentRobot && (parent.state.holding || parent.state.robotBoosting)));
@@ -956,10 +999,10 @@ PlanResult LivePlanner::runBeamPass(
                 numActions = 6;
             } else if (useExact4TickEdges) {
                 numActions = allowExact4DoubleTap ? 7 : ((allowExact4CrispTap || allowOrbReclick4) ? 6 : 5);
+            } else if (allowDashRelease4) {
+                numActions = (steps == 2) ? 4 : (orbNear ? 5 : 4);
             } else if (allowPulse4 || allowRobotBoost4) {
                 numActions = 4;
-            } else if (allowDashRelease4) {
-                numActions = orbNear ? 5 : 4;
             } else if (allowTap4) {
                 if (!parent.lastAction) {
                     numActions = (steps >= 3) ? 5 : 4;
@@ -967,7 +1010,11 @@ PlanResult LivePlanner::runBeamPass(
                     numActions = (steps == 2) ? 3 : 4;
                 }
             } else if (allowOrbChain) {
-                numActions = parent.lastAction ? ((steps >= 3) ? 4 : 3) : ((steps >= 3) ? 6 : 4);
+                if (!parent.lastAction) {
+                    numActions = (steps >= 3) ? (band.hasDashOrb ? 7 : 6) : 4;
+                } else {
+                    numActions = (steps >= 3) ? 4 : 3;
+                }
             } else if (allowGroundedDelayedTap) {
                 numActions = 5;
             } else if (allowTap) {
@@ -1062,15 +1109,23 @@ PlanResult LivePlanner::runBeamPass(
                         else                     input = (s <= 1);
                     } else if (allowDashRelease4) {
                         // Exact sub-segment Dash release matrix (plus release+reclick when an orb is near!):
-                        // 0: F,F,F (release now), 1: T,T,T (keep dashing), 2: T,F,F, 3: T,T,F, 4: F,T,F (reclick)
-                        if (actionIdx == 0)      input = false;
-                        else if (actionIdx == 1) input = true;
-                        else if (actionIdx == 2) input = (s == 0);
-                        else if (actionIdx == 3) input = (s <= 1);
-                        else                     input = (s == 1);
+                        // steps==2: 0: FF (release now), 1: TT (keep dashing), 2: TF (release step 1), 3: FT (release+reclick)
+                        // steps>=3: 0: FFF, 1: TTT, 2: TFF, 3: TTF, 4: FTF (release+reclick next orb/dash!)
+                        if (steps == 2) {
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s == 0);
+                            else                     input = (s == 1);
+                        } else {
+                            if (actionIdx == 0)      input = false;
+                            else if (actionIdx == 1) input = true;
+                            else if (actionIdx == 2) input = (s == 0);
+                            else if (actionIdx == 3) input = (s <= 1);
+                            else                     input = (s == 1);
+                        }
                     } else if (allowOrbChain) {
-                        // Complete orb-chain action matrix (ZERO step-2 blind spot!):
-                        // steps>=3 (!held): 0: FFF, 1: TTT, 2: TFF, 3: FTF, 4: FFT, 5: TFT
+                        // Complete orb-chain + Ball/Spider + Dash-Orb hold matrix (ZERO blind spots!):
+                        // steps>=3 (!held): 0: FFF, 1: TTT, 2: TFF, 3: FTF, 4: FFT, 5: TFT, 6: FTT (step-1 Dash hold!)
                         if (!parent.lastAction) {
                             if (steps == 2) {
                                 if (actionIdx == 0)      input = false;
@@ -1083,7 +1138,8 @@ PlanResult LivePlanner::runBeamPass(
                                 else if (actionIdx == 2) input = (s == 0);
                                 else if (actionIdx == 3) input = (s == 1);
                                 else if (actionIdx == 4) input = (s == 2);
-                                else                     input = (s == 0 || s == 2);
+                                else if (actionIdx == 5) input = (s == 0 || s == 2);
+                                else                     input = (s >= 1); // FTT: enter Dash Orb on step 1 & keep holding!
                             }
                         } else {
                             if (actionIdx == 0)      input = false;
@@ -1200,7 +1256,7 @@ PlanResult LivePlanner::runBeamPass(
 
                     if (m.jumped && isGroundedJumpMode(stepMode)) {
                         float const jumpCost = (stepMode == PlayerMode::Spider)
-                            ? 85.f
+                            ? 28.f
                             : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                         child.stepActionPenalty += jumpCost;
                     }
@@ -1402,6 +1458,27 @@ PlanResult LivePlanner::runBeamPass(
                 }
             }
 
+            // Protect branches that cleanly avoid memorized DeathLessons / DeathZones so an
+            // alternative jump/path isn't pruned early by minor jump-cost differences before reaching
+            // the previously fatal spot!
+            bool const hasActiveLessons = (!deathZones.empty())
+                || (activeMemory && (!activeMemory->deathLessons.empty() || !activeMemory->dangerZones.empty()));
+            if (hasActiveLessons) {
+                int savedClean = 0;
+                for (size_t i = static_cast<size_t>(coreCount);
+                     i < m_dedupedIdx.size() && savedClean < 2 && static_cast<int>(m_pruned.size()) < beamWidth;
+                     ++i) {
+                    if (m_pickedScratch[i]) continue;
+                    BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
+                    if (n.lessonPenalty <= 1.f) {
+                        m_pickedScratch[i] = 1;
+                        m_pruned.push_back(n);
+                        addSeenBand(corridorBandKey(n));
+                        ++savedClean;
+                    }
+                }
+            }
+
             // Rescue best surviving path in every distinct 56u (altitude, gravity, mode) corridor!
             int const maxCorridorRescues = std::min(6, std::max(2, reserveSlots / 2));
             int corridorRescued = 0;
@@ -1497,6 +1574,13 @@ PlanResult LivePlanner::runBeamPass(
         result.survivedSeconds = bestIt->survivedSec;
         result.minClearance = bestIt->minClearance;
         result.score = bestIt->score;
+        // Flag when memory learning actively steered the winning path around a penalized branch!
+        for (auto const& fNode : m_frontier) {
+            if (fNode.lessonPenalty > bestIt->lessonPenalty + 120.f) {
+                result.appliedMemoryLesson = true;
+                break;
+            }
+        }
         bestIt->exportActions(result.actionSchedule);
         bestIt->exportPath(result.bestPath);
     } else if (!m_deadBest.empty()) {
@@ -1748,7 +1832,7 @@ bool LivePlanner::tryCachedPlanRescue(
 
             if (m.jumped && isGroundedJumpMode(stepMode)) {
                 float const jumpCost = (stepMode == PlayerMode::Spider)
-                    ? 85.f
+                    ? 28.f
                     : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                 node.stepActionPenalty += jumpCost;
             }
@@ -1850,6 +1934,7 @@ PlanResult LivePlanner::plan(
     float const orbImmMinX = currentState.goingLeft ? (currentState.x - orbImmAhead) : (currentState.x - 24.f);
     float const orbImmMaxX = currentState.goingLeft ? (currentState.x + 24.f) : (currentState.x + orbImmAhead);
     bool orbImminent = false;
+    bool dashImminent = currentState.isDashing || (hasDual && dualPartner->isDashing);
 
     for (auto const& obj : nearbyObjects) {
         float w = obj.hitbox.width();
@@ -1861,18 +1946,25 @@ PlanResult LivePlanner::plan(
         }
         if (isOrbKind(obj.kind) && (!obj.alreadyActivated || (hasDual && !obj.alreadyActivatedP2))) {
             band.hasAnyOrb = true;
-            if (!orbImminent
-                && obj.kind != ObjectKind::DashOrb
-                && obj.kind != ObjectKind::GravityDashOrb
-                && obj.kind != ObjectKind::TriggerOrb) {
+            bool const isDashKind = (obj.kind == ObjectKind::DashOrb || obj.kind == ObjectKind::GravityDashOrb);
+            if (isDashKind) {
+                band.hasDashOrb = true;
+            }
+            if ((!orbImminent && !isDashKind && obj.kind != ObjectKind::TriggerOrb)
+                || (!dashImminent && isDashKind)) {
+                bool hitImm = false;
                 if (!obj.alreadyActivated && obj.hitbox.maxX >= orbImmMinX && obj.hitbox.minX <= orbImmMaxX) {
-                    orbImminent = true;
+                    hitImm = true;
                 } else if (hasDual && !obj.alreadyActivatedP2) {
                     float dMinX = dualPartner->goingLeft ? (dualPartner->x - orbImmAhead) : (dualPartner->x - 24.f);
                     float dMaxX = dualPartner->goingLeft ? (dualPartner->x + 24.f) : (dualPartner->x + orbImmAhead);
                     if (obj.hitbox.maxX >= dMinX && obj.hitbox.minX <= dMaxX) {
-                        orbImminent = true;
+                        hitImm = true;
                     }
+                }
+                if (hitImm) {
+                    if (isDashKind) dashImminent = true;
+                    else orbImminent = true;
                 }
             }
         }
@@ -2005,14 +2097,16 @@ PlanResult LivePlanner::plan(
     // Wave's PinkOrb at X=465, 60Hz Pass 1 moves +-10u before firing the orb, so native-Hz Pass 2 is mandatory!).
     bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
         || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
-    bool const isFastOrMiniBall = (currentState.mode == PlayerMode::Ball && (currentState.mini || currentState.playerSpeed >= 1.05f))
-        || (hasDual && dualPartner->mode == PlayerMode::Ball && (dualPartner->mini || dualPartner->playerSpeed >= 1.05f));
+    bool const isFastOrMiniBallOrSpider = ((currentState.mode == PlayerMode::Ball || currentState.mode == PlayerMode::Spider)
+            && (currentState.mini || currentState.playerSpeed >= 1.05f))
+        || (hasDual && (dualPartner->mode == PlayerMode::Ball || dualPartner->mode == PlayerMode::Spider)
+            && (dualPartner->mini || dualPartner->playerSpeed >= 1.05f));
     float const tightClrThresh = (effFps <= 65.f)
         ? 3.0f
-        : (isShipOrWave ? 4.5f : ((currentState.playerSpeed >= 1.25f || isFastOrMiniBall) ? 7.5f : 5.0f));
+        : (isShipOrWave ? 4.5f : ((currentState.playerSpeed >= 1.25f || isFastOrMiniBallOrSpider || dashImminent) ? 7.5f : 5.0f));
     bool const tightOrbImminent = (effFps > 65.f)
-        && orbImminent
-        && (pass1.minClearance < (hasDual ? 6.0f : 11.0f));
+        && ((orbImminent && (pass1.minClearance < (hasDual ? 6.0f : 11.0f)))
+            || (dashImminent && (pass1.minClearance < 7.5f)));
     bool nearDeathLesson = false;
     if (activeMemory && !activeMemory->deathLessons.empty()) {
         for (auto const& l : activeMemory->deathLessons) {
@@ -2066,7 +2160,7 @@ PlanResult LivePlanner::plan(
                 // scrapes, fast/mini Ball (< 5.5u), or better clearance/score!
                 bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f)
                     || (pass2.minClearance >= pass1.minClearance - 0.15f && pass2.score >= pass1.score - 250.f);
-                bool const tightHighHzBall = isFastOrMiniBall
+                bool const tightHighHzBall = (isFastOrMiniBallOrSpider || dashImminent)
                     && (effFps > 65.f)
                     && (pass1.minClearance < 5.5f)
                     && pass2NotDegraded
@@ -2150,6 +2244,23 @@ PlanResult LivePlanner::plan(
     m_lastDecision = result.holdButton;
     m_hasCommittedAction = true;
     return result;
+}
+
+inline float distPointToSeg2(float px, float py, Vec2 a, Vec2 b) noexcept {
+    float const vx = b.x - a.x;
+    float const vy = b.y - a.y;
+    float const len2 = vx * vx + vy * vy;
+    if (len2 < 1e-4f) {
+        float const dx = px - a.x;
+        float const dy = py - a.y;
+        return dx * dx + dy * dy;
+    }
+    float const t = std::clamp(((px - a.x) * vx + (py - a.y) * vy) / len2, 0.f, 1.f);
+    float const cx = a.x + t * vx;
+    float const cy = a.y + t * vy;
+    float const dx = px - cx;
+    float const dy = py - cy;
+    return dx * dx + dy * dy;
 }
 
 } // namespace autopilot

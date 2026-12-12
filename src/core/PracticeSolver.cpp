@@ -185,7 +185,7 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     } else if (mode == PlayerMode::Ship) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
         minDist = 105.f;
-    } else if (mode == PlayerMode::Ball) {
+    } else if (mode == PlayerMode::Ball || mode == PlayerMode::Spider) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
         minDist = 95.f;
     }

@@ -127,6 +127,72 @@ inline bool isSlopeAscending(int dir) noexcept {
     return isSlopeCeiling(dir) == isSlopeWallLeft(dir);
 }
 
+inline float computeDashAngleRad(float rotationDeg, bool goingLeft) noexcept {
+    // Exact GD 2.2091 PlayerObject::startDashing (0x4f3b20):
+    // negate rotation, shift into leftward frame if goingLeft, mirror into [-90, 90],
+    // clamp to [-70, 70], shift back, and store atan(sin(rad) / |cos(rad)|) so tan() == m_dashY!
+    float x9 = std::remainder(-rotationDeg, 360.f);
+    float const off = goingLeft ? 180.f : 0.f;
+    if (off != 0.f) {
+        x9 = std::remainder(x9 + off, 360.f);
+    }
+    if (std::abs(x9) > 90.f) {
+        x9 = std::remainder((x9 > 0.f ? 180.f : -180.f) - x9, 360.f);
+    }
+    x9 = std::clamp(x9, -70.f, 70.f);
+    if (off != 0.f) {
+        x9 = std::remainder(x9 - off, 360.f);
+    }
+    float const rad = x9 * kDegToRad;
+    float const slope = std::sin(rad) / std::max(std::abs(std::cos(rad)), 1e-4f);
+    return std::atan(slope);
+}
+
+inline bool resolveGroupEffectsImpl(
+    SimState const& st,
+    WorldObject const& orig,
+    WorldObject& copy,
+    WorldObject const*& outPtr
+) noexcept {
+    outPtr = &orig;
+    if (st.groupEffectCount == 0 || orig.groupCount == 0) {
+        return true;
+    }
+    float offX = 0.f;
+    float offY = 0.f;
+    bool affected = false;
+    for (uint8_t ei = 0; ei < st.groupEffectCount; ++ei) {
+        ActiveGroupEffect const& eff = st.groupEffects[ei];
+        bool matches = false;
+        for (uint8_t gi = 0; gi < orig.groupCount && gi < 4; ++gi) {
+            if (orig.targetGroups[gi] == eff.groupId) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) continue;
+        if (eff.disabled) {
+            return false;
+        }
+        affected = true;
+        float const durSec = static_cast<float>(eff.durationMs) * 0.001f;
+        float const prog = (durSec > 0.01f)
+            ? std::min(1.0f, eff.elapsed / durSec)
+            : 1.0f;
+        offX += static_cast<float>(eff.moveX) * prog;
+        offY += static_cast<float>(eff.moveY) * prog;
+    }
+    if (affected && (offX != 0.f || offY != 0.f)) {
+        copy = orig;
+        copy.hitbox.minX += offX;
+        copy.hitbox.maxX += offX;
+        copy.hitbox.minY += offY;
+        copy.hitbox.maxY += offY;
+        outPtr = &copy;
+    }
+    return true;
+}
+
 } // namespace
 
 float PhysicsSim::horizontalSpeed(SimState const& state) noexcept {
@@ -288,34 +354,56 @@ void PhysicsSim::performSpiderTeleport(
 ) noexcept {
     float half = outerHalfSize(state);
     bool goingUp = !state.upsideDown; // Normal gravity teleports upward; inverted teleports downward.
+    bool foundSurface = !goingUp || state.hasCeiling;
     float targetY = goingUp
-        ? (state.hasCeiling ? (state.ceilingY - half) : (state.y + 300.f))
+        ? (state.hasCeiling ? (state.ceilingY - half) : (state.y + 3000.f))
         : (state.floorY + half);
+    bool landedOnSlope = false;
 
     // Search for the nearest solid/slope surface directly above/below player X.
     // Exact GD 2.2091 PlayerObject::spiderTestJumpInternal (0x4f25f0):
     // Classic mode probes the front half [x, x + half + 1] (right) or [x - half - 1, x] (left)!
     float const probeMinX = state.goingLeft ? (state.x - half - 1.0f) : state.x;
     float const probeMaxX = state.goingLeft ? state.x : (state.x + half + 1.0f);
-    for (auto const& obj : objects) {
+    for (auto const& rawObj : objects) {
+        WorldObject movedCopy{};
+        WorldObject const* objPtr = &rawObj;
+        if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+            if (!resolveGroupEffectsImpl(state, rawObj, movedCopy, objPtr)) {
+                continue;
+            }
+        }
+        WorldObject const& obj = *objPtr;
         if (obj.kind != ObjectKind::Solid
             && obj.kind != ObjectKind::Breakable
             && obj.kind != ObjectKind::Slope) {
             continue;
         }
+        // Verified directly against GD 2.2091 PlayerObject::spiderTestJumpInternal &
+        // GJBaseGameLayer::objectsInRect: Spider teleports land on BOTH normal and m_isPassable
+        // Solid/Slope platforms (m_isPassable only applies to normal vertical/side collision!).
         if (probeMaxX < obj.hitbox.minX || probeMinX > obj.hitbox.maxX) {
             continue;
         }
         if (obj.kind == ObjectKind::Slope) {
             bool ceilSlope = isSlopeCeiling(obj.slopeDirection);
             if (goingUp != ceilSlope) continue;
-            float sy = evalSlopeSurfaceY(obj, state.x);
+            float const evalX = std::clamp(state.x, obj.hitbox.minX, obj.hitbox.maxX);
+            float sy = evalSlopeSurfaceY(obj, evalX);
             if (goingUp) {
                 float candidate = sy - half;
-                if (candidate >= state.y && candidate < targetY) targetY = candidate;
+                if (candidate >= state.y && candidate < targetY) {
+                    targetY = candidate;
+                    foundSurface = true;
+                    landedOnSlope = true;
+                }
             } else {
                 float candidate = sy + half;
-                if (candidate <= state.y && candidate > targetY) targetY = candidate;
+                if (candidate <= state.y && candidate > targetY) {
+                    targetY = candidate;
+                    foundSurface = true;
+                    landedOnSlope = true;
+                }
             }
             continue;
         }
@@ -323,20 +411,58 @@ void PhysicsSim::performSpiderTeleport(
             float candidate = obj.hitbox.minY - half;
             if (candidate >= state.y && candidate < targetY) {
                 targetY = candidate;
+                foundSurface = true;
+                landedOnSlope = false;
             }
         } else {
             float candidate = obj.hitbox.maxY + half;
             if (candidate <= state.y && candidate > targetY) {
                 targetY = candidate;
+                foundSurface = true;
+                landedOnSlope = false;
             }
         }
     }
 
-    // Check if the landing point overlaps a hazard.
+    // Exact GD 2.2091: teleporting upward with no ceiling bound and no overhead solid shoots
+    // +3000u into the sky and kills the player immediately (never landing on an invisible air shelf!).
+    if (!foundSurface) {
+        state.alive = false;
+        return;
+    }
+
+    // Check if the landing point overlaps any hazard (exact Circle / OBB / HazardSlope / AABB!).
     Rect landingBox{ state.x - half, targetY - half, state.x + half, targetY + half };
-    for (auto const& obj : objects) {
-        if (obj.kind == ObjectKind::Hazard || obj.kind == ObjectKind::HazardSlope) {
-            if (landingBox.intersects(obj.hitbox.expanded(hazardPadding))) {
+    for (auto const& rawObj : objects) {
+        WorldObject movedCopy{};
+        WorldObject const* objPtr = &rawObj;
+        if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+            if (!resolveGroupEffectsImpl(state, rawObj, movedCopy, objPtr)) {
+                continue;
+            }
+        }
+        WorldObject const& obj = *objPtr;
+        if (obj.hitbox.maxX < landingBox.minX - 60.f || obj.hitbox.minX > landingBox.maxX + 60.f) {
+            continue;
+        }
+        if (obj.kind == ObjectKind::Hazard) {
+            if (obj.isCircle) {
+                if (circleRectDistance(landingBox, obj.hitbox) <= hazardPadding * 0.75f) {
+                    state.alive = false;
+                    return;
+                }
+            } else if (obj.isOBB) {
+                if (obbRectSeparation(landingBox, obj) <= hazardPadding) {
+                    state.alive = false;
+                    return;
+                }
+            } else if (landingBox.intersects(obj.hitbox.expanded(hazardPadding))) {
+                state.alive = false;
+                return;
+            }
+        } else if (obj.kind == ObjectKind::HazardSlope) {
+            float const dPlane = slopeAirDistance(obj, state.x, targetY) - half;
+            if (landingBox.expanded(hazardPadding).intersects(obj.hitbox) && dPlane <= hazardPadding) {
                 state.alive = false;
                 return;
             }
@@ -347,6 +473,8 @@ void PhysicsSim::performSpiderTeleport(
     state.vy = 0.f;
     state.upsideDown = !state.upsideDown;
     state.onGround = true;
+    state.onSlope = landedOnSlope;
+    state.slopeLaunchVy = 0.f;
 }
 
 StepMetrics PhysicsSim::step(
@@ -420,43 +548,7 @@ StepMetrics PhysicsSim::step(
     };
 
     auto resolveGroupEffects = [](SimState const& st, WorldObject const& orig, WorldObject& copy, WorldObject const*& outPtr) noexcept -> bool {
-        outPtr = &orig;
-        if (st.groupEffectCount == 0 || orig.groupCount == 0) {
-            return true;
-        }
-        float offX = 0.f;
-        float offY = 0.f;
-        bool affected = false;
-        for (uint8_t ei = 0; ei < st.groupEffectCount; ++ei) {
-            ActiveGroupEffect const& eff = st.groupEffects[ei];
-            bool matches = false;
-            for (uint8_t gi = 0; gi < orig.groupCount && gi < 4; ++gi) {
-                if (orig.targetGroups[gi] == eff.groupId) {
-                    matches = true;
-                    break;
-                }
-            }
-            if (!matches) continue;
-            if (eff.disabled) {
-                return false;
-            }
-            affected = true;
-            float const durSec = static_cast<float>(eff.durationMs) * 0.001f;
-            float const prog = (durSec > 0.01f)
-                ? std::min(1.0f, eff.elapsed / durSec)
-                : 1.0f;
-            offX += static_cast<float>(eff.moveX) * prog;
-            offY += static_cast<float>(eff.moveY) * prog;
-        }
-        if (affected && (offX != 0.f || offY != 0.f)) {
-            copy = orig;
-            copy.hitbox.minX += offX;
-            copy.hitbox.maxX += offX;
-            copy.hitbox.minY += offY;
-            copy.hitbox.maxY += offY;
-            outPtr = &copy;
-        }
-        return true;
+        return resolveGroupEffectsImpl(st, orig, copy, outPtr);
     };
 
     auto isObjAlreadyActivated = [isPlayer2](WorldObject const& o) noexcept {
@@ -601,26 +693,24 @@ StepMetrics PhysicsSim::step(
                     break;
                 }
                 case ObjectKind::DashOrb: {
-                    float deg = std::remainder(-obj.rotationDeg, 360.f);
-                    if (std::abs(deg) > 90.f) {
-                        deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
-                    }
                     state.isDashing = true;
-                    state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                    state.dashAngleRad = computeDashAngleRad(obj.rotationDeg, state.goingLeft);
                     state.dashSpeed = horizontalSpeed(state);
+                    state.dashElapsed = 0.f;
+                    state.dashMaxDuration = obj.dashMaxDuration;
+                    state.dashEndBoost = obj.dashEndBoost;
                     state.vy = 0.f;
                     break;
                 }
                 case ObjectKind::GravityDashOrb: {
                     state.upsideDown = !state.upsideDown;
                     metrics.flippedGravity = true;
-                    float deg = std::remainder(-obj.rotationDeg, 360.f);
-                    if (std::abs(deg) > 90.f) {
-                        deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
-                    }
                     state.isDashing = true;
-                    state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                    state.dashAngleRad = computeDashAngleRad(obj.rotationDeg, state.goingLeft);
                     state.dashSpeed = horizontalSpeed(state);
+                    state.dashElapsed = 0.f;
+                    state.dashMaxDuration = obj.dashMaxDuration;
+                    state.dashEndBoost = obj.dashEndBoost;
                     state.vy = 0.f;
                     break;
                 }
@@ -663,18 +753,29 @@ StepMetrics PhysicsSim::step(
 
     // 1. Apply input & vertical kinematics for the active gamemode.
     if (state.isDashing) {
-        if (!holdButton) {
-            // Exact GD 2.2091 PlayerObject::stopDashing (0x4f4850): Classic Mode keeps vy == 0.0!
+        bool const dashExpired = (state.dashMaxDuration > 0.01f)
+            && (state.dashElapsed >= state.dashMaxDuration);
+        if (!holdButton || dashExpired) {
+            // Exact GD 2.2091 PlayerObject::stopDashing (0x4f4850): Classic Mode keeps vy == 0.0
+            // (or applies GD 2.2 DashRingObject::m_endBoost when configured on the Dash Orb).
             state.isDashing = false;
-            state.vy = 0.f;
+            state.vy = (std::abs(state.dashEndBoost) > 0.01f)
+                ? (state.dashEndBoost * 54.0f * (state.upsideDown ? -1.f : 1.f))
+                : 0.f;
+            state.dashElapsed = 0.f;
+            state.dashMaxDuration = 0.f;
+            state.dashEndBoost = 0.f;
         } else {
             // Exact GD 2.2091 Classic Dash Orb (PlayerObject::update 0x4e6fc0):
-            // horizontal speed stays full vx, dy = vx * tan(clampedAngle) * dt, and m_yVelocity = 0.0!
+            // uses LIVE horizontal speed `vx` (so mid-dash Speed Portals apply immediately!),
+            // dy = vx * tan(clampedAngle) * dt, and m_yVelocity = 0.0!
             float const clampedRad = std::clamp(state.dashAngleRad, -1.22173048f, 1.22173048f);
-            float const dashVx = (state.dashSpeed > 1.f ? state.dashSpeed : vx);
+            float const dashVx = vx;
             float const dashVy = dashVx * std::tan(clampedRad);
             state.x += dashVx * dirX * dt;
             state.y += dashVy * dt;
+            state.dashSpeed = dashVx;
+            state.dashElapsed += dt;
             state.vy = 0.f;
             state.onGround = false;
         }
@@ -1025,6 +1126,9 @@ StepMetrics PhysicsSim::step(
                 if (pOuter.intersects(obj.hitbox) && state.isDashing) {
                     state.isDashing = false;
                     state.vy = 0.f;
+                    state.dashElapsed = 0.f;
+                    state.dashMaxDuration = 0.f;
+                    state.dashEndBoost = 0.f;
                     state.jumpBuffered = false;
                 }
                 break;
@@ -1472,31 +1576,58 @@ StepMetrics PhysicsSim::step(
                             if (!state.alive) return metrics;
                             pOuter = outerRect(state);
                             pInner = innerRect(state);
+                            // If the Spider Orb teleported the player directly onto a landing Pad
+                            // (e.g. ceiling Yellow/Pink/Red/Gravity Pad), trigger it immediately!
+                            for (auto const& padObj : objects) {
+                                ObjectKind const pk = padObj.kind;
+                                if (pk < ObjectKind::YellowPad || pk > ObjectKind::GravityPad) continue;
+                                if (isObjAlreadyActivated(padObj) || activated.contains(padObj.uniqueId)) continue;
+                                if (!pOuter.intersects(padObj.hitbox)) continue;
+                                if (pk == ObjectKind::GravityPad && state.upsideDown != padObj.facingDown) continue;
+                                if (!padObj.isMultiActivate) activated.insert(padObj.uniqueId);
+                                state.onGround = false;
+                                state.onSlope = false;
+                                float const pSign = state.upsideDown ? -1.f : 1.f;
+                                float const vScale = state.mini ? 0.8f : 1.0f;
+                                float const pmScale = (state.mode == PlayerMode::Ball
+                                    || state.mode == PlayerMode::Spider
+                                    || state.mode == PlayerMode::Swing) ? 0.6f : 1.0f;
+                                constexpr float kPadV = 864.0f;
+                                if (pk == ObjectKind::YellowPad) {
+                                    state.vy = kPadV * vScale * pmScale * pSign;
+                                } else if (pk == ObjectKind::PinkPad) {
+                                    float pm = (state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider) ? 0.70f : 0.65f;
+                                    state.vy = pm * kPadV * vScale * pmScale * pSign;
+                                } else if (pk == ObjectKind::RedPad) {
+                                    state.vy = 1.25f * kPadV * vScale * pmScale * pSign;
+                                } else if (pk == ObjectKind::GravityPad) {
+                                    state.vy = 0.4f * kPadV * vScale * pmScale * pSign;
+                                    state.upsideDown = !state.upsideDown;
+                                    metrics.flippedGravity = true;
+                                }
+                                break;
+                            }
                             break;
                         }
                         case ObjectKind::DashOrb: {
-                            // Exact GD 2.2091 PlayerObject::startDashing (0x4f3b20):
-                            // normalize -rot into (-180,180], mirror into (-90,90], clamp +-70 deg, vy = 0.
-                            float deg = std::remainder(-obj.rotationDeg, 360.f);
-                            if (std::abs(deg) > 90.f) {
-                                deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
-                            }
                             state.isDashing = true;
-                            state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                            state.dashAngleRad = computeDashAngleRad(obj.rotationDeg, state.goingLeft);
                             state.dashSpeed = horizontalSpeed(state);
+                            state.dashElapsed = 0.f;
+                            state.dashMaxDuration = obj.dashMaxDuration;
+                            state.dashEndBoost = obj.dashEndBoost;
                             state.vy = 0.f;
                             break;
                         }
                         case ObjectKind::GravityDashOrb: {
                             state.upsideDown = !state.upsideDown;
                             metrics.flippedGravity = true;
-                            float deg = std::remainder(-obj.rotationDeg, 360.f);
-                            if (std::abs(deg) > 90.f) {
-                                deg = std::remainder((deg > 0.f ? 180.f : -180.f) - deg, 360.f);
-                            }
                             state.isDashing = true;
-                            state.dashAngleRad = std::clamp(deg, -70.f, 70.f) * kDegToRad;
+                            state.dashAngleRad = computeDashAngleRad(obj.rotationDeg, state.goingLeft);
                             state.dashSpeed = horizontalSpeed(state);
+                            state.dashElapsed = 0.f;
+                            state.dashMaxDuration = obj.dashMaxDuration;
+                            state.dashEndBoost = obj.dashEndBoost;
                             state.vy = 0.f;
                             break;
                         }
@@ -2005,6 +2136,72 @@ StepMetrics PhysicsSim::step(
     }
 
     return metrics;
+}
+
+inline float computeDashAngleRad(float rotationDeg, bool goingLeft) noexcept {
+    // Exact GD 2.2091 PlayerObject::startDashing (0x4f3b20):
+    // negate rotation, shift into leftward frame if goingLeft, mirror into [-90, 90],
+    // clamp to [-70, 70], shift back, and store atan(sin(rad) / |cos(rad)|) so tan() == m_dashY!
+    float x9 = std::remainder(-rotationDeg, 360.f);
+    float const off = goingLeft ? 180.f : 0.f;
+    if (off != 0.f) {
+        x9 = std::remainder(x9 + off, 360.f);
+    }
+    if (std::abs(x9) > 90.f) {
+        x9 = std::remainder((x9 > 0.f ? 180.f : -180.f) - x9, 360.f);
+    }
+    x9 = std::clamp(x9, -70.f, 70.f);
+    if (off != 0.f) {
+        x9 = std::remainder(x9 - off, 360.f);
+    }
+    float const rad = x9 * kDegToRad;
+    float const slope = std::sin(rad) / std::max(std::abs(std::cos(rad)), 1e-4f);
+    return std::atan(slope);
+}
+
+inline bool resolveGroupEffectsImpl(
+    SimState const& st,
+    WorldObject const& orig,
+    WorldObject& copy,
+    WorldObject const*& outPtr
+) noexcept {
+    outPtr = &orig;
+    if (st.groupEffectCount == 0 || orig.groupCount == 0) {
+        return true;
+    }
+    float offX = 0.f;
+    float offY = 0.f;
+    bool affected = false;
+    for (uint8_t ei = 0; ei < st.groupEffectCount; ++ei) {
+        ActiveGroupEffect const& eff = st.groupEffects[ei];
+        bool matches = false;
+        for (uint8_t gi = 0; gi < orig.groupCount && gi < 4; ++gi) {
+            if (orig.targetGroups[gi] == eff.groupId) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) continue;
+        if (eff.disabled) {
+            return false;
+        }
+        affected = true;
+        float const durSec = static_cast<float>(eff.durationMs) * 0.001f;
+        float const prog = (durSec > 0.01f)
+            ? std::min(1.0f, eff.elapsed / durSec)
+            : 1.0f;
+        offX += static_cast<float>(eff.moveX) * prog;
+        offY += static_cast<float>(eff.moveY) * prog;
+    }
+    if (affected && (offX != 0.f || offY != 0.f)) {
+        copy = orig;
+        copy.hitbox.minX += offX;
+        copy.hitbox.maxX += offX;
+        copy.hitbox.minY += offY;
+        copy.hitbox.maxY += offY;
+        outPtr = &copy;
+    }
+    return true;
 }
 
 } // namespace autopilot

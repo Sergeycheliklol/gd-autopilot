@@ -153,6 +153,9 @@ struct WorldObject {
     bool facingDown = false;
     bool reversesPlayer = false;
     float triggerValue = 0.f; // TimeWarp scale (TriggerTimeWarp) or Gravity mod (TriggerGravity)
+    float dashEndBoost = 0.f;    // GD 2.2 DashRingObject::m_endBoost (prop 588)
+    float dashMaxDuration = 0.f; // GD 2.2 DashRingObject::m_maxDuration (prop 590, 0 = unlimited)
+    bool dashAllowCollide = false; // GD 2.2 DashRingObject::m_allowCollide (prop 587)
     bool hasTeleportTarget = false;
     float teleportX = 0.f;
     float teleportY = 0.f;
@@ -208,6 +211,9 @@ struct SimState {
     bool isDashing = false;
     float dashAngleRad = 0.f;
     float dashSpeed = 576.f;
+    float dashElapsed = 0.f;
+    float dashMaxDuration = 0.f;
+    float dashEndBoost = 0.f;
 
     // Special block state flags (D-block Wave slide, H-block safe headbonk, J/F blocks, Force blocks)
     bool dartSlide = false;
@@ -264,6 +270,7 @@ struct PlanResult {
     bool fallDoomed = false;
     bool precision240Hz = false;
     bool hasMovingObjects = false;
+    bool appliedMemoryLesson = false;
     float survivedSeconds = 0.f;
     float minClearance = 999.f;
     float score = 0.f;

@@ -2299,10 +2299,10 @@ void testSilentClubstepAndExactGD22091PhysicsV27() {
         assert(!mem.deserializeJson("{\"format\":\"gd-autopilot-mem-v3\",\"danger\":[[428,124,40,12,1]]}"));
         assert(mem.deserializeJson("{\"format\":\"gd-autopilot-mem-v4\",\"danger\":[[350,120,22,1,0]],\"safe\":[],\"traps\":[]}")
             && mem.dangerZoneCount() == 1);
-        std::string v5 = mem.serializeJson();
-        assert(v5.find("gd-autopilot-mem-v5") != std::string::npos);
+        std::string v6 = mem.serializeJson();
+        assert(v6.find("gd-autopilot-mem-v6") != std::string::npos);
         LevelMemory loaded;
-        assert(loaded.deserializeJson(v5) && loaded.dangerZoneCount() == 1);
+        assert(loaded.deserializeJson(v6) && loaded.dangerZoneCount() == 1);
     }
 
     // 5. FULL REAL SILENT CLUBSTEP OPENING (X = 0..1150 at 240Hz):
@@ -3784,9 +3784,9 @@ void testAdaptiveGameFpsAndDeathLearningV214() {
         mem.recordDeathWithTrace(425.f, lane1Y, PlayerMode::Ship, false, holdAt425, preDeathTrace);
         assert(mem.deathLessonCount() == 1 && "Repeated deaths at same spot must reinforce a single DeathLesson!");
 
-        // Verify v5 JSON serialization & deserialization preserves DeathLesson + approach trace!
+        // Verify v6 JSON serialization & deserialization preserves DeathLesson + approach trace!
         std::string savedJson = mem.serializeJson();
-        assert(savedJson.find("gd-autopilot-mem-v5") != std::string::npos);
+        assert(savedJson.find("gd-autopilot-mem-v6") != std::string::npos);
         LevelMemory reloaded;
         assert(reloaded.deserializeJson(savedJson) && reloaded.deathLessonCount() == 1);
 
@@ -5434,6 +5434,371 @@ void testBloodbathTransitionAndSolverV218() {
     std::cout << "[PASS] testBloodbathTransitionAndSolverV218\n";
 }
 
+void testDeathLearningSpiderDashAndDueloMaestroV219() {
+    auto mkBox = [](int& id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id++;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+    auto mkSpike = [&](int& id, float x, float baseY, bool ceil = false) {
+        return ceil
+            ? mkBox(id, ObjectKind::Hazard, x, baseY - 11.f, 6.f, 12.f)
+            : mkBox(id, ObjectKind::Hazard, x, baseY + 11.f, 6.f, 12.f);
+    };
+
+    // 1. Live AI & Hybrid Single-Death Learning (v6 6-point causal trace + segment check + beam protection):
+    {
+        // High-speed 3x Cube corridor with TWO surviving routes:
+        // - Lower route: cruise on floor y=105 underneath platform (45u headroom, 0 jumps -> chosen on Attempt 1)
+        // - Upper route: jump -> Yellow Orb at (295, 155) -> upper platform x=370..590, top=185 (Cube y=200!)
+        int id = 35000;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id, ObjectKind::YellowOrb, 295.f, kGroundFloorY + 65.f, 36.f, 36.f));
+        w.push_back(mkBox(id, ObjectKind::Solid, 480.f, kGroundFloorY + 85.f, 220.f, 20.f)); // [165..185] -> 45u under, y=200 on top!
+        std::sort(w.begin(), w.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        SimState s{};
+        s.x = 180.f; s.y = kGroundFloorY + 15.f; s.mode = PlayerMode::Cube; s.onGround = true;
+        s.playerSpeed = 1.3f; s.speedMultiplier = 6.000002f; // 3x speed (468 u/s!)
+
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = 240.f;
+        cfg.lookaheadSeconds = 1.25f;
+        cfg.beamWidth = 32;
+
+        // Attempt 1 (no memory): stays on ground (no jump needed).
+        LivePlanner p1;
+        auto plan1 = p1.plan(s, w, {}, cfg, nullptr, nullptr);
+        assert(plan1.survivedHorizon && !plan1.appliedMemoryLesson);
+        float maxY1 = 0.f;
+        for (auto const& pt : plan1.bestPath) maxY1 = std::max(maxY1, pt.y);
+        assert(maxY1 < kGroundFloorY + 40.f && "Without death memory, Cube should cruise on floor!");
+
+        // Simulate a SINGLE real death on the lower route at x=420, y=105 with 6 upstream samples up to 0.88s prior!
+        LevelMemory mem;
+        std::vector<TraceSample> trace;
+        for (int prog = 0; prog <= 480; prog += 12) {
+            float const tx = 420.f - (480 - prog) * (468.f / 480.f);
+            trace.push_back(TraceSample{ tx, kGroundFloorY + 15.f, prog, false, PlayerMode::Cube, false });
+        }
+        mem.recordDeathWithTrace(420.f, kGroundFloorY + 15.f, PlayerMode::Cube, false, false, trace);
+        assert(mem.deathLessonCount() == 1);
+
+        // Verify v6 JSON serialization & v5 backward-compatible deserialization!
+        std::string const v6Json = mem.serializeJson();
+        assert(v6Json.find("gd-autopilot-mem-v6") != std::string::npos);
+        LevelMemory memLoaded;
+        assert(memLoaded.deserializeJson(v6Json) && memLoaded.deathLessonCount() == 1);
+
+        MemorySlice slice{};
+        memLoaded.queryWindow(0.f, 1000.f, slice);
+        assert(slice.deathLessons.size() == 1 && slice.deathLessons[0].approachCount >= 4);
+
+        // Attempt 2 (AFTER JUST 1 DEATH!): Live AI MUST immediately pivot onto the upper platform
+        // and report appliedMemoryLesson == true!
+        LivePlanner p2;
+        auto plan2 = p2.plan(s, w, {}, cfg, nullptr, &slice);
+        assert(plan2.survivedHorizon && plan2.appliedMemoryLesson
+            && "Live AI must immediately learn from a single past death and flag appliedMemoryLesson!");
+        float maxY2 = 0.f;
+        for (auto const& pt : plan2.bestPath) maxY2 = std::max(maxY2, pt.y);
+        assert(maxY2 >= kGroundFloorY + 75.f
+            && "Learned DeathLesson must steer Attempt #2 onto the alternate upper platform!");
+    }
+
+    // 2. Spider Mechanics Exact Physics & High-Speed Spider Gauntlet (60/144/240Hz):
+    {
+        // 2a. Open-sky Spider teleport with NO ceiling bound & NO overhead solid MUST die (not fake +300u floor!).
+        SimState skySp{};
+        skySp.x = 100.f; skySp.y = kGroundFloorY + 13.5f; skySp.mode = PlayerMode::Spider;
+        skySp.onGround = true; skySp.hasCeiling = false; skySp.upsideDown = false;
+        std::vector<WorldObject> empty;
+        ActivatedSet act{};
+        PhysicsSim::step(skySp, true, 1.f / 240.f, empty, act, 0.f);
+        assert(!skySp.alive && "Spider teleporting into open sky with no ceiling MUST die!");
+
+        // 2b. Toggle-disabled ceiling block is passed through (groupEffectCount!), while active
+        //     Solid/Passable platforms catch Spider cleanly in both directions (exact GD 2.2091)!
+        int id = 35100;
+        WorldObject toggledPlat = mkBox(id, ObjectKind::Solid, 120.f, 195.f, 90.f, 30.f); // [180..210]
+        toggledPlat.targetGroups[0] = 7;
+        toggledPlat.groupCount = 1;
+        WorldObject realCeil = mkBox(id, ObjectKind::Solid, 120.f, 315.f, 90.f, 30.f); // [300..330]
+        std::vector<WorldObject> passObjs{ toggledPlat, realCeil };
+        SimState spUp{};
+        spUp.x = 110.f; spUp.y = kGroundFloorY + 13.5f; spUp.mode = PlayerMode::Spider;
+        spUp.onGround = true; spUp.hasCeiling = true; spUp.floorY = kGroundFloorY; spUp.ceilingY = 390.f;
+        spUp.groupEffects[0] = ActiveGroupEffect{ 7, 0, 0, 0, 0.f, 1 }; // group 7 toggled OFF!
+        spUp.groupEffectCount = 1;
+        ActivatedSet actP{};
+        PhysicsSim::step(spUp, true, 1.f / 240.f, passObjs, actP, 0.f);
+        assert(spUp.alive && spUp.upsideDown && std::abs(spUp.y - (300.f - 13.5f)) < 1.f
+            && "Spider teleporting UP must pass right through Toggle-disabled blocks!");
+        // Re-enable group 7: downward teleport must now land on top of toggledPlat!
+        spUp.groupEffects[0].disabled = 0;
+        spUp.holding = false;
+        PhysicsSim::step(spUp, true, 1.f / 240.f, passObjs, actP, 0.f);
+        assert(spUp.alive && !spUp.upsideDown && std::abs(spUp.y - (210.f + 13.5f)) < 1.f
+            && "Spider teleporting DOWN must land cleanly once group is re-enabled!");
+
+        // 2c. Circular sawblade corner at Spider landing: AABB overlaps Spider's [87.8..114.8]x[273..300]
+        //     after 1 tick dx=+1.3u, but exact circle radius r=20 misses corner (dist=20.34 > 20) -> MUST survive!
+        WorldObject saw = mkBox(id, ObjectKind::Hazard, 133.5f, 265.f, 40.f, 40.f); // center (133.5, 265), r=20
+        saw.isCircle = true;
+        WorldObject ceilB = mkBox(id, ObjectKind::Solid, 100.f, 315.f, 90.f, 30.f); // bot=300 -> Spider y=286.5
+        std::vector<WorldObject> sawObjs{ saw, ceilB };
+        SimState spSaw{};
+        spSaw.x = 100.f; spSaw.y = kGroundFloorY + 13.5f; spSaw.mode = PlayerMode::Spider;
+        spSaw.onGround = true; spSaw.hasCeiling = true; spSaw.floorY = kGroundFloorY; spSaw.ceilingY = 390.f;
+        ActivatedSet actS{};
+        PhysicsSim::step(spSaw, true, 1.f / 240.f, sawObjs, actS, 0.f);
+        assert(spSaw.alive && "Spider teleport landing outside circular sawblade radius must survive!");
+
+        // 2d. Spider Orb -> Ceiling Yellow Pad immediate activation!
+        WorldObject spOrb = mkBox(id, ObjectKind::SpiderOrb, 110.f, 150.f, 36.f, 36.f);
+        spOrb.facingDown = false; // teleports UP!
+        WorldObject ceilPad = mkBox(id, ObjectKind::YellowPad, 110.f, 296.f, 28.f, 8.f);
+        ceilPad.facingDown = true;
+        WorldObject ceilTop = mkBox(id, ObjectKind::Solid, 110.f, 315.f, 90.f, 30.f);
+        std::vector<WorldObject> orbPadObjs{ spOrb, ceilPad, ceilTop };
+        SimState spO{};
+        spO.x = 108.f; spO.y = 150.f; spO.mode = PlayerMode::Cube; spO.onGround = false;
+        spO.hasCeiling = true; spO.floorY = kGroundFloorY; spO.ceilingY = 390.f;
+        ActivatedSet actO{};
+        PhysicsSim::step(spO, true, 1.f / 240.f, orbPadObjs, actO, 0.f);
+        assert(spO.alive && spO.upsideDown && spO.vy < -500.f
+            && "Spider Orb teleporting onto a ceiling Yellow Pad must trigger the pad immediately!");
+
+        // 2e. Fast 2x/3x Spider Gauntlet (rapid double-teleports + elevated islands + Spider Pads/Orbs) at 60/144/240Hz!
+        int gid = 35200;
+        std::vector<WorldObject> sg;
+        sg.push_back(mkBox(gid, ObjectKind::Solid, 1000.f, kGroundFloorY + 255.f, 2200.f, 30.f)); // ceiling bot=330
+        for (float x = 220.f; x <= 340.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY, false));
+        for (float x = 400.f; x <= 520.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY + 240.f, true));
+        // Mid-island [380..540] forcing rapid double-teleport: ceiling -> mid-island -> ceiling!
+        sg.push_back(mkBox(gid, ObjectKind::Solid, 460.f, kGroundFloorY + 95.f, 160.f, 30.f));
+        for (float x = 400.f; x <= 680.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY, false));
+        sg.push_back(mkBox(gid, ObjectKind::PortalSpeedFaster, 620.f, kGroundFloorY + 120.f, 36.f, 220.f)); // 3x!
+        for (float x = 760.f; x <= 910.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY + 240.f, true));
+        sg.push_back(mkBox(gid, ObjectKind::SpiderPad, 960.f, kGroundFloorY + 4.f, 28.f, 8.f));
+        for (float x = 990.f; x <= 1140.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY, false));
+        for (float x = 1230.f; x <= 1380.f; x += 30.f) sg.push_back(mkSpike(gid, x, kGroundFloorY + 240.f, true));
+        std::sort(sg.begin(), sg.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        for (float hz : { 60.f, 144.f, 240.f }) {
+            LivePlanner planner;
+            BotConfig cfg{};
+            cfg.mode = BotMode::LiveAI; cfg.matchGameFps = true; cfg.detectedGameFps = hz;
+            cfg.lookaheadSeconds = 1.55f; cfg.beamWidth = 32;
+            SimState st{};
+            st.x = 0.f; st.y = kGroundFloorY + 13.5f; st.mode = PlayerMode::Spider; st.onGround = true;
+            st.hasCeiling = true; st.floorY = kGroundFloorY; st.ceilingY = kGroundFloorY + 240.f;
+            st.playerSpeed = 1.1f; st.speedMultiplier = 5.870002f;
+            ActivatedSet actG{};
+            float const dt = 1.f / hz;
+            int const maxSteps = static_cast<int>(5.0f * hz);
+            for (int step = 0; step < maxSteps && st.alive && st.x < 1500.f; ++step) {
+                auto pl = planner.plan(st, sg, {}, cfg);
+                PhysicsSim::step(st, pl.holdButton, dt, sg, actG, 0.f);
+            }
+            assert(st.alive && st.x >= 1500.f && "Spider AI must clear 2x->3x rapid Spider gauntlet at 60/144/240Hz!");
+        }
+    }
+
+    // 3. Dash Orb Exact Physics (Reverse Mode angle, mid-dash Speed Portal, dashMaxDuration/EndBoost) & Course:
+    {
+        // 3a. Reverse Mode angled Dash Orb: rot=-135 (up-left) must move UP & LEFT!
+        int id = 35300;
+        WorldObject revDash = mkBox(id, ObjectKind::DashOrb, 500.f, 150.f, 36.f, 36.f);
+        revDash.rotationDeg = -135.f;
+        std::vector<WorldObject> rObjs{ revDash };
+        SimState rs{};
+        rs.x = 500.f; rs.y = 150.f; rs.goingLeft = true; rs.onGround = false; rs.mode = PlayerMode::Cube;
+        ActivatedSet rAct{};
+        PhysicsSim::step(rs, true, 1.f / 60.f, rObjs, rAct, 0.f);
+        assert(rs.alive && rs.isDashing && rs.x < 498.f && rs.y > 152.f
+            && "Reverse-mode Dash Orb at rot=-135 must dash UP-LEFT!");
+
+        // 3b. Mid-dash Speed Portal immediately accelerates live dash velocity!
+        WorldObject d0 = mkBox(id, ObjectKind::DashOrb, 100.f, 150.f, 36.f, 36.f);
+        WorldObject sp3x = mkBox(id, ObjectKind::PortalSpeedFaster, 120.f, 150.f, 36.f, 120.f);
+        std::vector<WorldObject> spDashObjs{ d0, sp3x };
+        SimState ds{};
+        ds.x = 100.f; ds.y = 150.f; ds.playerSpeed = 0.7f; ds.speedMultiplier = 5.980002f; ds.onGround = false;
+        ActivatedSet dAct{};
+        PhysicsSim::step(ds, true, 1.f / 60.f, spDashObjs, dAct, 0.f);
+        float const xBefore = ds.x;
+        for (int i = 0; i < 6; ++i) PhysicsSim::step(ds, true, 1.f / 60.f, spDashObjs, dAct, 0.f);
+        float const xMid = ds.x;
+        PhysicsSim::step(ds, true, 1.f / 60.f, spDashObjs, dAct, 0.f);
+        float const stepDx = ds.x - xMid;
+        assert(ds.isDashing && ds.playerSpeed > 1.2f && stepDx > 7.2f && xMid > xBefore
+            && "Mid-dash Speed Portal must immediately accelerate active dash velocity!");
+
+        // 3c. GD 2.2 dashMaxDuration auto-stop + dashEndBoost!
+        WorldObject limDash = mkBox(id, ObjectKind::DashOrb, 100.f, 150.f, 36.f, 36.f);
+        limDash.dashMaxDuration = 0.10f;
+        limDash.dashEndBoost = 8.0f;
+        std::vector<WorldObject> limObjs{ limDash };
+        SimState ls{};
+        ls.x = 100.f; ls.y = 150.f; ls.onGround = false;
+        ActivatedSet lAct{};
+        for (int i = 0; i < 10; ++i) PhysicsSim::step(ls, true, 1.f / 60.f, limObjs, lAct, 0.f);
+        assert(!ls.isDashing && ls.vy > 200.f
+            && "GD 2.2 DashRingObject maxDuration must auto-stop dash and apply endBoost!");
+
+        // 3d. Multi-Dash-Orb Release & Gravity-Dash Precision Gauntlet (60/144/240Hz):
+        //     Green angled Dash Orb (-30 deg up) -> release cleanly BEFORE ceiling wall to drop onto platform
+        //     -> Pink GravityDashOrb (0 deg, flips gravity!) -> hold through floor spikes -> S-Block stop -> land!
+        int did = 35400;
+        std::vector<WorldObject> dg;
+        for (float x = 130.f; x <= 1150.f; x += 30.f) dg.push_back(mkSpike(did, x, kGroundFloorY, false));
+        WorldObject gDash = mkBox(did, ObjectKind::DashOrb, 145.f, kGroundFloorY + 42.f, 36.f, 36.f);
+        gDash.rotationDeg = -25.f; // climb up-right
+        dg.push_back(gDash);
+        // Ceiling hazard wall at x=430..490, y=260..350 forces releasing gDash around x=310..370!
+        dg.push_back(mkBox(did, ObjectKind::Solid, 460.f, 305.f, 60.f, 90.f));
+        // Safe landing platform at x=390..570, top=165!
+        dg.push_back(mkBox(did, ObjectKind::Solid, 480.f, 150.f, 180.f, 30.f));
+        // GravityDashOrb at x=605, y=195 -> flips gravity upside-down & dashes straight across into S-Block at x=870!
+        WorldObject pDash = mkBox(did, ObjectKind::GravityDashOrb, 605.f, 195.f, 36.f, 36.f);
+        dg.push_back(pDash);
+        dg.push_back(mkBox(did, ObjectKind::BlockS, 870.f, 195.f, 30.f, 90.f));
+        // Ceiling safe landing runway at x=850..1260, bot=285!
+        dg.push_back(mkBox(did, ObjectKind::Solid, 1055.f, 300.f, 410.f, 30.f));
+        std::sort(dg.begin(), dg.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        for (float hz : { 60.f, 144.f, 240.f }) {
+            LivePlanner planner;
+            BotConfig cfg{};
+            cfg.mode = BotMode::LiveAI; cfg.matchGameFps = true; cfg.detectedGameFps = hz;
+            cfg.lookaheadSeconds = 1.55f; cfg.beamWidth = 32;
+            SimState st{};
+            st.x = 0.f; st.y = kGroundFloorY + 15.f; st.mode = PlayerMode::Cube; st.onGround = true;
+            ActivatedSet actD{};
+            float const dt = 1.f / hz;
+            int const maxSteps = static_cast<int>(5.0f * hz);
+            for (int step = 0; step < maxSteps && st.alive && st.x < 1180.f; ++step) {
+                auto pl = planner.plan(st, dg, {}, cfg);
+                PhysicsSim::step(st, pl.holdButton, dt, dg, actD, 0.f);
+            }
+            assert(st.alive && st.x >= 1180.f && st.upsideDown
+                && "AI must clear angled Dash Orb release + GravityDashOrb + S-Block gauntlet at 60/144/240Hz!");
+        }
+    }
+
+    // 4. Duelo Maestro 2-Player Asymmetric Dual (independent P1/P2 planners, partner speed-portal
+    //    projection, AND independent per-player PracticeSolver P1/P2 death attribution!):
+    {
+        int id = 35600;
+        std::vector<WorldObject> dm;
+        // Divider wall separating Bottom Lane (P1: y=90..240) and Top Lane (P2: y=270..420)
+        dm.push_back(mkBox(id, ObjectKind::Solid, 1000.f, 255.f, 2200.f, 30.f)); // [240..270]
+        dm.push_back(mkBox(id, ObjectKind::Solid, 1000.f, 435.f, 2200.f, 30.f)); // top ceiling [420..450]
+
+        // Bottom Lane (P1): Cube jumps -> Speed 2x portal (ONLY in P1's lane!) -> Ship tunnel!
+        dm.push_back(mkSpike(id, 240.f, 90.f, false));
+        dm.push_back(mkSpike(id, 440.f, 90.f, false));
+        dm.push_back(mkBox(id, ObjectKind::PortalSpeedFast, 560.f, 165.f, 36.f, 110.f)); // 2x ONLY in P1 lane!
+        dm.push_back(mkBox(id, ObjectKind::PortalShip, 660.f, 165.f, 36.f, 110.f));
+        for (float x = 780.f; x <= 1440.f; x += 120.f) {
+            dm.push_back(mkSpike(id, x, 90.f, false));
+            dm.push_back(mkSpike(id, x + 60.f, 240.f, true));
+        }
+
+        // Top Lane (P2): Asymmetric Ball -> UFO -> Spider with COMPLETELY different timings from P1!
+        for (float x = 260.f; x <= 380.f; x += 30.f) dm.push_back(mkSpike(id, x, 270.f, false));
+        for (float x = 470.f; x <= 560.f; x += 30.f) dm.push_back(mkSpike(id, x, 420.f, true));
+        dm.push_back(mkBox(id, ObjectKind::PortalUFO, 660.f, 345.f, 36.f, 110.f));
+        dm.push_back(mkBox(id, ObjectKind::Solid, 860.f, 305.f, 30.f, 70.f));  // bottom pillar
+        dm.push_back(mkBox(id, ObjectKind::Solid, 1080.f, 385.f, 30.f, 70.f)); // top pillar
+        dm.push_back(mkBox(id, ObjectKind::PortalSpider, 1200.f, 345.f, 36.f, 110.f));
+        for (float x = 1310.f; x <= 1430.f; x += 30.f) dm.push_back(mkSpike(id, x, 270.f, false));
+
+        std::sort(dm.begin(), dm.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        for (float hz : { 144.f, 240.f }) {
+            LivePlanner planner1, planner2;
+            BotConfig cfg{};
+            cfg.mode = BotMode::LiveAI; cfg.matchGameFps = true; cfg.detectedGameFps = hz;
+            cfg.lookaheadSeconds = 1.55f; cfg.beamWidth = 32;
+
+            SimState p1{}, p2{};
+            p1.x = 0.f; p1.y = 105.f; p1.mode = PlayerMode::Cube; p1.onGround = true;
+            p1.hasCeiling = true; p1.floorY = 90.f; p1.ceilingY = 420.f;
+            p2.x = 0.f; p2.y = 285.f; p2.mode = PlayerMode::Ball; p2.onGround = true;
+            p2.hasCeiling = true; p2.floorY = 90.f; p2.ceilingY = 420.f;
+
+            ActivatedSet act1{}, act2{};
+            float const dt = 1.f / hz;
+            int const maxSteps = static_cast<int>(5.5f * hz);
+            for (int step = 0; step < maxSteps && p1.alive && p2.alive && p1.x < 1520.f; ++step) {
+                auto plan1 = planner1.plan(p1, dm, {}, cfg);
+                // Project any Speed Portal P1's plan hits onto P2's view (mirrors AutoPilotEngine 2P Dual!).
+                std::vector<WorldObject> dmP2 = dm;
+                for (auto& obj : dmP2) {
+                    if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
+                        && !act2.contains(obj.uniqueId)) {
+                        for (auto const& pt : plan1.bestPath) {
+                            if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
+                                && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
+                                obj.hitbox.minY = 90.f;
+                                obj.hitbox.maxY = 450.f;
+                                break;
+                            }
+                        }
+                    }
+                }
+                auto plan2 = planner2.plan(p2, dmP2, {}, cfg);
+
+                float const prevSpeed1 = p1.playerSpeed;
+                PhysicsSim::step(p1, plan1.holdButton, dt, dm, act1, 0.f, false);
+                if (std::abs(p1.playerSpeed - prevSpeed1) > 0.02f) {
+                    // Global GD Speed Portal propagation to P2!
+                    p2.playerSpeed = p1.playerSpeed;
+                    p2.speedMultiplier = p1.speedMultiplier;
+                }
+                PhysicsSim::step(p2, plan2.holdButton, dt, dm, act2, 0.f, true);
+            }
+            assert(p1.alive && p2.alive && p1.x >= 1520.f && p2.x >= 1520.f
+                && "Duelo Maestro 2-Player Asymmetric Dual (Cube/Ship + Ball/UFO/Spider + shared speed portal) must pass!");
+        }
+
+        // Verify independent P1/P2 PracticeSolver isolation: P2 death mutates ONLY solverP2!
+        PracticeSolver solver1, solver2;
+        BotConfig hcfg{};
+        hcfg.mode = BotMode::Hybrid;
+        hcfg.maxAttemptsPerCheckpoint = 12;
+        solver1.onCheckpointPlaced(400, 800.f, 165.f, false, PlayerMode::Ship);
+        solver2.onCheckpointPlaced(400, 800.f, 345.f, false, PlayerMode::UFO);
+        for (int i = 0; i < 3; ++i) {
+            solver1.onRespawnAtCheckpoint(400);
+            solver2.onRespawnAtCheckpoint(400);
+            solver2.observeAppliedInput(450, true);
+            solver2.observeAppliedInput(470, false);
+            solver2.onPlayerDeath(620, 1020.f, 345.f, PlayerMode::UFO, hcfg);
+        }
+        assert(!solver1.decideInput(500).has_value()
+            && "P2 death must NEVER mutate P1's PracticeSolver in 2-Player Dual!");
+        assert(solver2.decideInput(500).has_value()
+            && "P2 death must engage solverP2 on P2's independent controls!");
+    }
+
+    std::cout << "[PASS] testDeathLearningSpiderDashAndDueloMaestroV219\n";
+}
+
 } // namespace
 
 int main() {
@@ -5468,6 +5833,7 @@ int main() {
     testAll22MainLevelsGauntletV216();
     testBloodbathAndCataclysmBallV217();
     testBloodbathTransitionAndSolverV218();
-    std::cout << "All GD AutoPilot v2.18.0 core tests passed!\n";
+    testDeathLearningSpiderDashAndDueloMaestroV219();
+    std::cout << "All GD AutoPilot v2.19.0 core tests passed!\n";
     return 0;
 }

@@ -428,6 +428,13 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         if (entry.enhancedPtr) {
             wo.isMultiActivate = entry.enhancedPtr->m_isMultiActivate;
         }
+        if (kind == ObjectKind::DashOrb || kind == ObjectKind::GravityDashOrb) {
+            if (auto* dashObj = typeinfo_cast<DashRingObject*>(obj)) {
+                wo.dashEndBoost = dashObj->m_endBoost;
+                wo.dashMaxDuration = std::max(0.f, dashObj->m_maxDuration);
+                wo.dashAllowCollide = dashObj->m_allowCollide;
+            }
+        }
 
         if (obj->m_objectRadius > 0.1f) {
             float scale = std::max(std::abs(obj->m_scaleX), std::abs(obj->m_scaleY));
@@ -628,8 +635,20 @@ SimState LevelScanner::extractPlayerState(
         : 0.f;
 
     s.isDashing = player->m_isDashing;
-    // PlayerObject::m_dashAngle is stored in DEGREES (converted via * 0.017453f in startDashing).
-    s.dashAngleRad = static_cast<float>(player->m_dashAngle) * (3.14159265358979323846f / 180.f);
+    if (s.isDashing) {
+        // Exact GD 2.2091: m_dashY stores sin(rad)/|cos(rad)| == tan(clampedAngle) across Forward,
+        // Reverse (goingLeft), Rotate-trigger, and Teleport-redirected dashes!
+        s.dashAngleRad = std::atan(static_cast<float>(player->m_dashY));
+        if (player->m_dashStartTime > 0.0 && player->m_totalTime >= player->m_dashStartTime) {
+            s.dashElapsed = static_cast<float>(player->m_totalTime - player->m_dashStartTime);
+        }
+        if (player->m_dashRing) {
+            s.dashMaxDuration = std::max(0.f, player->m_dashRing->m_maxDuration);
+            s.dashEndBoost = player->m_dashRing->m_endBoost;
+        }
+    } else {
+        s.dashAngleRad = static_cast<float>(player->m_dashAngle) * (3.14159265358979323846f / 180.f);
+    }
     s.dashSpeed = PhysicsSim::horizontalSpeed(s);
     s.dartSlide = (player->m_stateDartSlide > 0);
     s.hitHeadSafe = (player->m_stateHitHead > 0);

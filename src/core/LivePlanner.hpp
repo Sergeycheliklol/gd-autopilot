@@ -49,6 +49,7 @@ private:
         float dangerExposure = 0.f;
         float stepActionPenalty = 0.f;
         float portalBonus = 0.f;
+        float lessonPenalty = 0.f;
         float score = 0.f;
         int elevatedGroundSteps = 0;
 
@@ -118,6 +119,7 @@ private:
         bool hasGlobalWarp = false;
         bool hasMoving = false;
         bool hasAnyOrb = false;
+        bool hasDashOrb = false;
         bool hasTriggerSwitch = false;
         float maxObjWidth = 60.f;
         float maxMoveMarginX = 0.f;
@@ -143,7 +145,7 @@ private:
     ) noexcept;
 
     static float evaluateNode(
-        BeamNode const& node,
+        BeamNode& node,
         float horizonSec,
         BandInfo const& band,
         std::span<DeathZone const> deathZones,

@@ -35,6 +35,7 @@ private:
     bool m_lastTrajSurvived = true;
     bool m_lastBadgeEnabled = false;
     bool m_lastBadgeHolding = false;
+    bool m_lastBadgeHoldingP2 = false;
     int m_framesSinceTextUpdate = 999;
     int m_framesSinceTrajDraw = 999;
 };

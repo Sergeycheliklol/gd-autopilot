@@ -104,23 +104,25 @@ void LevelMemory::recordDeathWithTrace(
 ) {
     upsertDangerZone(deathX, deathY, 22.f, 1, false);
 
-    // Extract up to 4 upstream approach points (~0.08s, ~0.18s, ~0.32s, ~0.48s before death)
-    // in the same gamemode so LivePlanner learns the causal mistake BEFORE reaching the hazard,
-    // without ever leaking UFO tunnel penalties backward into a different earlier mode (e.g. Spider)!
-    std::array<ApproachPoint, 4> extracted{};
+    // Extract up to 6 upstream approach points (~0.08s..~0.88s before death) in the same gamemode
+    // so LivePlanner fixes causal jump/orb/altitude mistakes nearly a full second before impact,
+    // without ever leaking penalties backward into a different earlier mode!
+    std::array<ApproachPoint, DeathLesson::kMaxApproach> extracted{};
     uint8_t extractedCount = 0;
     if (!recentTrace.empty()) {
         int const endProg = recentTrace.back().progress;
-        static constexpr int kLeadProg[4] = { 38, 86, 154, 230 }; // 0.08s, 0.18s, 0.32s, 0.48s @ 480/s
-        for (int k = 0; k < 4; ++k) {
+        static constexpr int kLeadProg[DeathLesson::kMaxApproach] = {
+            38, 77, 134, 211, 307, 422 // 0.08s, 0.16s, 0.28s, 0.44s, 0.64s, 0.88s @ 480/s
+        };
+        for (size_t k = 0; k < DeathLesson::kMaxApproach; ++k) {
             int const targetProg = endProg - kLeadProg[k];
             int bestIdx = -1;
-            int bestDiff = 32; // within +-0.067s
+            int bestDiff = 36; // within +-0.075s
             for (int i = static_cast<int>(recentTrace.size()) - 1; i >= 0; --i) {
                 auto const& s = recentTrace[static_cast<size_t>(i)];
                 if (s.mode != mode) continue;
                 float const distToDeath2 = (s.x - deathX) * (s.x - deathX) + (s.y - deathY) * (s.y - deathY);
-                if (distToDeath2 < 22.f * 22.f) continue;
+                if (distToDeath2 < 20.f * 20.f) continue;
                 int diff = std::abs(s.progress - targetProg);
                 if (diff < bestDiff) {
                     bestDiff = diff;
@@ -133,7 +135,7 @@ void LevelMemory::recordDeathWithTrace(
                 for (uint8_t e = 0; e < extractedCount; ++e) {
                     float dx = extracted[e].x - s.x;
                     float dy = extracted[e].y - s.y;
-                    if (dx * dx + dy * dy < 26.f * 26.f) {
+                    if (dx * dx + dy * dy < 24.f * 24.f) {
                         dup = true;
                         break;
                     }
@@ -436,7 +438,7 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
-    oss << "{\"format\":\"gd-autopilot-mem-v5\",\"danger\":[";
+    oss << "{\"format\":\"gd-autopilot-mem-v6\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
         if (i > 0) oss << ',';
@@ -462,7 +464,7 @@ std::string LevelMemory::serializeJson() const {
         oss << '[' << l.deathX << ',' << l.deathY << ',' << static_cast<int>(l.mode) << ','
             << (l.upsideDown ? 1 : 0) << ',' << (l.wasHolding ? 1 : 0) << ','
             << l.failCount << ',' << static_cast<int>(l.approachCount);
-        for (uint8_t k = 0; k < l.approachCount && k < 4; ++k) {
+        for (uint8_t k = 0; k < l.approachCount && k < DeathLesson::kMaxApproach; ++k) {
             oss << ',' << l.approach[k].x << ',' << l.approach[k].y << ','
                 << (l.approach[k].holding ? 1 : 0);
         }
@@ -492,10 +494,10 @@ void parseNestedTuples(
         size_t close = json.find(']', i + 1);
         if (close == std::string::npos) break;
 
-        double vals[20]{};
+        double vals[32]{};
         int count = 0;
         size_t cur = i + 1;
-        while (cur < close && count < 20) {
+        while (cur < close && count < 32) {
             char* endPtr = nullptr;
             vals[count] = std::strtod(json.c_str() + cur, &endPtr);
             if (!endPtr || endPtr == json.c_str() + cur) break;
@@ -511,10 +513,11 @@ void parseNestedTuples(
 } // namespace
 
 bool LevelMemory::deserializeJson(std::string const& json) {
-    // Accept v4 (backward-compatible) and v5 (with causal DeathLessons).
+    // Accept v4, v5 (4 approach pts), and v6 (6 approach pts, 0.88s causal horizon).
     bool const isV4 = (json.find("gd-autopilot-mem-v4") != std::string::npos);
     bool const isV5 = (json.find("gd-autopilot-mem-v5") != std::string::npos);
-    if (!isV4 && !isV5) {
+    bool const isV6 = (json.find("gd-autopilot-mem-v6") != std::string::npos);
+    if (!isV4 && !isV5 && !isV6) {
         return false;
     }
     clear();
@@ -552,7 +555,7 @@ bool LevelMemory::deserializeJson(std::string const& json) {
         }
     });
 
-    if (isV5) {
+    if (isV5 || isV6) {
         parseNestedTuples(json, "\"lessons\"", [&](double const* v, int n) {
             if (n >= 7 && m_deathLessons.size() < kMaxDeathLessons) {
                 DeathLesson l{};
@@ -563,7 +566,7 @@ bool LevelMemory::deserializeJson(std::string const& json) {
                 l.upsideDown = (v[3] > 0.5);
                 l.wasHolding = (v[4] > 0.5);
                 l.failCount = std::clamp(static_cast<int>(v[5]), 1, 8);
-                int cnt = std::clamp(static_cast<int>(v[6]), 0, 4);
+                int cnt = std::clamp(static_cast<int>(v[6]), 0, static_cast<int>(DeathLesson::kMaxApproach));
                 uint8_t loaded = 0;
                 for (int k = 0; k < cnt; ++k) {
                     int base = 7 + k * 3;

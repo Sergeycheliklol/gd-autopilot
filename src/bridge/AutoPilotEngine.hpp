@@ -20,9 +20,12 @@ struct HudSnapshot {
     bool safeMode = true;
     bool isPlatformer = false;
     bool holdingP1 = false;
+    bool holdingP2 = false;
+    bool isTwoPlayerDual = false;
     bool hasSavedMacro = false;
     bool usingMutatedTrial = false;
     bool survivedHorizon = true;
+    bool appliedMemoryLesson = false;
     BotMode mode = BotMode::Hybrid;
     PlayerMode playerMode = PlayerMode::Cube;
     int currentTick = 0;
@@ -158,6 +161,7 @@ public:
     // Telemetry & debug rendering data
     [[nodiscard]] HudSnapshot hudSnapshot() const;
     [[nodiscard]] PlanResult const& lastPlan() const noexcept { return m_lastPlan; }
+    [[nodiscard]] PlanResult const& lastPlanP2() const noexcept { return m_lastPlanP2; }
     [[nodiscard]] uint64_t planVersion() const noexcept { return m_planVersion; }
 
 private:
@@ -189,6 +193,7 @@ private:
     LivePlanner m_planner{};
     LivePlanner m_plannerP2{};
     PracticeSolver m_solver{};
+    PracticeSolver m_solverP2{};
     LevelMemory m_memory{};
 
     MacroManager m_recordingMacro{};
@@ -228,8 +233,14 @@ private:
     bool m_prevMini = false;
     bool m_prevIsDashing = false;
     bool m_prevDualMode = false;
+    bool m_wasTwoPlayerDualActive = false;
     bool m_prevDualP2OnGround = true;
     bool m_prevDualP2IsDashing = false;
+    bool m_prevDualP2UpsideDown = false;
+    bool m_prevDualP2Mini = false;
+    PlayerMode m_prevDualP2Mode = PlayerMode::Cube;
+    float m_prevPlayerSpeed = 0.9f;
+    float m_prevDualP2Speed = 0.9f;
     PlayerMode m_prevPlayerMode = PlayerMode::Cube;
     void* m_prevTouchingOrbP1 = nullptr;
     int m_prevTouchingOrbCountP1 = 0;
@@ -241,6 +252,7 @@ private:
     bool m_prevUpsideDownP2 = false;
     bool m_prevMiniP2 = false;
     bool m_prevIsDashingP2 = false;
+    float m_prevPlayerSpeedP2 = 0.9f;
     PlayerMode m_prevPlayerModeP2 = PlayerMode::Cube;
     void* m_prevTouchingOrbP2 = nullptr;
     int m_prevTouchingOrbCountP2 = 0;
@@ -256,13 +268,19 @@ private:
     MemorySlice m_memorySliceScratch{};
     std::vector<RunBreadcrumb> m_runBreadcrumbs;
     std::vector<TraceSample> m_recentTrace;
+    std::vector<TraceSample> m_recentTraceP2;
     std::unordered_set<int> m_seenUsedRingsP1;
     std::unordered_set<int> m_seenUsedRingsP2;
     int m_lastClickedOrbId = 0;
     int m_lastClickedOrbProgress = -1;
+    int m_lastClickedOrbIdP2 = 0;
+    int m_lastClickedOrbProgressP2 = -1;
     int m_lastSolverOverrideProgress = -10000;
+    int m_lastSolverOverrideProgressP2 = -10000;
     float m_lastClickedOrbX = 0.f;
     float m_lastClickedOrbY = 0.f;
+    float m_lastClickedOrbXP2 = 0.f;
+    float m_lastClickedOrbYP2 = 0.f;
     PlanResult m_lastPlan{};
     PlanResult m_lastPlanP2{};
 };

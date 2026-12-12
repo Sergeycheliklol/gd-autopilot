@@ -54,9 +54,11 @@ struct ApproachPoint {
 };
 
 // Structured lesson learned from a real death in Live AI or Hybrid Mode:
-// stores both the exact death spot (x, y, mode, gravity, action) AND up to 4 upstream approach
-// points (0.08s..0.48s before impact) so the planner avoids repeating the causal mistake early!
+// stores both the exact death spot (x, y, mode, gravity, action) AND up to 6 upstream approach
+// points (0.08s..0.88s before impact) so the planner avoids repeating the causal mistake early!
 struct DeathLesson {
+    static constexpr size_t kMaxApproach = 6;
+
     float deathX = 0.f;
     float deathY = 0.f;
     PlayerMode mode = PlayerMode::Cube;
@@ -64,7 +66,7 @@ struct DeathLesson {
     bool wasHolding = false;
     int failCount = 1;
     uint8_t approachCount = 0;
-    std::array<ApproachPoint, 4> approach{};
+    std::array<ApproachPoint, kMaxApproach> approach{};
 };
 
 // Compact window query passed into LivePlanner::plan (typically 0..8 entries, zero hot overhead).

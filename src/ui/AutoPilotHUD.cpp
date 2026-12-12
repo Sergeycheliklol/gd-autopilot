@@ -90,12 +90,14 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         bool const needTextUpdate = (m_framesSinceTextUpdate >= textStride)
             || (pv != m_lastTextPlanVersion)
             || (snap.enabled != m_lastBadgeEnabled)
-            || (snap.holdingP1 != m_lastBadgeHolding);
+            || (snap.holdingP1 != m_lastBadgeHolding)
+            || (snap.holdingP2 != m_lastBadgeHoldingP2);
         if (needTextUpdate) {
             m_framesSinceTextUpdate = 0;
             m_lastTextPlanVersion = pv;
             m_lastBadgeEnabled = snap.enabled;
             m_lastBadgeHolding = snap.holdingP1;
+            m_lastBadgeHoldingP2 = snap.holdingP2;
 
             std::string safeTag = snap.safeMode ? " [SAFE]" : " [UNSAFE]";
             std::string titleText;
@@ -105,6 +107,13 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
             } else if (snap.isPlatformer) {
                 titleText = "AUTOPILOT (CLASSIC ONLY)";
                 titleColor = ccc3(255, 195, 70);
+            } else if (snap.isTwoPlayerDual) {
+                titleText = fmt::format("{} 2P[{}{}]",
+                    botModeToDisplayName(snap.mode),
+                    snap.holdingP1 ? "1" : "-",
+                    snap.holdingP2 ? "2" : "-"
+                );
+                titleColor = snap.survivedHorizon ? ccc3(95, 255, 145) : ccc3(255, 185, 75);
             } else {
                 titleText = fmt::format("{} {}{}",
                     botModeToDisplayName(snap.mode),
@@ -219,6 +228,26 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
     if (!plan.bestPath.empty()) {
         auto const& endPt = plan.bestPath.back();
         m_worldDrawNode->drawDot(CCPoint{ endPt.x, endPt.y }, 3.2f, bestColor);
+    }
+
+    // In 2-Player Dual Mode (e.g. Duelo Maestro), also render P2's independent trajectory in cyan!
+    if (snap.isTwoPlayerDual) {
+        auto const& plan2 = engine.lastPlanP2();
+        ccColor4F p2Color = plan2.survivedHorizon
+            ? ccc4f(0.15f, 0.85f, 1.0f, 0.88f)
+            : ccc4f(1.0f, 0.45f, 0.15f, 0.88f);
+        for (size_t i = 1; i < plan2.bestPath.size(); ++i) {
+            m_worldDrawNode->drawSegment(
+                CCPoint{ plan2.bestPath[i - 1].x, plan2.bestPath[i - 1].y },
+                CCPoint{ plan2.bestPath[i].x, plan2.bestPath[i].y },
+                1.6f,
+                p2Color
+            );
+        }
+        if (!plan2.bestPath.empty()) {
+            auto const& end2 = plan2.bestPath.back();
+            m_worldDrawNode->drawDot(CCPoint{ end2.x, end2.y }, 3.0f, p2Color);
+        }
     }
 }
 
