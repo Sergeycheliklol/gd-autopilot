@@ -3812,6 +3812,167 @@ void testAdaptiveGameFpsAndDeathLearningV214() {
     std::cout << "[PASS] testAdaptiveGameFpsAndDeathLearningV214\n";
 }
 
+void testTriggerTouchDoorAndGeometricalDominatorV215() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Geometrical Dominator 84%-85% Moving Wall Door:
+    //    UFO exits under a sawblade, MUST dip down toward a floor spike to touch the green switch
+    //    (2 Touch-Triggered Move triggers sliding upper half +90u up & lower half -90u down over 0.40s),
+    //    then fly cleanly through the opened gap in the vertical brick wall on Attempt #1!
+    {
+        int uid = 10400;
+        std::vector<WorldObject> world;
+
+        // Overhead sawblade at X=27480, Y=455 (forces UFO downward slightly after portal)
+        WorldObject saw = makeBox(uid++, ObjectKind::Hazard, 27480.f, 455.f, 46.f, 46.f);
+        saw.isCircle = true;
+        world.push_back(saw);
+
+        // Floor spike right beneath the green switch (X=27585, Y=216)
+        world.push_back(makeBox(uid++, ObjectKind::Hazard, 27585.f, 216.f, 10.f, 16.f));
+
+        // Green diamond switch at X=27585, Y=275: two Touch-Triggered Move triggers (ID 901)
+        WorldObject swUp = makeBox(uid++, ObjectKind::TriggerTouch, 27585.f, 275.f, 32.f, 32.f);
+        swUp.triggerActions[0] = TriggerAction{ 10, 0.f, +95.f, 0.35f, false, false };
+        swUp.triggerActionCount = 1;
+        world.push_back(swUp);
+
+        WorldObject swDown = makeBox(uid++, ObjectKind::TriggerTouch, 27585.f, 275.f, 32.f, 32.f);
+        swDown.triggerActions[0] = TriggerAction{ 11, 0.f, -95.f, 0.35f, false, false };
+        swDown.triggerActionCount = 1;
+        world.push_back(swDown);
+
+        // Solid vertical brick barrier at X=27700 spanning floor Y=210 to ceiling Y=510 (NO gap unless opened!)
+        for (float cy = 225.f; cy <= 345.f; cy += 30.f) {
+            WorldObject b = makeBox(uid++, ObjectKind::Solid, 27700.f, cy, 30.f, 30.f);
+            b.targetGroups[0] = 11;
+            b.groupCount = 1;
+            world.push_back(b);
+        }
+        for (float cy = 375.f; cy <= 495.f; cy += 30.f) {
+            WorldObject b = makeBox(uid++, ObjectKind::Solid, 27700.f, cy, 30.f, 30.f);
+            b.targetGroups[0] = 10;
+            b.groupCount = 1;
+            world.push_back(b);
+        }
+
+        SimState s{};
+        s.x = 27420.f; s.y = 390.f; s.vy = 0.f;
+        s.mode = PlayerMode::UFO; s.onGround = false;
+        s.hasCeiling = true; s.floorY = 210.f; s.ceilingY = 510.f;
+        s.playerSpeed = 0.9f; s.speedMultiplier = 5.77000189f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = 240.f;
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        ActivatedSet act{};
+        PlanResult lp{};
+        int tsr = 0, psf = 0;
+        bool hold = false;
+
+        // Track live world simulation (mirroring GD's real Move triggers once touched!)
+        std::vector<WorldObject> liveWorld = world;
+        bool sw1Hit = false, sw2Hit = false;
+        float sw1Elapsed = 0.f, sw2Elapsed = 0.f;
+
+        for (int tick = 0; tick < 240 * 2 && s.alive && s.x < 27810.f; ++tick) {
+            int frame = tick * 2;
+
+            // Update real world barrier positions once the switch has been touched (just like GD!)
+            if (sw1Hit) sw1Elapsed += 1.f / 240.f;
+            if (sw2Hit) sw2Elapsed += 1.f / 240.f;
+            for (size_t i = 0; i < world.size(); ++i) {
+                liveWorld[i] = world[i];
+                if (act.contains(world[i].uniqueId)) liveWorld[i].alreadyActivated = true;
+                if (world[i].groupCount > 0) {
+                    if (world[i].targetGroups[0] == 10 && sw1Hit) {
+                        float p = std::min(1.f, sw1Elapsed / 0.35f);
+                        liveWorld[i].hitbox.minY += 95.f * p;
+                        liveWorld[i].hitbox.maxY += 95.f * p;
+                        liveWorld[i].vy = (sw1Elapsed < 0.35f) ? (95.f / 0.35f) : 0.f;
+                    } else if (world[i].targetGroups[0] == 11 && sw2Hit) {
+                        float p = std::min(1.f, sw2Elapsed / 0.35f);
+                        liveWorld[i].hitbox.minY -= 95.f * p;
+                        liveWorld[i].hitbox.maxY -= 95.f * p;
+                        liveWorld[i].vy = (sw2Elapsed < 0.35f) ? (-95.f / 0.35f) : 0.f;
+                    }
+                }
+            }
+
+            if (tsr == 0 || tsr >= 2 || !lp.survivedHorizon) {
+                // Pass live state with empty groupEffects (liveWorld already has real updated coords!)
+                SimState planSt = s;
+                planSt.groupEffectCount = 0;
+                lp = planner.plan(planSt, liveWorld, {}, cfg);
+                psf = frame;
+                tsr = 0;
+            }
+            float stepUnitsF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t idx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - psf) / stepUnitsF));
+            hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            ++tsr;
+
+            SimState stepSt = s;
+            stepSt.groupEffectCount = 0;
+            PhysicsSim::step(stepSt, hold, 1.f / 240.f, liveWorld, act, 0.f);
+            s = stepSt;
+            if (!sw1Hit && act.contains(swUp.uniqueId)) sw1Hit = true;
+            if (!sw2Hit && act.contains(swDown.uniqueId)) sw2Hit = true;
+        }
+
+        assert(sw1Hit && sw2Hit
+            && "AI MUST deliberately dip down to hit Geometrical Dominator 84% green Move-trigger switch!");
+        assert(s.alive && s.x >= 27800.f
+            && "AI MUST fly cleanly through the opened moving-wall barrier on Attempt #1!");
+    }
+
+    // 2. Touch Toggle Door (disable solid barrier) AND CustomRing TriggerOrb (click to disable barrier):
+    {
+        int uid = 10500;
+        std::vector<WorldObject> world;
+        WorldObject orb = makeBox(uid++, ObjectKind::TriggerOrb, 220.f, 145.f, 36.f, 36.f);
+        orb.triggerActions[0] = TriggerAction{ 25, 0.f, 0.f, 0.f, true, false };
+        orb.triggerActionCount = 1;
+        world.push_back(orb);
+
+        // Tall unjumpable wall (Y=90..390) in group 25 — can ONLY be passed by clicking TriggerOrb!
+        for (float cy = 105.f; cy <= 375.f; cy += 30.f) {
+            WorldObject b = makeBox(uid++, ObjectKind::Solid, 340.f, cy, 30.f, 30.f);
+            b.targetGroups[0] = 25;
+            b.groupCount = 1;
+            world.push_back(b);
+        }
+
+        SimState st{};
+        st.x = 120.f; st.y = 145.f; st.vy = 0.f;
+        st.mode = PlayerMode::Ship; st.onGround = false;
+        st.hasCeiling = true; st.floorY = 90.f; st.ceilingY = 390.f;
+        st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 28;
+        PlanResult plan = planner.plan(st, world, {}, cfg);
+        assert(plan.survivedHorizon
+            && "LivePlanner MUST click CustomRing TriggerOrb (ID 1594) to disable a blocking Toggle barrier!");
+    }
+
+    std::cout << "[PASS] testTriggerTouchDoorAndGeometricalDominatorV215\n";
+}
+
 } // namespace
 
 int main() {
@@ -3841,6 +4002,7 @@ int main() {
     testAmethystOpeningAndUfoOrbPhysicsV212();
     testAmethystSpiderNoFlipUnderCeilingV213();
     testAdaptiveGameFpsAndDeathLearningV214();
-    std::cout << "All GD AutoPilot v2.14.0 core tests passed!\n";
+    testTriggerTouchDoorAndGeometricalDominatorV215();
+    std::cout << "All GD AutoPilot v2.15.0 core tests passed!\n";
     return 0;
 }

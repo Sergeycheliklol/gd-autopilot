@@ -49,6 +49,7 @@ public:
         return m_yDynamicObjects.size() + m_xBoundedDynamic.size() + m_dynamicObjects.size();
     }
     [[nodiscard]] size_t indexedUnboundedDynamicCount() const noexcept { return m_dynamicObjects.size(); }
+    [[nodiscard]] size_t indexedTriggerSwitchCount() const noexcept { return m_triggerSwitchCount; }
 
 private:
     struct IndexedObj {
@@ -113,6 +114,7 @@ private:
     std::unordered_map<int, std::vector<uint32_t>> m_xDynBuckets;
     std::vector<IndexedObj> m_dynamicObjects;    // Truly unbounded-X moving objects (lockX/Follow/Rotate/Area).
     uint32_t m_querySeq = 0;
+    size_t m_triggerSwitchCount = 0;
     bool m_hasReverseOrTeleport = false;
 };
 

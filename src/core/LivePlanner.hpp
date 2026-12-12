@@ -118,6 +118,7 @@ private:
         bool hasGlobalWarp = false;
         bool hasMoving = false;
         bool hasAnyOrb = false;
+        bool hasTriggerSwitch = false;
         float maxObjWidth = 60.f;
         float maxMoveMarginX = 0.f;
     };

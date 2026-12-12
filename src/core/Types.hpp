@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -82,7 +83,8 @@ enum class ObjectKind : uint8_t {
     DashOrb,
     GravityDashOrb,
     TeleportOrb,
-    TriggerOrb, // CustomRing (ID 1594): toggles/spawns group triggers on click
+    TriggerOrb,   // CustomRing (ID 1594): toggles/spawns group triggers on click
+    TriggerTouch, // Touch-triggered Move(901)/Toggle(1049)/Spawn(1268) or Collectible switch (Geometrical Dominator 84%!)
 
     // Gamemode portals
     PortalCube,
@@ -111,6 +113,24 @@ enum class ObjectKind : uint8_t {
     PortalSpeedFast,
     PortalSpeedFaster,
     PortalSpeedFastest
+};
+
+struct TriggerAction {
+    int16_t groupId = 0;
+    float moveX = 0.f;
+    float moveY = 0.f;
+    float duration = 0.f; // seconds for Move transition (0 = instant)
+    bool isToggle = false;
+    bool toggleActivate = false; // false = disable target group (open barrier), true = enable
+};
+
+struct ActiveGroupEffect {
+    int16_t groupId = 0;
+    int16_t moveX = 0;
+    int16_t moveY = 0;
+    uint16_t durationMs = 0;
+    float elapsed = 0.f;
+    uint8_t disabled = 0;
 };
 
 struct WorldObject {
@@ -144,6 +164,12 @@ struct WorldObject {
     // Live velocity (units/sec) for dynamically moving objects (Move triggers / Boss lasers).
     float vx = 0.f;
     float vy = 0.f;
+
+    // Interactive trigger-group links (only populated for objects affected by a Touch/Orb trigger!).
+    std::array<int16_t, 4> targetGroups{};
+    uint8_t groupCount = 0;
+    std::array<TriggerAction, 2> triggerActions{};
+    uint8_t triggerActionCount = 0;
 };
 
 inline constexpr float kGroundFloorY = 90.0f;
@@ -194,6 +220,10 @@ struct SimState {
     float floorY = kGroundFloorY;
     float ceilingY = 3000.f;
     bool hasCeiling = false;
+
+    // Active Move/Toggle group effects triggered inside this simulated branch (compact 64-byte POD!).
+    std::array<ActiveGroupEffect, 4> groupEffects{};
+    uint8_t groupEffectCount = 0;
 
     // Outcome
     bool alive = true;

@@ -62,6 +62,7 @@ void LevelScanner::clear() {
     m_xDynBuckets.clear();
     m_dynamicObjects.clear();
     m_querySeq = 0;
+    m_triggerSwitchCount = 0;
     m_hasReverseOrTeleport = false;
 }
 
@@ -131,6 +132,7 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
         case GameObjectType::GravityDashRing: return ObjectKind::GravityDashOrb;
         case GameObjectType::TeleportOrb:     return ObjectKind::TeleportOrb;
         case GameObjectType::CustomRing:      return ObjectKind::TriggerOrb;
+        case GameObjectType::Collectible:     return ObjectKind::TriggerTouch;
 
         case GameObjectType::CubePortal:   return ObjectKind::PortalCube;
         case GameObjectType::ShipPortal:   return ObjectKind::PortalShip;
@@ -168,6 +170,9 @@ ObjectKind LevelScanner::classifyObject(GameObject* obj) noexcept {
                 case 202:  return ObjectKind::PortalSpeedFast;
                 case 203:  return ObjectKind::PortalSpeedFaster;
                 case 1334: return ObjectKind::PortalSpeedFastest;
+                case 901:  return ObjectKind::TriggerTouch; // Touch-triggered Move (Geometrical Dominator doors!)
+                case 1049: return ObjectKind::TriggerTouch; // Touch-triggered Toggle
+                case 1268: return ObjectKind::TriggerTouch; // Touch-triggered Spawn
                 case 1917: return ObjectKind::TriggerReverse;
                 case 1935: return ObjectKind::TriggerTimeWarp;
                 case 2066: return ObjectKind::TriggerGravity;
@@ -196,10 +201,42 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
     // Cuts per-replan dynamic object scans on GRIEF/Amethyst/CraZy III by 50x-250x with zero missed objects!
     std::unordered_map<int, GroupMotionBounds> motionGroups;
     motionGroups.reserve(512);
+    std::unordered_map<int, std::vector<TriggerAction>> spawnedActionsByGroup;
+    std::vector<std::pair<int, int>> spawnedSpawns; // (holderGroup, targetGroup)
     bool hasGlobalAreaMotion = false;
     for (auto* obj : objects) {
         if (!obj || obj->m_objectType != GameObjectType::Modifier) continue;
         int const oid = obj->m_objectID;
+        if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
+            if (eff->m_isSpawnTriggered && obj->m_groupCount > 0 && obj->m_groups && obj->m_groupCount <= 10) {
+                auto const& grpArr = *obj->m_groups;
+                if (oid == 901 && eff->m_targetGroupID > 0
+                    && (std::abs(eff->m_moveOffset.x) >= 1e-2f || std::abs(eff->m_moveOffset.y) >= 1e-2f)) {
+                    TriggerAction act{};
+                    act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
+                    act.moveX = eff->m_moveOffset.x;
+                    act.moveY = eff->m_moveOffset.y;
+                    act.duration = std::max(0.f, eff->m_duration);
+                    for (int gi = 0; gi < obj->m_groupCount; ++gi) {
+                        auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
+                        if (vec.size() < 4) vec.push_back(act);
+                    }
+                } else if (oid == 1049 && eff->m_targetGroupID > 0) {
+                    TriggerAction act{};
+                    act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
+                    act.isToggle = true;
+                    act.toggleActivate = eff->m_activateGroup;
+                    for (int gi = 0; gi < obj->m_groupCount; ++gi) {
+                        auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
+                        if (vec.size() < 4) vec.push_back(act);
+                    }
+                } else if (oid == 1268 && eff->m_targetGroupID > 0) {
+                    for (int gi = 0; gi < obj->m_groupCount; ++gi) {
+                        spawnedSpawns.push_back({ static_cast<int>(grpArr[static_cast<size_t>(gi)]), eff->m_targetGroupID });
+                    }
+                }
+            }
+        }
         if (!isMotionTriggerId(oid)) continue;
         if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
             if (oid == 901) {
@@ -245,6 +282,80 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         }
     }
 
+    // Resolve 1 level of Spawn -> Spawn chaining for touch-triggered/orb-triggered door mechanisms.
+    for (auto const& [holderGrp, targetGrp] : spawnedSpawns) {
+        if (auto it = spawnedActionsByGroup.find(targetGrp); it != spawnedActionsByGroup.end()) {
+            auto& dst = spawnedActionsByGroup[holderGrp];
+            for (auto const& act : it->second) {
+                if (dst.size() < 4) dst.push_back(act);
+            }
+        }
+    }
+
+    // Collect every group ID affected by an interactive player-touch / orb switch so we tag ONLY
+    // the few relevant wall/door/hazard objects with zero overhead on unrelated level geometry!
+    auto extractSwitchActions = [&](GameObject* obj, ObjectKind kind, std::array<TriggerAction, 2>& outActs, uint8_t& outCount) -> bool {
+        outCount = 0;
+        auto* eff = typeinfo_cast<EffectGameObject*>(obj);
+        if (!eff || eff->m_targetGroupID <= 0) return false;
+        if (kind == ObjectKind::TriggerTouch && obj->m_objectType == GameObjectType::Modifier) {
+            if (!eff->m_isTouchTriggered || eff->m_isSpawnTriggered) return false;
+            if (obj->m_objectID == 901) {
+                if (std::abs(eff->m_moveOffset.x) < 1e-2f && std::abs(eff->m_moveOffset.y) < 1e-2f) return false;
+                outActs[outCount++] = TriggerAction{
+                    static_cast<int16_t>(eff->m_targetGroupID),
+                    eff->m_moveOffset.x,
+                    eff->m_moveOffset.y,
+                    std::max(0.f, eff->m_duration),
+                    false,
+                    false
+                };
+                return true;
+            }
+            if (obj->m_objectID == 1049) {
+                outActs[outCount++] = TriggerAction{
+                    static_cast<int16_t>(eff->m_targetGroupID),
+                    0.f, 0.f, 0.f, true, eff->m_activateGroup
+                };
+                return true;
+            }
+            if (obj->m_objectID == 1268) {
+                if (auto it = spawnedActionsByGroup.find(eff->m_targetGroupID); it != spawnedActionsByGroup.end()) {
+                    for (auto const& a : it->second) {
+                        if (outCount < 2) outActs[outCount++] = a;
+                    }
+                }
+                return outCount > 0;
+            }
+            return false;
+        }
+        // Collectible switch (keys / trigger collectibles) or CustomRing / TriggerOrb (ID 1594)
+        if (auto it = spawnedActionsByGroup.find(eff->m_targetGroupID); it != spawnedActionsByGroup.end()) {
+            for (auto const& a : it->second) {
+                if (outCount < 2) outActs[outCount++] = a;
+            }
+            return outCount > 0;
+        }
+        outActs[outCount++] = TriggerAction{
+            static_cast<int16_t>(eff->m_targetGroupID),
+            0.f, 0.f, 0.f, true, eff->m_activateGroup
+        };
+        return true;
+    };
+
+    std::unordered_set<int> interactiveTriggerGroups;
+    for (auto* obj : objects) {
+        ObjectKind kind = classifyObject(obj);
+        if (kind != ObjectKind::TriggerTouch && kind != ObjectKind::TriggerOrb) continue;
+        std::array<TriggerAction, 2> tmpActs{};
+        uint8_t tmpCnt = 0;
+        if (extractSwitchActions(obj, kind, tmpActs, tmpCnt)) {
+            for (uint8_t k = 0; k < tmpCnt; ++k) {
+                interactiveTriggerGroups.insert(static_cast<int>(tmpActs[k].groupId));
+            }
+        }
+    }
+
     for (auto* obj : objects) {
         ObjectKind kind = classifyObject(obj);
         if (kind == ObjectKind::None) continue;
@@ -259,6 +370,15 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             if (kind == ObjectKind::PortalTeleport || kind == ObjectKind::TeleportOrb) {
                 entry.teleportPtr = typeinfo_cast<TeleportPortalObject*>(obj);
             }
+        }
+
+        if (kind == ObjectKind::TriggerTouch) {
+            if (!extractSwitchActions(obj, kind, entry.cached.triggerActions, entry.cached.triggerActionCount)) {
+                continue; // Non-touch Move/Toggle/Spawn or decorative collectible with no target group
+            }
+            ++m_triggerSwitchCount;
+        } else if (kind == ObjectKind::TriggerOrb) {
+            (void)extractSwitchActions(obj, kind, entry.cached.triggerActions, entry.cached.triggerActionCount);
         }
 
         if (kind == ObjectKind::TriggerReverse
@@ -327,6 +447,12 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             if (r.size.width > 0.1f && r.size.height > 0.1f) {
                 wo.hitbox = Rect{ r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height };
                 entry.hasValidStaticBox = true;
+            } else if (kind == ObjectKind::TriggerTouch) {
+                CCPoint pos = obj->getRealPosition();
+                float halfW = 15.f * std::max(std::abs(obj->m_scaleX), 0.5f);
+                float halfH = 15.f * std::max(std::abs(obj->m_scaleY), 0.5f);
+                wo.hitbox = Rect{ pos.x - halfW, pos.y - halfH, pos.x + halfW, pos.y + halfH };
+                entry.hasValidStaticBox = true;
             }
             // Exact GD OBB geometry for non-axis-aligned rotated hazards (45-deg spikes & tilted beams).
             if (kind == ObjectKind::Hazard && obj->m_shouldUseOuterOb) {
@@ -373,6 +499,18 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         entry.sortX = (startPos.x != 0.f || startPos.y != 0.f) ? startPos.x : obj->getRealPosition().x;
         entry.cachedPosX = static_cast<float>(obj->m_positionX);
         entry.cachedPosY = static_cast<float>(obj->m_positionY);
+
+        if (!interactiveTriggerGroups.empty()
+            && kind != ObjectKind::TriggerTouch
+            && obj->m_groupCount > 0 && obj->m_groups && obj->m_groupCount <= 10) {
+            auto const& grpArr = *obj->m_groups;
+            for (int gi = 0; gi < obj->m_groupCount && wo.groupCount < 4; ++gi) {
+                int gid = static_cast<int>(grpArr[static_cast<size_t>(gi)]);
+                if (interactiveTriggerGroups.contains(gid)) {
+                    wo.targetGroups[wo.groupCount++] = static_cast<int16_t>(gid);
+                }
+            }
+        }
 
         // Route grouped objects by their exact motion class:
         //   0 = static, 1 = Y-only dynamic (binary-searched!), 2 = bounded-X (1024u buckets!), 3 = unbounded-X.

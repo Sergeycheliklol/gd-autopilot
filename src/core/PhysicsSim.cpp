@@ -382,6 +382,86 @@ StepMetrics PhysicsSim::step(
     bool const wasOnSlope = state.onSlope;
     float const prevSlopeLaunchVy = state.slopeLaunchVy;
 
+    // Advance any simulated Move/Toggle group effects triggered earlier along this branch.
+    for (uint8_t gi = 0; gi < state.groupEffectCount; ++gi) {
+        state.groupEffects[gi].elapsed += dt;
+    }
+
+    auto applyTriggerActions = [](SimState& st, WorldObject const& trig) noexcept {
+        for (uint8_t ai = 0; ai < trig.triggerActionCount && ai < 2; ++ai) {
+            TriggerAction const& act = trig.triggerActions[ai];
+            if (act.groupId <= 0) continue;
+            auto pushEffect = [&](ActiveGroupEffect const& eff) noexcept {
+                if (st.groupEffectCount < 4) {
+                    st.groupEffects[st.groupEffectCount++] = eff;
+                } else {
+                    for (uint8_t k = 1; k < 4; ++k) st.groupEffects[k - 1] = st.groupEffects[k];
+                    st.groupEffects[3] = eff;
+                }
+            };
+            if (act.isToggle) {
+                bool updated = false;
+                for (uint8_t gi = 0; gi < st.groupEffectCount; ++gi) {
+                    if (st.groupEffects[gi].groupId == act.groupId
+                        && st.groupEffects[gi].moveX == 0
+                        && st.groupEffects[gi].moveY == 0) {
+                        st.groupEffects[gi].disabled = act.toggleActivate ? 0u : 1u;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) {
+                    pushEffect(ActiveGroupEffect{ act.groupId, 0, 0, 0, 0.f, act.toggleActivate ? uint8_t{ 0 } : uint8_t{ 1 } });
+                }
+            } else {
+                int16_t const mx = static_cast<int16_t>(std::clamp(std::lround(act.moveX), -30000L, 30000L));
+                int16_t const my = static_cast<int16_t>(std::clamp(std::lround(act.moveY), -30000L, 30000L));
+                uint16_t const dMs = static_cast<uint16_t>(std::clamp(std::lround(std::max(0.f, act.duration) * 1000.f), 0L, 60000L));
+                pushEffect(ActiveGroupEffect{ act.groupId, mx, my, dMs, 0.f, 0 });
+            }
+        }
+    };
+
+    auto resolveGroupEffects = [](SimState const& st, WorldObject const& orig, WorldObject& copy, WorldObject const*& outPtr) noexcept -> bool {
+        outPtr = &orig;
+        if (st.groupEffectCount == 0 || orig.groupCount == 0) {
+            return true;
+        }
+        float offX = 0.f;
+        float offY = 0.f;
+        bool affected = false;
+        for (uint8_t ei = 0; ei < st.groupEffectCount; ++ei) {
+            ActiveGroupEffect const& eff = st.groupEffects[ei];
+            bool matches = false;
+            for (uint8_t gi = 0; gi < orig.groupCount && gi < 4; ++gi) {
+                if (orig.targetGroups[gi] == eff.groupId) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (!matches) continue;
+            if (eff.disabled) {
+                return false;
+            }
+            affected = true;
+            float const durSec = static_cast<float>(eff.durationMs) * 0.001f;
+            float const prog = (durSec > 0.01f)
+                ? std::min(1.0f, eff.elapsed / durSec)
+                : 1.0f;
+            offX += static_cast<float>(eff.moveX) * prog;
+            offY += static_cast<float>(eff.moveY) * prog;
+        }
+        if (affected && (offX != 0.f || offY != 0.f)) {
+            copy = orig;
+            copy.hitbox.minX += offX;
+            copy.hitbox.maxX += offX;
+            copy.hitbox.minY += offY;
+            copy.hitbox.maxY += offY;
+            outPtr = &copy;
+        }
+        return true;
+    };
+
     auto isObjAlreadyActivated = [isPlayer2](WorldObject const& o) noexcept {
         return isPlayer2 ? o.alreadyActivatedP2 : o.alreadyActivated;
     };
@@ -426,7 +506,8 @@ StepMetrics PhysicsSim::step(
                 || ok == ObjectKind::RedOrb || ok == ObjectKind::BlueOrb
                 || ok == ObjectKind::GreenOrb || ok == ObjectKind::BlackOrb
                 || ok == ObjectKind::SpiderOrb || ok == ObjectKind::DashOrb
-                || ok == ObjectKind::GravityDashOrb || ok == ObjectKind::TeleportOrb)) {
+                || ok == ObjectKind::GravityDashOrb || ok == ObjectKind::TeleportOrb
+                || ok == ObjectKind::TriggerOrb)) {
                 float const orbInset = (hazardPadding > 0.f
                     && obj.hitbox.width() > 10.f
                     && obj.hitbox.height() > 10.f)
@@ -445,13 +526,15 @@ StepMetrics PhysicsSim::step(
             if (!obj.isMultiActivate) {
                 activated.insert(obj.uniqueId);
             }
-            usedRegularOrbThisStep = true;
+            if (obj.kind != ObjectKind::TriggerOrb) {
+                usedRegularOrbThisStep = true;
+                state.onGround = false;
+                state.onSlope = false;
+                state.slopeLaunchVy = 0.f;
+                state.robotBoosting = false;
+            }
             state.jumpBuffered = false;
             metrics.hitOrbOrPad = true;
-            state.onGround = false;
-            state.onSlope = false;
-            state.slopeLaunchVy = 0.f;
-            state.robotBoosting = false;
 
             if (obj.reversesPlayer) {
                 state.goingLeft = !state.goingLeft;
@@ -567,6 +650,10 @@ StepMetrics PhysicsSim::step(
                     }
                     break;
                 }
+                case ObjectKind::TriggerOrb:
+                    applyTriggerActions(state, obj);
+                    metrics.hitTriggerSwitch = true;
+                    break;
                 default:
                     break;
             }
@@ -1234,6 +1321,23 @@ StepMetrics PhysicsSim::step(
                 break;
             }
 
+            case ObjectKind::TriggerTouch: {
+                if (isObjAlreadyActivated(obj) || activated.contains(obj.uniqueId)) break;
+                Rect const touchSweep{
+                    std::min(prevX, state.x) - half,
+                    std::min(prevY, state.y) - half,
+                    std::max(prevX, state.x) + half,
+                    std::max(prevY, state.y) + half
+                };
+                if (!touchSweep.intersects(obj.hitbox)) break;
+                if (!obj.isMultiActivate) {
+                    activated.insert(obj.uniqueId);
+                }
+                applyTriggerActions(state, obj);
+                metrics.hitTriggerSwitch = true;
+                break;
+            }
+
             default:
                 break;
         }
@@ -1405,6 +1509,8 @@ StepMetrics PhysicsSim::step(
                             break;
                         }
                         case ObjectKind::TriggerOrb:
+                            applyTriggerActions(state, obj);
+                            metrics.hitTriggerSwitch = true;
                             break;
                         default:
                             break;
@@ -1435,7 +1541,15 @@ StepMetrics PhysicsSim::step(
         std::max(prevY, state.y) + half
     };
 
-    for (auto const& obj : objects) {
+    for (auto const& rawObj : objects) {
+        WorldObject movedCopy{};
+        WorldObject const* objPtr = &rawObj;
+        if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+            if (!resolveGroupEffects(state, rawObj, movedCopy, objPtr)) {
+                continue; // Disabled by an activated Toggle trigger along this trajectory!
+            }
+        }
+        WorldObject const& obj = *objPtr;
         if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
             continue;
         }

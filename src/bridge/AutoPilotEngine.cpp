@@ -248,15 +248,14 @@ float AutoPilotEngine::snapStandardFps(float rawFps) noexcept {
 
 void AutoPilotEngine::initDetectedFpsFromDirector() noexcept {
     m_hasRenderClock = false;
+    m_renderDtRingPos = 0;
     m_renderFpsSamples = 0;
     double const animInterval = CCDirector::sharedDirector()->getAnimationInterval();
-    if (animInterval >= 0.002 && animInterval <= 0.05) {
-        m_emaRenderDt = static_cast<float>(animInterval);
-        m_detectedRenderFps = snapStandardFps(static_cast<float>(1.0 / animInterval));
-    } else {
-        m_emaRenderDt = 1.0f / 60.f;
-        m_detectedRenderFps = 60.f;
-    }
+    float initDt = (animInterval >= 0.002 && animInterval <= 0.05)
+        ? static_cast<float>(animInterval)
+        : (1.0f / 60.f);
+    m_renderDtRing.fill(initDt);
+    m_detectedRenderFps = snapStandardFps(1.0f / initDt);
     m_detectedPhysicsTps = 240.f;
     m_progressPerPhysicsTick = 2;
     m_prevPhysicsProgress = -1;
@@ -472,9 +471,10 @@ void AutoPilotEngine::onLevelReady(PlayLayer* playLayer) {
     m_scanner.indexLevel(playLayer);
 
     log::info(
-        "GD AutoPilot indexed '{}' (id={}): {} static, {} dynamic ({} unbounded-X) interactive objects",
+        "GD AutoPilot indexed '{}' (id={}): {} static, {} dynamic ({} unbounded-X, {} trigger-switches) interactive objects",
         m_levelName, m_levelId, m_scanner.indexedStaticCount(),
-        m_scanner.indexedDynamicCount(), m_scanner.indexedUnboundedDynamicCount()
+        m_scanner.indexedDynamicCount(), m_scanner.indexedUnboundedDynamicCount(),
+        m_scanner.indexedTriggerSwitchCount()
     );
 
     if (m_config.enabled) {
@@ -506,6 +506,7 @@ void AutoPilotEngine::onLevelInitialized(PlayLayer* playLayer) {
 void AutoPilotEngine::onBeforeLevelReset(PlayLayer* playLayer) {
     if (!playLayer) return;
     m_lastLoadedCheckpoint = nullptr;
+    m_hasRenderClock = false; // Exclude level-reset spike from FPS measurement!
 
     if (m_pendingSwitchToReplay) {
         m_pendingSwitchToReplay = false;
@@ -529,6 +530,7 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
     m_substepInRenderFrame = 0;
+    m_hasRenderClock = false;
     m_prevPhysicsProgress = -1;
     m_lastConquerCheckProgress = 0;
     m_recentTrace.clear();
@@ -665,13 +667,21 @@ void AutoPilotEngine::onPostUpdate(PlayLayer* playLayer, float /*dt*/) {
     if (m_hasRenderClock) {
         float const realDt = std::chrono::duration<float>(now - m_lastRenderClock).count();
         if (realDt >= 0.002f && realDt <= 0.08f) {
-            float const alpha = (m_renderFpsSamples < 16) ? 0.25f : 0.08f;
-            m_emaRenderDt = (m_renderFpsSamples == 0)
-                ? realDt
-                : (m_emaRenderDt * (1.f - alpha) + realDt * alpha);
-            ++m_renderFpsSamples;
-            m_detectedRenderFps = snapStandardFps(1.0f / std::max(m_emaRenderDt, 0.002f));
-            refreshDetectedFps();
+            m_renderDtRing[static_cast<size_t>(m_renderDtRingPos)] = realDt;
+            m_renderDtRingPos = (m_renderDtRingPos + 1) % static_cast<int>(m_renderDtRing.size());
+            if (m_renderFpsSamples < static_cast<int>(m_renderDtRing.size())) {
+                ++m_renderFpsSamples;
+            }
+            // Median of last 9 visual frames is 100% immune to death/respawn/OBS frame spikes
+            // while adapting smoothly within ~0.15s if the player changes refresh rate / FPS!
+            if (m_renderFpsSamples >= 5) {
+                std::array<float, 9> sorted = m_renderDtRing;
+                int const n = m_renderFpsSamples;
+                std::sort(sorted.begin(), sorted.begin() + n);
+                float const medDt = sorted[static_cast<size_t>(n / 2)];
+                m_detectedRenderFps = snapStandardFps(1.0f / std::max(medDt, 0.002f));
+                refreshDetectedFps();
+            }
         }
     }
     m_lastRenderClock = now;
@@ -1380,6 +1390,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
 void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* player) {
     if (!m_config.enabled || !playLayer || !player || m_deathHandledThisAttempt) return;
     m_deathHandledThisAttempt = true;
+    m_hasRenderClock = false;
     m_pendingSolverCheckpoint = false;
     playLayer->m_tryPlaceCheckpoint = false;
 

@@ -8,6 +8,7 @@
 #include "core/Types.hpp"
 
 #include <Geode/Geode.hpp>
+#include <array>
 #include <chrono>
 #include <string>
 #include <unordered_map>
@@ -216,7 +217,8 @@ private:
     int m_substepInRenderFrame = 0;
     std::chrono::steady_clock::time_point m_lastRenderClock{};
     bool m_hasRenderClock = false;
-    float m_emaRenderDt = 1.0f / 60.f;
+    std::array<float, 9> m_renderDtRing{};
+    int m_renderDtRingPos = 0;
     int m_renderFpsSamples = 0;
     float m_detectedRenderFps = 60.f;
     float m_detectedPhysicsTps = 240.f;

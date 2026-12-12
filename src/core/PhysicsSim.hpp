@@ -49,6 +49,7 @@ struct StepMetrics {
     bool flippedGravity = false;
     bool enteredDualPortal = false;
     bool exitedDualPortal = false;
+    bool hitTriggerSwitch = false;
 };
 
 class PhysicsSim {

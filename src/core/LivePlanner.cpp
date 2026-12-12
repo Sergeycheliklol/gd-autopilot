@@ -260,6 +260,13 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
     }
     flags |= (static_cast<int>(actHash & 15u) << 13);
     int key = (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
+    if (state.groupEffectCount > 0) {
+        uint32_t trigHash = static_cast<uint32_t>(state.groupEffectCount) * 0x9e3779b1u;
+        for (uint8_t gi = 0; gi < state.groupEffectCount; ++gi) {
+            trigHash ^= static_cast<uint32_t>(state.groupEffects[gi].groupId) * 2246822519u;
+        }
+        key ^= static_cast<int>(trigHash);
+    }
     if (node.hasDual) {
         bool const dualWave = (node.dualState.mode == PlayerMode::Wave);
         float const dYStep = finePrecision ? (dualWave ? 2.f : 3.f) : (dualWave ? 8.f : 14.f);
@@ -1253,6 +1260,9 @@ PlanResult LivePlanner::runBeamPass(
                 int key = (yBand << 4)
                     | (n.state.upsideDown ? 8 : 0)
                     | (static_cast<int>(n.state.mode) & 7);
+                if (n.state.groupEffectCount > 0) {
+                    key ^= (static_cast<int>(n.state.groupEffectCount) << 17) ^ 0x10000;
+                }
                 if (n.hasDual) {
                     int yBand2 = static_cast<int>(std::floor(n.dualState.y / 56.f));
                     key ^= (yBand2 * 131) ^ (n.dualState.upsideDown ? 0x4000 : 0);
@@ -1290,6 +1300,23 @@ PlanResult LivePlanner::runBeamPass(
                         m_pruned.push_back(m_deduped[i]);
                         addSeenBand(corridorBandKey(m_deduped[i]));
                         break;
+                    }
+                }
+            }
+
+            // Protect branches that activated an interactive door/wall trigger switch so a temporary
+            // dip near floor spikes (e.g. Geometrical Dominator 84% green switch) NEVER gets pruned
+            // before reaching the opened barrier!
+            if (band.hasTriggerSwitch) {
+                int savedTrig = 0;
+                for (size_t i = static_cast<size_t>(coreCount);
+                     i < m_deduped.size() && savedTrig < 2 && static_cast<int>(m_pruned.size()) < beamWidth;
+                     ++i) {
+                    if (!m_pickedScratch[i] && m_deduped[i].state.groupEffectCount > 0) {
+                        m_pickedScratch[i] = 1;
+                        m_pruned.push_back(m_deduped[i]);
+                        addSeenBand(corridorBandKey(m_deduped[i]));
+                        ++savedTrig;
                     }
                 }
             }
@@ -1722,9 +1749,19 @@ PlanResult LivePlanner::plan(
                 }
             }
         }
+        if (obj.kind == ObjectKind::TriggerTouch || obj.kind == ObjectKind::TriggerOrb) {
+            if (!obj.alreadyActivated || (hasDual && !obj.alreadyActivatedP2)) {
+                band.hasTriggerSwitch = true;
+                for (uint8_t ai = 0; ai < obj.triggerActionCount && ai < 2; ++ai) {
+                    float tmx = std::min(std::abs(obj.triggerActions[ai].moveX), 240.f);
+                    if (tmx > band.maxMoveMarginX) band.maxMoveMarginX = tmx;
+                }
+            }
+        }
         bool isLineTrig = (obj.kind == ObjectKind::TriggerReverse
             || obj.kind == ObjectKind::TriggerTimeWarp
-            || obj.kind == ObjectKind::TriggerGravity);
+            || obj.kind == ObjectKind::TriggerGravity
+            || obj.kind == ObjectKind::TriggerTouch);
         if (!isLineTrig && obj.kind != ObjectKind::None) {
             hasPhysicalObj = true;
             if (obj.hitbox.maxY > maxPhysicalObjY) {
