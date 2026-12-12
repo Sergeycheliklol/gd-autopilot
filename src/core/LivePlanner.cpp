@@ -944,8 +944,10 @@ PlanResult LivePlanner::runBeamPass(
                 || parent.state.mode == PlayerMode::Swing
                 || (parent.hasDual && (parent.dualState.mode == PlayerMode::UFO || parent.dualState.mode == PlayerMode::Swing))
             );
-            bool const parentBallOrSpider = (parent.state.mode == PlayerMode::Ball || parent.state.mode == PlayerMode::Spider)
-                || (parent.hasDual && (parent.dualState.mode == PlayerMode::Ball || parent.dualState.mode == PlayerMode::Spider));
+            bool const parentBall = (parent.state.mode == PlayerMode::Ball)
+                || (parent.hasDual && parent.dualState.mode == PlayerMode::Ball);
+            bool const parentSpider = (parent.state.mode == PlayerMode::Spider)
+                || (parent.hasDual && parent.dualState.mode == PlayerMode::Spider);
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = band.hasAnyOrb && (
                 hasNearbyOrb(parent.state, stepObjects)
@@ -959,6 +961,7 @@ PlanResult LivePlanner::runBeamPass(
                 || (parent.hasDual && parent.dualState.isDashing);
             bool const anyGrounded = parent.state.onGround
                 || (parent.hasDual && parent.dualState.onGround);
+            bool const parentBallOrGroundedSpider = parentBall || (parentSpider && anyGrounded);
             bool const anyGroundedMode = isGroundedJumpMode(parent.state.mode)
                 || (parent.hasDual && isGroundedJumpMode(parent.dualState.mode));
             bool const anyTapCapable = isTapCapableMode(parent.state.mode, parent.state.onGround)
@@ -969,9 +972,9 @@ PlanResult LivePlanner::runBeamPass(
             bool const allowExact4CrispTap = useExact4TickEdges && !useExact4StraightFlySpam
                 && !parent.lastAction
                 && (anyTapCapable || orbNear);
-            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || parentBallOrSpider || orbNear);
+            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || parentBallOrGroundedSpider || orbNear);
             bool const allowOrbReclick4 = useExact4TickEdges && !useExact4StraightFlySpam
-                && parent.lastAction && (orbNear || parentUfoOrSwing || parentBallOrSpider || anyDashing);
+                && parent.lastAction && (orbNear || parentUfoOrSwing || parentBallOrGroundedSpider || anyDashing);
 
             // Dash release matrix MUST take priority over Ship/Wave pulse & UFO tap so a dashing Ship/Wave/UFO
             // explores exact release substeps (steps==2: FF,TT,TF,FT; steps>=3: FFF,TTT,TFF,TTF,FTF)!
@@ -980,9 +983,9 @@ PlanResult LivePlanner::runBeamPass(
             bool allowTap4 = !useExact4TickEdges && !allowDashRelease4 && parentUfoOrSwing && (steps >= 2);
             bool allowRobotBoost4 = !useExact4TickEdges && !allowDashRelease4 && parentRobot && parent.state.robotBoosting
                 && parent.lastAction && (steps >= 3);
-            // Complete zero-blind-spot tap/buffer/reclick/dash-hold matrix for Orbs, Ball, AND Spider!
+            // Complete zero-blind-spot tap/buffer/reclick/dash-hold matrix for Orbs, Ball, AND grounded Spider!
             bool allowOrbChain = !useExact4TickEdges && !allowDashRelease4 && !allowPulse4 && !allowTap4 && !allowRobotBoost4
-                && (orbNear || parentBallOrSpider) && (steps >= 2);
+                && (orbNear || parentBallOrGroundedSpider) && (steps >= 2);
             bool allowGroundedDelayedTap = !useExact4TickEdges && !allowDashRelease4 && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowOrbChain
                 && (steps >= 3)
                 && !parent.lastAction
@@ -1256,7 +1259,7 @@ PlanResult LivePlanner::runBeamPass(
 
                     if (m.jumped && isGroundedJumpMode(stepMode)) {
                         float const jumpCost = (stepMode == PlayerMode::Spider)
-                            ? 28.f
+                            ? 85.f
                             : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                         child.stepActionPenalty += jumpCost;
                     }
@@ -1832,7 +1835,7 @@ bool LivePlanner::tryCachedPlanRescue(
 
             if (m.jumped && isGroundedJumpMode(stepMode)) {
                 float const jumpCost = (stepMode == PlayerMode::Spider)
-                    ? 28.f
+                    ? 85.f
                     : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                 node.stepActionPenalty += jumpCost;
             }
@@ -2244,23 +2247,6 @@ PlanResult LivePlanner::plan(
     m_lastDecision = result.holdButton;
     m_hasCommittedAction = true;
     return result;
-}
-
-inline float distPointToSeg2(float px, float py, Vec2 a, Vec2 b) noexcept {
-    float const vx = b.x - a.x;
-    float const vy = b.y - a.y;
-    float const len2 = vx * vx + vy * vy;
-    if (len2 < 1e-4f) {
-        float const dx = px - a.x;
-        float const dy = py - a.y;
-        return dx * dx + dy * dy;
-    }
-    float const t = std::clamp(((px - a.x) * vx + (py - a.y) * vy) / len2, 0.f, 1.f);
-    float const cx = a.x + t * vx;
-    float const cy = a.y + t * vy;
-    float const dx = px - cx;
-    float const dy = py - cy;
-    return dx * dx + dy * dy;
 }
 
 } // namespace autopilot
