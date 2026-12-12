@@ -140,6 +140,7 @@ private:
     std::vector<Vec2> m_lastSafeSegment;
     BacktrackMemoryInfo m_lastBacktrackInfo{};
 
+    int m_minStepUnits = 2;
     int m_totalAttempts = 0;
     int m_checkpointsPlaced = 0;
     int m_backtracks = 0;

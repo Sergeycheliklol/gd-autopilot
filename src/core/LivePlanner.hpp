@@ -56,6 +56,9 @@ private:
         std::array<uint64_t, 8> actionBits{};
         uint16_t actionCount = 0;
         std::array<Vec2, kMaxPathPts> path{};
+        std::array<uint8_t, kMaxPathPts> pathMode{};
+        uint64_t pathHoldMask = 0;
+        uint64_t pathUpsideDownMask = 0;
         uint8_t pathCount = 0;
 
         void pushAction(bool hold) noexcept {
@@ -67,10 +70,26 @@ private:
             }
         }
 
-        void pushPath(Vec2 pt) noexcept {
+        void pushPath(Vec2 pt, bool holding = false, bool upsideDown = false, PlayerMode mode = PlayerMode::Cube) noexcept {
             if (pathCount < kMaxPathPts) {
-                path[pathCount++] = pt;
+                uint8_t const idx = pathCount++;
+                path[idx] = pt;
+                pathMode[idx] = static_cast<uint8_t>(mode);
+                if (holding) {
+                    pathHoldMask |= (uint64_t{ 1 } << idx);
+                }
+                if (upsideDown) {
+                    pathUpsideDownMask |= (uint64_t{ 1 } << idx);
+                }
             }
+        }
+
+        [[nodiscard]] bool pathHolding(uint8_t idx) const noexcept {
+            return ((pathHoldMask >> idx) & uint64_t{ 1 }) != 0;
+        }
+
+        [[nodiscard]] bool pathUpsideDown(uint8_t idx) const noexcept {
+            return ((pathUpsideDownMask >> idx) & uint64_t{ 1 }) != 0;
         }
 
         void exportActions(std::vector<bool>& out) const {
@@ -140,14 +159,16 @@ private:
     bool m_lastDecision = false;
     bool m_hasCommittedAction = false;
 
-    // Warm-start MPC 240Hz plan cache: if a fresh replan suffers a 1-tick segment-grid phase
-    // shift and flickers to survivedHorizon=false, we verify the shifted previous surviving
-    // schedule at exact 240Hz against live state + live objects before ever panicking!
+    // Warm-start MPC plan cache (dynamically matched to the game's refresh rate / FPS):
+    // if a fresh replan suffers a 1-tick segment-grid phase shift and flickers to survivedHorizon=false
+    // or degrades into an unnecessary Spider/Ball flip, we verify the shifted previous surviving
+    // schedule at exact native cadence against live state + live objects before panicking!
     bool m_hasCachedPlan = false;
     float m_cachedStartX = 0.f;
     float m_cachedSpeed = 311.58f;
+    float m_cachedStepDt = 1.0f / 240.f;
     bool m_cachedGoingLeft = false;
-    std::vector<uint8_t> m_cachedSchedule240;
+    std::vector<uint8_t> m_cachedSchedule;
 
     bool tryCachedPlanRescue(
         SimState const& currentState,

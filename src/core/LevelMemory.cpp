@@ -11,6 +11,7 @@ void LevelMemory::clear() noexcept {
     m_dangerZones.clear();
     m_safeWaypoints.clear();
     m_trapOrbs.clear();
+    m_deathLessons.clear();
     m_dirty = false;
 }
 
@@ -93,6 +94,157 @@ void LevelMemory::recordDeath(float x, float y) {
     upsertDangerZone(x, y, 22.f, 1, false);
 }
 
+void LevelMemory::recordDeathWithTrace(
+    float deathX,
+    float deathY,
+    PlayerMode mode,
+    bool upsideDown,
+    bool wasHolding,
+    std::span<TraceSample const> recentTrace
+) {
+    upsertDangerZone(deathX, deathY, 22.f, 1, false);
+
+    // Extract up to 4 upstream approach points (~0.08s, ~0.18s, ~0.32s, ~0.48s before death)
+    // in the same gamemode so LivePlanner learns the causal mistake BEFORE reaching the hazard,
+    // without ever leaking UFO tunnel penalties backward into a different earlier mode (e.g. Spider)!
+    std::array<ApproachPoint, 4> extracted{};
+    uint8_t extractedCount = 0;
+    if (!recentTrace.empty()) {
+        int const endProg = recentTrace.back().progress;
+        static constexpr int kLeadProg[4] = { 38, 86, 154, 230 }; // 0.08s, 0.18s, 0.32s, 0.48s @ 480/s
+        for (int k = 0; k < 4; ++k) {
+            int const targetProg = endProg - kLeadProg[k];
+            int bestIdx = -1;
+            int bestDiff = 32; // within +-0.067s
+            for (int i = static_cast<int>(recentTrace.size()) - 1; i >= 0; --i) {
+                auto const& s = recentTrace[static_cast<size_t>(i)];
+                if (s.mode != mode) continue;
+                float const distToDeath2 = (s.x - deathX) * (s.x - deathX) + (s.y - deathY) * (s.y - deathY);
+                if (distToDeath2 < 22.f * 22.f) continue;
+                int diff = std::abs(s.progress - targetProg);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx >= 0) {
+                auto const& s = recentTrace[static_cast<size_t>(bestIdx)];
+                bool dup = false;
+                for (uint8_t e = 0; e < extractedCount; ++e) {
+                    float dx = extracted[e].x - s.x;
+                    float dy = extracted[e].y - s.y;
+                    if (dx * dx + dy * dy < 26.f * 26.f) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    extracted[extractedCount++] = ApproachPoint{ s.x, s.y, s.holding };
+                }
+            }
+        }
+    }
+
+    // Merge with an existing DeathLesson at the same obstacle/state (same mode, gravity, and action).
+    constexpr float kMergeDist2 = 24.f * 24.f;
+    for (auto& lesson : m_deathLessons) {
+        if (lesson.mode != mode || lesson.upsideDown != upsideDown || lesson.wasHolding != wasHolding) {
+            continue;
+        }
+        float dx = lesson.deathX - deathX;
+        float dy = lesson.deathY - deathY;
+        if (dx * dx + dy * dy <= kMergeDist2) {
+            lesson.failCount = std::min(lesson.failCount + 1, 8);
+            lesson.deathX = lesson.deathX * 0.7f + deathX * 0.3f;
+            lesson.deathY = lesson.deathY * 0.7f + deathY * 0.3f;
+            if (extractedCount > 0) {
+                lesson.approachCount = extractedCount;
+                lesson.approach = extracted;
+            }
+            m_dirty = true;
+            return;
+        }
+    }
+
+    if (m_deathLessons.size() >= kMaxDeathLessons) {
+        auto evictIt = std::min_element(
+            m_deathLessons.begin(), m_deathLessons.end(),
+            [](DeathLesson const& a, DeathLesson const& b) { return a.failCount < b.failCount; }
+        );
+        if (evictIt != m_deathLessons.end()) {
+            m_deathLessons.erase(evictIt);
+        }
+    }
+
+    DeathLesson created{};
+    created.deathX = deathX;
+    created.deathY = deathY;
+    created.mode = mode;
+    created.upsideDown = upsideDown;
+    created.wasHolding = wasHolding;
+    created.failCount = 1;
+    created.approachCount = extractedCount;
+    created.approach = extracted;
+    m_deathLessons.push_back(created);
+    m_dirty = true;
+}
+
+void LevelMemory::recordConqueredRegion(
+    std::span<TraceSample const> recentTrace,
+    float currentX,
+    bool goingLeft
+) {
+    if (recentTrace.empty() || m_deathLessons.empty()) return;
+
+    bool changed = false;
+    for (size_t i = 0; i < m_deathLessons.size(); ) {
+        auto& lesson = m_deathLessons[i];
+        float const advance = goingLeft ? (lesson.deathX - currentX) : (currentX - lesson.deathX);
+        if (advance < 130.f || advance > 420.f) {
+            ++i;
+            continue;
+        }
+
+        // Verify recentTrace actually traversed past lesson.deathX cleanly on this attempt.
+        bool passedLessonX = false;
+        bool passedThroughExactSpot = false;
+        float lastSavedX = -1e9f;
+        for (auto const& s : recentTrace) {
+            float const dxSigned = goingLeft ? (lesson.deathX - s.x) : (s.x - lesson.deathX);
+            if (dxSigned >= -180.f && dxSigned <= 90.f) {
+                if (std::abs(s.x - lastSavedX) >= 65.f) {
+                    upsertSafeWaypoint(s.x, s.y);
+                    lastSavedX = s.x;
+                    changed = true;
+                }
+            }
+            if (std::abs(s.x - lesson.deathX) <= 24.f) {
+                passedLessonX = true;
+                float const dy = std::abs(s.y - lesson.deathY);
+                if (dy <= 12.f && s.holding == lesson.wasHolding
+                    && s.mode == lesson.mode && s.upsideDown == lesson.upsideDown) {
+                    passedThroughExactSpot = true;
+                }
+            }
+        }
+
+        if (passedLessonX && passedThroughExactSpot) {
+            // Self-healing: the AI cleanly survived right through a previous one-off failure spot.
+            --lesson.failCount;
+            changed = true;
+            if (lesson.failCount <= 0) {
+                m_deathLessons.erase(m_deathLessons.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
+        ++i;
+    }
+
+    if (changed) {
+        m_dirty = true;
+    }
+}
+
 void LevelMemory::recordDoomedPath(
     std::span<Vec2 const> breadcrumbs,
     float forkX,
@@ -103,20 +255,26 @@ void LevelMemory::recordDoomedPath(
     // poisoning adjacent tight corridors in Extreme Demons like Bloodbath / Slaughterhouse!).
     upsertDangerZone(doomedX, doomedY, 30.f, 4, true);
 
-    // Backpropagate up to 520u before doomedX (still reaches the fork in LIMBO/Deadlocked without
-    // poisoning 1000u+ of an earlier single-corridor straight-fly tunnel!).
-    float const startMarkX = std::max(forkX + 60.f, doomedX - 520.f);
+    // Backpropagate up to 520u before doomedX (supports BOTH forward and Reverse 2.2 sections!).
+    bool const reverseSeg = (doomedX < forkX - 20.f);
+    float const loX = reverseSeg
+        ? (doomedX - 30.f)
+        : std::max(forkX + 60.f, doomedX - 520.f);
+    float const hiX = reverseSeg
+        ? std::min(forkX - 60.f, doomedX + 520.f)
+        : (doomedX + 30.f);
+
     float lastMarkedX = -1e9f;
     for (auto const& pt : breadcrumbs) {
-        if (pt.x < startMarkX || pt.x > doomedX + 30.f) continue;
-        if (pt.x - lastMarkedX < 65.f) continue;
+        if (pt.x < loX || pt.x > hiX) continue;
+        if (std::abs(pt.x - lastMarkedX) < 65.f) continue;
         upsertDangerZone(pt.x, pt.y, 28.f, 4, true);
         lastMarkedX = pt.x;
     }
 
     // Remove any stale safe waypoints that turned out to lie inside this doomed corridor.
     std::erase_if(m_safeWaypoints, [&](SafeMemoryWaypoint const& wp) {
-        if (wp.x < startMarkX || wp.x > doomedX + 40.f) return false;
+        if (wp.x < loX - 10.f || wp.x > hiX + 10.f) return false;
         for (auto const& dz : m_dangerZones) {
             if (!dz.fromBacktrack) continue;
             float dx = wp.x - dz.x;
@@ -154,7 +312,7 @@ void LevelMemory::recordSafePath(std::span<Vec2 const> breadcrumbs) {
 
     float lastSavedX = -1e9f;
     for (auto const& pt : breadcrumbs) {
-        if (pt.x - lastSavedX < 75.f) continue;
+        if (std::abs(pt.x - lastSavedX) < 75.f) continue;
         upsertSafeWaypoint(pt.x, pt.y);
         lastSavedX = pt.x;
     }
@@ -225,11 +383,25 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
             outSlice.trapOrbIds.push_back(t.uniqueId);
         }
     }
+    for (auto const& l : m_deathLessons) {
+        bool inWindow = (l.deathX + 40.f >= minX && l.deathX - 40.f <= maxX);
+        if (!inWindow) {
+            for (uint8_t k = 0; k < l.approachCount; ++k) {
+                if (l.approach[k].x + 30.f >= minX && l.approach[k].x - 30.f <= maxX) {
+                    inWindow = true;
+                    break;
+                }
+            }
+        }
+        if (inWindow) {
+            outSlice.deathLessons.push_back(l);
+        }
+    }
 }
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
-    oss << "{\"format\":\"gd-autopilot-mem-v4\",\"danger\":[";
+    oss << "{\"format\":\"gd-autopilot-mem-v5\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
         if (i > 0) oss << ',';
@@ -247,6 +419,19 @@ std::string LevelMemory::serializeJson() const {
         auto const& t = m_trapOrbs[i];
         if (i > 0) oss << ',';
         oss << '[' << t.uniqueId << ',' << t.failCount << ',' << t.x << ',' << t.y << ']';
+    }
+    oss << "],\"lessons\":[";
+    for (size_t i = 0; i < m_deathLessons.size(); ++i) {
+        auto const& l = m_deathLessons[i];
+        if (i > 0) oss << ',';
+        oss << '[' << l.deathX << ',' << l.deathY << ',' << static_cast<int>(l.mode) << ','
+            << (l.upsideDown ? 1 : 0) << ',' << (l.wasHolding ? 1 : 0) << ','
+            << l.failCount << ',' << static_cast<int>(l.approachCount);
+        for (uint8_t k = 0; k < l.approachCount && k < 4; ++k) {
+            oss << ',' << l.approach[k].x << ',' << l.approach[k].y << ','
+                << (l.approach[k].holding ? 1 : 0);
+        }
+        oss << ']';
     }
     oss << "]}";
     return oss.str();
@@ -272,10 +457,10 @@ void parseNestedTuples(
         size_t close = json.find(']', i + 1);
         if (close == std::string::npos) break;
 
-        double vals[6]{};
+        double vals[20]{};
         int count = 0;
         size_t cur = i + 1;
-        while (cur < close && count < 6) {
+        while (cur < close && count < 20) {
             char* endPtr = nullptr;
             vals[count] = std::strtod(json.c_str() + cur, &endPtr);
             if (!endPtr || endPtr == json.c_str() + cur) break;
@@ -291,9 +476,10 @@ void parseNestedTuples(
 } // namespace
 
 bool LevelMemory::deserializeJson(std::string const& json) {
-    // Only load v4 memory format (auto-clears pre-v2.7 stale memory learned before exact GD 2.2091
-    // pInner ceiling-headbonk & per-tier horizontal speed fixes; keeps all saved 100% macros untouched!).
-    if (json.find("gd-autopilot-mem-v4") == std::string::npos) {
+    // Accept v4 (backward-compatible) and v5 (with causal DeathLessons).
+    bool const isV4 = (json.find("gd-autopilot-mem-v4") != std::string::npos);
+    bool const isV5 = (json.find("gd-autopilot-mem-v5") != std::string::npos);
+    if (!isV4 && !isV5) {
         return false;
     }
     clear();
@@ -330,6 +516,34 @@ bool LevelMemory::deserializeJson(std::string const& json) {
             });
         }
     });
+
+    if (isV5) {
+        parseNestedTuples(json, "\"lessons\"", [&](double const* v, int n) {
+            if (n >= 7 && m_deathLessons.size() < kMaxDeathLessons) {
+                DeathLesson l{};
+                l.deathX = static_cast<float>(v[0]);
+                l.deathY = static_cast<float>(v[1]);
+                int mInt = std::clamp(static_cast<int>(v[2]), 0, 7);
+                l.mode = static_cast<PlayerMode>(mInt);
+                l.upsideDown = (v[3] > 0.5);
+                l.wasHolding = (v[4] > 0.5);
+                l.failCount = std::clamp(static_cast<int>(v[5]), 1, 8);
+                int cnt = std::clamp(static_cast<int>(v[6]), 0, 4);
+                uint8_t loaded = 0;
+                for (int k = 0; k < cnt; ++k) {
+                    int base = 7 + k * 3;
+                    if (base + 2 >= n) break;
+                    l.approach[loaded++] = ApproachPoint{
+                        static_cast<float>(v[base]),
+                        static_cast<float>(v[base + 1]),
+                        v[base + 2] > 0.5
+                    };
+                }
+                l.approachCount = loaded;
+                m_deathLessons.push_back(l);
+            }
+        });
+    }
 
     m_dirty = false;
     return true;

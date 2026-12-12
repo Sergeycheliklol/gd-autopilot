@@ -8,6 +8,7 @@
 #include "core/Types.hpp"
 
 #include <Geode/Geode.hpp>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,7 +28,9 @@ struct HudSnapshot {
     PlayerMode playerMode = PlayerMode::Cube;
     int currentTick = 0;
     float currentPercent = 0.f;
+    float activeFps = 60.f;
     size_t memoryNodes = 0;
+    size_t deathLessons = 0;
     SolverStats solverStats{};
     std::string statusNote;
 };
@@ -96,6 +99,7 @@ public:
     void setHideHudInReplay(bool hide);
     void setAutoPractice(bool autoPractice);
     void setReplayAccuracyFix(bool fix);
+    void setMatchGameFps(bool match);
 
     [[nodiscard]] BotConfig const& config() const noexcept { return m_config; }
 
@@ -105,7 +109,7 @@ public:
     void onLevelInitialized(PlayLayer* playLayer);
     void onBeforeLevelReset(PlayLayer* playLayer);
     void onAfterLevelReset(PlayLayer* playLayer);
-    void onPostUpdate(PlayLayer* playLayer);
+    void onPostUpdate(PlayLayer* playLayer, float dt);
     void onLevelQuit();
 
     void onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp);
@@ -142,7 +146,10 @@ public:
         return m_savedMacro.hasCompletedMacro();
     }
     [[nodiscard]] size_t memoryEntryCount() const noexcept {
-        return m_memory.dangerZoneCount() + m_memory.safeWaypointCount() + m_memory.trapOrbCount();
+        return m_memory.dangerZoneCount()
+            + m_memory.safeWaypointCount()
+            + m_memory.trapOrbCount()
+            + m_memory.deathLessonCount();
     }
 
     // Quick actions from Pause popup
@@ -157,9 +164,19 @@ public:
 private:
     AutoPilotEngine() = default;
 
+    struct RunBreadcrumb {
+        float x = 0.f;
+        float y = 0.f;
+        int progress = 0;
+    };
+
     static PlayerFixState capturePlayerFix(PlayerObject* p);
     static void applyPlayerFix(PlayerObject* p, PlayerFixState const& fix);
+    static std::string sanitizeLevelFileName(int levelId, std::string const& levelName);
+    static float snapStandardFps(float rawFps) noexcept;
 
+    void initDetectedFpsFromDirector() noexcept;
+    void refreshDetectedFps() noexcept;
     void applyButtonP1(PlayLayer* playLayer, bool hold, int frame);
     void applyButtonP2(PlayLayer* playLayer, bool hold, int frame);
     void releaseBotButtons(PlayLayer* playLayer);
@@ -192,9 +209,21 @@ private:
     std::string m_levelName;
     int m_currentProgress = 0;
     int m_lastAnchorProgress = 0;
+    int m_lastAnchorProgressP2 = 0;
     int m_ticksSinceReplan = 0;
     int m_planStartProgress = 0;
     int m_replansThisRenderFrame = 0;
+    int m_substepInRenderFrame = 0;
+    std::chrono::steady_clock::time_point m_lastRenderClock{};
+    bool m_hasRenderClock = false;
+    float m_emaRenderDt = 1.0f / 60.f;
+    int m_renderFpsSamples = 0;
+    float m_detectedRenderFps = 60.f;
+    float m_detectedPhysicsTps = 240.f;
+    int m_progressPerPhysicsTick = 2;
+    int m_prevPhysicsProgress = -1;
+    int m_lastConquerCheckProgress = 0;
+    int m_deathsSinceMemorySave = 0;
     bool m_prevOnGround = true;
     bool m_prevUpsideDown = false;
     bool m_prevMini = false;
@@ -225,7 +254,8 @@ private:
     std::vector<WorldObject> m_nearbyScratch;
     std::vector<MacroEvent> m_replayEventsScratch;
     MemorySlice m_memorySliceScratch{};
-    std::vector<Vec2> m_runBreadcrumbs;
+    std::vector<RunBreadcrumb> m_runBreadcrumbs;
+    std::vector<TraceSample> m_recentTrace;
     std::unordered_set<int> m_seenUsedRingsP1;
     std::unordered_set<int> m_seenUsedRingsP2;
     int m_lastClickedOrbId = 0;

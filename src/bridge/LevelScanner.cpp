@@ -371,6 +371,8 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
 
         CCPoint startPos = obj->m_startPosition;
         entry.sortX = (startPos.x != 0.f || startPos.y != 0.f) ? startPos.x : obj->getRealPosition().x;
+        entry.cachedPosX = static_cast<float>(obj->m_positionX);
+        entry.cachedPosY = static_cast<float>(obj->m_positionY);
 
         // Route grouped objects by their exact motion class:
         //   0 = static, 1 = Y-only dynamic (binary-searched!), 2 = bounded-X (1024u buckets!), 3 = unbounded-X.
@@ -549,12 +551,13 @@ void LevelScanner::appendStaticIfLive(
     if (!entry.isLineTrigger && (hb.maxY < minY || hb.minY > maxY)) return;
 
     WorldObject wo = entry.cached;
-    // Defensive live-rect refresh if a stationary grouped object was unexpectedly moved
-    // by an exotic 2.2 trigger (e.g., Spawn-remapped Move or Link).
+    // Defensive live-rect refresh ONLY if a stationary grouped object's m_positionX/Y actually
+    // moved from its indexed position (comparing against cachedPosX/Y avoids false triggers on
+    // offset spike/pad hitboxes whose hitbox center differs from m_positionY by 3..11u!).
     if (obj->m_groupCount > 0 && !entry.isLineTrigger) {
         float const liveX = static_cast<float>(obj->m_positionX);
         float const liveY = static_cast<float>(obj->m_positionY);
-        if (std::abs(liveX - wo.hitbox.centerX()) > 1.5f || std::abs(liveY - wo.hitbox.centerY()) > 1.5f) {
+        if (std::abs(liveX - entry.cachedPosX) > 1.0f || std::abs(liveY - entry.cachedPosY) > 1.0f) {
             if (wo.isCircle && entry.circleRadius > 0.1f) {
                 CCPoint center = obj->getRealPosition();
                 wo.hitbox = Rect{

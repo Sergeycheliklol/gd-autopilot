@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v2.13.0",
+	"version": "v2.14.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -98,10 +98,16 @@
 				"arrow-step": 2
 			}
 		},
+		"match-game-fps": {
+			"type": "bool",
+			"name": "Match Game FPS / Hz",
+			"description": "Automatically adapts AI planning precision, click cadence, and solver steps to your actual in-game refresh rate / FPS instead of forcing 240Hz.",
+			"default": true
+		},
 		"replan-interval-ticks": {
 			"type": "int",
-			"name": "AI Replan Interval (240Hz ticks)",
-			"description": "How many physics ticks between full lookahead replans (2 = 120Hz replanning).",
+			"name": "AI Replan Interval (frames)",
+			"description": "How many game frames between full lookahead replans (automatically scales to your in-game FPS).",
 			"default": 2,
 			"min": 1,
 			"max": 12,

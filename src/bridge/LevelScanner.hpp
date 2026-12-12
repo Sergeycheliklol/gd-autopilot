@@ -57,6 +57,8 @@ private:
         TeleportPortalObject* teleportPtr = nullptr;
         WorldObject cached{};
         float sortX = 0.f;
+        float cachedPosX = 0.f;
+        float cachedPosY = 0.f;
         float circleRadius = 0.f;
         bool isLineTrigger = false;
         bool needsActivationCheck = false;

@@ -1,6 +1,8 @@
 #include "ui/AutoPilotHUD.hpp"
 #include "bridge/AutoPilotEngine.hpp"
 
+#include <cmath>
+
 using namespace geode::prelude;
 
 namespace autopilot {
@@ -21,7 +23,7 @@ bool AutoPilotHUD::init(PlayLayer* playLayer) {
     this->setID("autopilot-hud"_spr);
     auto winSize = CCDirector::sharedDirector()->getWinSize();
 
-    constexpr float kPanelW = 206.f;
+    constexpr float kPanelW = 242.f;
     constexpr float kPanelH = 48.f;
 
     m_bg = CCLayerColor::create(ccc4(10, 14, 24, 175), kPanelW, kPanelH);
@@ -103,13 +105,18 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         m_titleLabel->setColor(titleColor);
 
         std::string detailText;
-        std::string memTag = (snap.memoryNodes > 0)
-            ? fmt::format(" M:{}", snap.memoryNodes)
-            : std::string{};
+        int const fpsInt = static_cast<int>(std::lround(snap.activeFps > 1.f ? snap.activeFps : 60.f));
+        std::string memTag;
+        if (snap.deathLessons > 0) {
+            memTag = fmt::format(" L:{} M:{}", snap.deathLessons, snap.memoryNodes);
+        } else if (snap.memoryNodes > 0) {
+            memTag = fmt::format(" M:{}", snap.memoryNodes);
+        }
         if (snap.mode == BotMode::Hybrid || snap.mode == BotMode::PracticeSolver) {
             detailText = fmt::format(
-                "{} | CP:{} Try:{} BT:{}{} | {:.1f}%",
+                "{} {}Hz | CP:{} Try:{} BT:{}{} | {:.1f}%",
                 playerModeToString(snap.playerMode),
+                fpsInt,
                 snap.solverStats.activeCheckpoints,
                 snap.solverStats.totalAttempts,
                 snap.solverStats.backtracks,
@@ -118,12 +125,13 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
             );
         } else {
             detailText = fmt::format(
-                "{} | Tick:{}{} | {:.1f}%{}",
+                "{} {}Hz | Tick:{}{} | {:.1f}%{}",
                 playerModeToString(snap.playerMode),
+                fpsInt,
                 snap.currentTick,
                 memTag,
                 snap.currentPercent,
-                snap.hasSavedMacro ? " | Macro OK" : ""
+                snap.hasSavedMacro ? " | Macro" : ""
             );
         }
         if (detailText != m_lastDetail) {

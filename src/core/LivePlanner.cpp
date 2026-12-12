@@ -73,31 +73,49 @@ inline int segmentStepsForMode(int depth, bool waveHighRate, bool tightWaveOrShi
     return 3;
 }
 
-// Precision 240Hz schedule: exact 1/240s ticks for the critical first 0.16s (38 consecutive ticks!),
-// crisp 1/120s over 0.16s..0.43s, and 1/60s out to 1.15s so Pass 2 runs in ~2-3ms while sampling
-// EVERY single 200/240 FPS frame-perfect tick with zero blind spots!
+// Adaptive precision schedule matching the player's actual game FPS (`effFps`):
+// - >= 200Hz (e.g. 240/360Hz): exact 1/effFps ticks for early window, 2x fineDt mid-arc, 4x fineDt tail.
+// - 110..199Hz (e.g. 120/144/165/180Hz): exact 1/effFps ticks for critical window, 2x fineDt tail.
+// - 30..109Hz (e.g. 60/75/90Hz): pure native 1/effFps steps across the entire horizon (NEVER fakes 240Hz!).
 struct PrecisionSegSpec {
     int substeps = 1;       // number of PhysicsSim::step calls in this segment
     float subDt = kFramePerfectDt;
-    int ticksPerSubstep = 1; // number of 240Hz action bits recorded per substep (1, 2, or 4)
+    int ticksPerSubstep = 1; // number of native fineDt action bits recorded per substep (1, 2, or 4)
 };
 
-inline PrecisionSegSpec precisionSpecForDepth(int depth) noexcept {
-    if (depth <= 5) {
-        // First 6 individual 240Hz ticks (25ms): full binary tree per single 4.167ms tick!
-        return { 1, kFramePerfectDt, 1 };
+inline PrecisionSegSpec precisionSpecForDepth(int depth, float effFps) noexcept {
+    float const fineDt = 1.0f / std::clamp(effFps, 30.f, 360.f);
+    if (effFps >= 200.f) {
+        if (depth <= 5) {
+            return { 1, fineDt, 1 };
+        }
+        if (depth <= 17) {
+            return { 4, fineDt, 1 };
+        }
+        if (depth <= 28) {
+            return { 4, fineDt * 2.0f, 2 };
+        }
+        return { 3, fineDt * 4.0f, 4 };
     }
-    if (depth <= 17) {
-        // Next 48 240Hz ticks (25ms..225ms): 4-tick blocks with ALL 4 exact 1-tick edge offsets!
-        return { 4, kFramePerfectDt, 1 };
+    if (effFps >= 110.f) {
+        if (depth <= 4) {
+            return { 1, fineDt, 1 };
+        }
+        if (depth <= 15) {
+            return { 4, fineDt, 1 };
+        }
+        if (depth <= 24) {
+            return { 4, fineDt * 2.0f, 2 };
+        }
+        return { 3, fineDt * 2.0f, 2 };
     }
-    if (depth <= 28) {
-        // 225ms..592ms: 120Hz substeps (4x 1/120s = 33.3ms/seg) covering FULL Cube/Robot/Ball
-        // jump arcs + landings (~432ms airtime) with ZERO 60Hz spike-corner tunneling!
-        return { 4, kWaveSimDt, 2 };
+    if (depth <= 3) {
+        return { 1, fineDt, 1 };
     }
-    // 592ms..1350ms: 60Hz substeps (3x 1/60s = 50ms/seg) for downstream continuation verification.
-    return { 3, kSimDt, 4 };
+    if (depth <= 12) {
+        return { 4, fineDt, 1 };
+    }
+    return { 3, fineDt, 1 };
 }
 
 inline bool isGroundedJumpMode(PlayerMode mode) noexcept {
@@ -169,7 +187,8 @@ void LivePlanner::reset() noexcept {
     m_lastDecision = false;
     m_hasCommittedAction = false;
     m_hasCachedPlan = false;
-    m_cachedSchedule240.clear();
+    m_cachedStepDt = kFramePerfectDt;
+    m_cachedSchedule.clear();
 }
 
 bool LivePlanner::hasNearbyOrb(
@@ -235,7 +254,11 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
         flags |= (state.holding ? 256 : 0)
             | (state.jumpBuffered ? 512 : 0);
     }
-    flags |= (static_cast<int>(node.activated.count & 7u) << 13);
+    uint32_t actHash = static_cast<uint32_t>(node.activated.count & 7u);
+    for (size_t ai = 0; ai < node.activated.count; ++ai) {
+        actHash ^= static_cast<uint32_t>(node.activated.ids[ai]) * 2654435761u;
+    }
+    flags |= (static_cast<int>(actHash & 15u) << 13);
     int key = (yBucket * 73856093) ^ (vyBucket * 19349663) ^ (flags * 83492791);
     if (node.hasDual) {
         bool const dualWave = (node.dualState.mode == PlayerMode::Wave);
@@ -359,8 +382,8 @@ float LivePlanner::evaluateNode(
     }
 
     // 6. Escalating real-engine DeathZone avoidance:
-    //    Tight 16u radius initially so clean jumps over spikes aren't penalized, expanding to 24u
-    //    with strong steering pressure after 3+ repeated deaths at moving/trigger chokepoints!
+    //    Uses the actual planned action AT path[i] (not tick-0 firstAction!) so deaths further
+    //    ahead in the lookahead window penalize the exact matching button state at impact.
     if (!deathZones.empty() && node.pathCount > 0) {
         for (auto const& dz : deathZones) {
             float const r = (dz.weight >= 3) ? 24.f : 16.f;
@@ -369,7 +392,8 @@ float LivePlanner::evaluateNode(
                 float dx = node.path[i].x - dz.x;
                 float dy = node.path[i].y - dz.y;
                 if (dx * dx + dy * dy < r2) {
-                    float penalty = (node.firstAction == dz.wasHolding) ? 280.f : 85.f;
+                    bool const holdAtImpact = node.pathHolding(i);
+                    float penalty = (holdAtImpact == dz.wasHolding) ? 300.f : 95.f;
                     if (dz.weight >= 4) {
                         penalty *= 2.5f;
                     }
@@ -381,7 +405,7 @@ float LivePlanner::evaluateNode(
                 float dx2 = node.dualState.x - dz.x;
                 float dy2 = node.dualState.y - dz.y;
                 if (dx2 * dx2 + dy2 * dy2 < r2) {
-                    float penalty = (node.firstAction == dz.wasHolding) ? 280.f : 85.f;
+                    float penalty = (node.lastAction == dz.wasHolding) ? 300.f : 95.f;
                     if (dz.weight >= 4) penalty *= 2.5f;
                     score -= penalty * static_cast<float>(std::min(dz.weight, 6));
                 }
@@ -390,11 +414,69 @@ float LivePlanner::evaluateNode(
     }
 
     // 8. Persistent LevelMemory guidance:
+    //    - Causal DeathLesson credit assignment (BOTH Live AI & Hybrid Mode!):
+    //      penalizes repeating the fatal (x, y, mode, gravity, hold) AND its upstream approach trace
+    //      0.08s..0.48s before impact so the AI proactively shifts click timing or trajectory!
     //    - Strongly steer away from backpropagated dead-end memory corridors BEFORE entering the fork!
     //    - Gently reward following memorized verified safe waypoints.
     //    - Strongly avoid clicking proven fake/trap orbs!
     if (memory && !memory->empty()) {
         if (node.pathCount > 0) {
+            float lessonPenaltyTotal = 0.f;
+            if (!memory->deathLessons.empty()) {
+                static constexpr float kApproachDecay[4] = { 0.72f, 0.50f, 0.34f, 0.22f };
+                for (auto const& lesson : memory->deathLessons) {
+                    uint8_t const lessonMode = static_cast<uint8_t>(lesson.mode);
+                    float const weightF = static_cast<float>(std::min(lesson.failCount, 6));
+                    float const deathR = 16.f + static_cast<float>(std::min(lesson.failCount, 4)) * 1.5f;
+                    float const deathR2 = deathR * deathR;
+
+                    for (uint8_t i = 0; i < node.pathCount; ++i) {
+                        if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
+                            continue;
+                        }
+                        float dx = node.path[i].x - lesson.deathX;
+                        float dy = node.path[i].y - lesson.deathY;
+                        if (dx * dx + dy * dy < deathR2) {
+                            bool const sameHold = (node.pathHolding(i) == lesson.wasHolding);
+                            lessonPenaltyTotal += (sameHold ? 420.f : 220.f) * weightF;
+                            break;
+                        }
+                    }
+
+                    // Upstream credit assignment: discourage repeating the exact approach (x, y, hold)
+                    // that previously led into this death (gives Live AI early fork/timing correction!).
+                    constexpr float kAppR2 = 16.f * 16.f;
+                    for (uint8_t k = 0; k < lesson.approachCount; ++k) {
+                        auto const& ap = lesson.approach[k];
+                        for (uint8_t i = 0; i < node.pathCount; ++i) {
+                            if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
+                                continue;
+                            }
+                            if (node.pathHolding(i) != ap.holding) continue;
+                            float dx = node.path[i].x - ap.x;
+                            float dy = node.path[i].y - ap.y;
+                            if (dx * dx + dy * dy < kAppR2) {
+                                lessonPenaltyTotal += kApproachDecay[k] * 300.f * weightF;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (node.hasDual
+                        && node.dualState.mode == lesson.mode
+                        && node.dualState.upsideDown == lesson.upsideDown) {
+                        float dx2 = node.dualState.x - lesson.deathX;
+                        float dy2 = node.dualState.y - lesson.deathY;
+                        if (dx2 * dx2 + dy2 * dy2 < deathR2) {
+                            bool const sameHold = (node.lastAction == lesson.wasHolding);
+                            lessonPenaltyTotal += (sameHold ? 420.f : 220.f) * weightF;
+                        }
+                    }
+                }
+            }
+            score -= std::min(lessonPenaltyTotal, 3600.f);
+
             float maxBacktrackPenalty = 0.f;
             float nonBacktrackDangerTotal = 0.f;
             for (auto const& dz : memory->dangerZones) {
@@ -593,6 +675,13 @@ PlanResult LivePlanner::runBeamPass(
     PlanResult result{};
     bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
 
+    float const effFps = config.matchGameFps
+        ? std::clamp(config.detectedGameFps, 30.f, 360.f)
+        : 240.f;
+    float const fineDt = 1.0f / effFps;
+    float const pass1NormalDt = (effFps < 58.f) ? fineDt : kSimDt;
+    float const pass1WaveDt = (effFps < 115.f) ? fineDt : kWaveSimDt;
+
     bool const waveHighRate = !precision240Hz && (
         (currentState.mode == PlayerMode::Wave)
         || (hasDual && dualPartner->mode == PlayerMode::Wave)
@@ -604,9 +693,11 @@ PlanResult LivePlanner::runBeamPass(
         ? (currentState.mini || currentState.playerSpeed >= 1.25f || (hasDual && dualPartner->mini))
         : isShipMode;
     float const baseSimDt = precision240Hz
-        ? kFramePerfectDt
-        : (waveHighRate ? kWaveSimDt : kSimDt);
-    result.stepProgressUnits = precision240Hz ? 2 : (waveHighRate ? 4 : 8);
+        ? fineDt
+        : (waveHighRate ? pass1WaveDt : pass1NormalDt);
+    result.stepProgressUnitsF = 480.0f * baseSimDt;
+    result.stepProgressUnits = std::max(1, static_cast<int>(std::lround(result.stepProgressUnitsF)));
+    result.plannedFps = 1.0f / baseSimDt;
     result.precision240Hz = precision240Hz;
 
     float baseHorizon = precision240Hz
@@ -634,7 +725,7 @@ PlanResult LivePlanner::runBeamPass(
         root.dualState = *dualPartner;
     }
     root.lastAction = currentState.holding;
-    root.pushPath({ currentState.x, currentState.y });
+    root.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
     m_frontier.push_back(root);
 
     m_deadBest.clear();
@@ -651,7 +742,7 @@ PlanResult LivePlanner::runBeamPass(
         int ticksPerSubstep = 1;
 
         if (precision240Hz) {
-            PrecisionSegSpec spec = precisionSpecForDepth(depth);
+            PrecisionSegSpec spec = precisionSpecForDepth(depth, effFps);
             steps = spec.substeps;
             stepDt = spec.subDt;
             ticksPerSubstep = spec.ticksPerSubstep;
@@ -1068,7 +1159,7 @@ PlanResult LivePlanner::runBeamPass(
                     }
 
                     if (!child.state.alive) {
-                        child.pushPath({ child.state.x, child.state.y });
+                        child.pushPath({ child.state.x, child.state.y }, input, child.state.upsideDown, child.state.mode);
                         break;
                     }
                     child.survivedSec += stepDt;
@@ -1079,7 +1170,7 @@ PlanResult LivePlanner::runBeamPass(
                 );
 
                 if (child.state.alive) {
-                    child.pushPath({ child.state.x, child.state.y });
+                    child.pushPath({ child.state.x, child.state.y }, child.lastAction, child.state.upsideDown, child.state.mode);
                     m_nextFrontier.push_back(child);
                 } else {
                     if (!child.firstAction
@@ -1359,7 +1450,12 @@ bool LivePlanner::tryCachedPlanRescue(
     PlanResult& outResult,
     bool requireFullHorizon
 ) {
-    if (!m_hasCachedPlan || m_cachedSchedule240.size() < 48 || currentState.goingLeft != m_cachedGoingLeft) {
+    float const simDt = std::clamp(m_cachedStepDt, 1.0f / 360.0f, 1.0f / 30.0f);
+    float const simFps = 1.0f / simDt;
+    int const minCacheSteps = std::max(12, static_cast<int>(std::lround(0.20f * simFps)));
+    if (!m_hasCachedPlan
+        || static_cast<int>(m_cachedSchedule.size()) < minCacheSteps
+        || currentState.goingLeft != m_cachedGoingLeft) {
         return false;
     }
     float const deltaX = currentState.goingLeft
@@ -1369,19 +1465,23 @@ bool LivePlanner::tryCachedPlanRescue(
         return false;
     }
     float const avgSpeed = std::max(50.f, 0.5f * (m_cachedSpeed + PhysicsSim::horizontalSpeed(currentState)));
-    int const baseOffset = std::max(0, static_cast<int>(std::lround(deltaX / (avgSpeed * kFramePerfectDt))));
-    int const totalLen = static_cast<int>(m_cachedSchedule240.size());
-    if (baseOffset >= totalLen - 48) {
+    int const baseOffset = std::max(0, static_cast<int>(std::lround(deltaX / (avgSpeed * simDt))));
+    int const totalLen = static_cast<int>(m_cachedSchedule.size());
+    if (baseOffset >= totalLen - minCacheSteps) {
         return false;
     }
 
     bool const hasDual = (dualPartner != nullptr && dualPartner->alive);
-    int const fullTargetTicks = std::max(120, static_cast<int>(std::lround(horizonSec * 240.0f)));
+    int const halfSecTicks = std::max(16, static_cast<int>(std::lround(0.50f * simFps)));
+    int const fullTargetTicks = std::max(halfSecTicks, static_cast<int>(std::lround(horizonSec * simFps)));
+    int const maxPadTicks = std::max(5, static_cast<int>(std::lround(0.085f * simFps)));
     int const minRequiredTicks = requireFullHorizon
-        ? std::max(120, fullTargetTicks - 20)
-        : std::min(std::min(totalLen - baseOffset, fullTargetTicks), 120); // >= 0.50s exact 240Hz verified survival!
+        ? std::max(halfSecTicks, fullTargetTicks - maxPadTicks)
+        : std::min(std::min(totalLen - baseOffset, fullTargetTicks), halfSecTicks);
 
-    constexpr float kRescueDtScale = kFramePerfectDt / kSimDt;
+    float const rescueDtScale = simDt / kSimDt;
+    int const elevMod = std::max(1, static_cast<int>(std::lround(kSimDt / simDt)));
+    int const pathStride = std::max(1, static_cast<int>(std::lround(simFps / 30.0f)));
 
     bool foundRescue = false;
     float bestScore = -1e30f;
@@ -1401,18 +1501,18 @@ bool LivePlanner::tryCachedPlanRescue(
             node.hasDual = true;
             node.dualState = *dualPartner;
         }
-        node.firstAction = (m_cachedSchedule240[static_cast<size_t>(off)] != 0);
+        node.firstAction = (m_cachedSchedule[static_cast<size_t>(off)] != 0);
         node.lastAction = currentState.holding;
-        node.pushPath({ currentState.x, currentState.y });
+        node.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
 
         for (int t = 0; t < simTicks; ++t) {
             bool input = false;
             if (off + t < totalLen) {
-                input = (m_cachedSchedule240[static_cast<size_t>(off + t)] != 0);
+                input = (m_cachedSchedule[static_cast<size_t>(off + t)] != 0);
             } else {
                 // Only used for the final <= 20 ticks of a requireFullHorizon comparison so the
                 // evaluated horizon length matches the fresh beam plan tick-for-tick.
-                input = isGroundedJumpMode(node.state.mode) ? false : (m_cachedSchedule240.back() != 0);
+                input = isGroundedJumpMode(node.state.mode) ? false : (m_cachedSchedule.back() != 0);
             }
 
             PlayerMode const stepMode = node.state.mode;
@@ -1428,7 +1528,7 @@ bool LivePlanner::tryCachedPlanRescue(
                 && stepMode != PlayerMode::Robot
                 && !node.state.isDashing
                 && !(node.hasDual && node.dualState.isDashing)) {
-                node.stepActionPenalty += 1.4f * kRescueDtScale;
+                node.stepActionPenalty += 1.4f * rescueDtScale;
             }
 
             std::span<WorldObject const> slice = nearbyObjects;
@@ -1443,7 +1543,7 @@ bool LivePlanner::tryCachedPlanRescue(
                     [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
                 );
                 m_depthObjs.clear();
-                float const extT = std::min(static_cast<float>(t) * kFramePerfectDt, 0.14f);
+                float const extT = std::min(static_cast<float>(t) * simDt, 0.14f);
                 for (; it != m_sortedObjs.end(); ++it) {
                     if (it->hitbox.minX > sMaxX) break;
                     if (it->hitbox.maxX + band.maxMoveMarginX < xLo - 36.f) continue;
@@ -1459,12 +1559,12 @@ bool LivePlanner::tryCachedPlanRescue(
                 slice = m_depthObjs;
             }
 
-            StepMetrics m = PhysicsSim::step(node.state, input, kFramePerfectDt, slice, node.activated, 0.0f);
+            StepMetrics m = PhysicsSim::step(node.state, input, simDt, slice, node.activated, 0.0f);
             float stepClearance = m.nearestHazardDist;
             if (!node.state.alive) break;
 
             if (node.hasDual) {
-                StepMetrics m2 = PhysicsSim::step(node.dualState, input, kFramePerfectDt, slice, node.dualActivated, 0.0f, true);
+                StepMetrics m2 = PhysicsSim::step(node.dualState, input, simDt, slice, node.dualActivated, 0.0f, true);
                 stepClearance = std::min(stepClearance, m2.nearestHazardDist);
                 if (!node.dualState.alive) {
                     node.state.alive = false;
@@ -1504,7 +1604,7 @@ bool LivePlanner::tryCachedPlanRescue(
             } else if (m.hitSizeOrSpeedPortal) {
                 node.portalBonus += 320.f;
             }
-            if ((t & 3) == 0 && isGroundedJumpMode(stepMode) && node.state.onGround && !node.state.upsideDown
+            if ((t % elevMod) == 0 && isGroundedJumpMode(stepMode) && node.state.onGround && !node.state.upsideDown
                 && node.state.y > node.state.floorY + PhysicsSim::outerHalfSize(node.state) + 12.f) {
                 node.elevatedGroundSteps += 1;
             }
@@ -1517,13 +1617,13 @@ bool LivePlanner::tryCachedPlanRescue(
                 || stepMode == PlayerMode::Swing) ? 24.f : 18.f;
             if (stepClearance < dangerRange) {
                 float ratio = 1.f - (stepClearance / dangerRange);
-                node.dangerExposure += ratio * ratio * kRescueDtScale;
+                node.dangerExposure += ratio * ratio * rescueDtScale;
             }
 
-            node.survivedSec += kFramePerfectDt;
+            node.survivedSec += simDt;
             node.lastAction = input;
-            if ((t & 7) == 7) {
-                node.pushPath({ node.state.x, node.state.y });
+            if (((t + 1) % pathStride) == 0) {
+                node.pushPath({ node.state.x, node.state.y }, input, node.state.upsideDown, node.state.mode);
             }
         }
 
@@ -1540,14 +1640,16 @@ bool LivePlanner::tryCachedPlanRescue(
             bestPlan.survivedHorizon = true;
             bestPlan.precision240Hz = true;
             bestPlan.fallDoomed = false;
-            bestPlan.stepProgressUnits = 2;
+            bestPlan.stepProgressUnitsF = 480.0f * simDt;
+            bestPlan.stepProgressUnits = std::max(1, static_cast<int>(std::lround(bestPlan.stepProgressUnitsF)));
+            bestPlan.plannedFps = simFps;
             bestPlan.survivedSeconds = node.survivedSec;
             bestPlan.minClearance = node.minClearance;
             bestPlan.score = node.score;
             bestPlan.actionSchedule.clear();
             bestPlan.actionSchedule.reserve(static_cast<size_t>(availableTicks));
             for (int k = off; k < totalLen; ++k) {
-                bestPlan.actionSchedule.push_back(m_cachedSchedule240[static_cast<size_t>(k)] != 0);
+                bestPlan.actionSchedule.push_back(m_cachedSchedule[static_cast<size_t>(k)] != 0);
             }
             node.exportPath(bestPlan.bestPath);
         }
@@ -1683,12 +1785,20 @@ PlanResult LivePlanner::plan(
 
     MemorySlice const* activeMemory = (memory && !memory->empty()) ? memory : nullptr;
 
+    float const effFps = config.matchGameFps
+        ? std::clamp(config.detectedGameFps, 30.f, 360.f)
+        : 240.f;
+    float const fineDt = 1.0f / effFps;
+
     if (nearbyObjects.empty() && !needsHover && currentState.onGround && !activeMemory) {
         float horizonSec = std::clamp(config.lookaheadSeconds, 0.6f, 2.4f);
+        float const idleDt = (effFps < 58.f) ? fineDt : kSimDt;
         result.holdButton = false;
         result.survivedHorizon = true;
         result.survivedSeconds = horizonSec;
-        result.stepProgressUnits = 8;
+        result.stepProgressUnitsF = 480.0f * idleDt;
+        result.stepProgressUnits = std::max(1, static_cast<int>(std::lround(result.stepProgressUnitsF)));
+        result.plannedFps = 1.0f / idleDt;
         result.actionSchedule.assign(8, false);
         result.bestPath.push_back({ currentState.x, currentState.y });
         result.bestPath.push_back({
@@ -1728,10 +1838,23 @@ PlanResult LivePlanner::plan(
         ? 4.5f
         : (currentState.playerSpeed >= 1.25f ? 7.5f : 5.0f);
     bool const tightOrbImminent = orbImminent && (pass1.minClearance < (hasDual ? 6.0f : 11.0f));
+    bool nearDeathLesson = false;
+    if (activeMemory && !activeMemory->deathLessons.empty()) {
+        for (auto const& l : activeMemory->deathLessons) {
+            float const dxAhead = currentState.goingLeft
+                ? (currentState.x - l.deathX)
+                : (l.deathX - currentState.x);
+            if (dxAhead >= -30.f && dxAhead <= 320.f) {
+                nearDeathLesson = true;
+                break;
+            }
+        }
+    }
     bool const needPrecision240Hz = !pass1.survivedHorizon
         || pass1.fallDoomed
         || (pass1.minClearance < tightClrThresh)
-        || tightOrbImminent;
+        || tightOrbImminent
+        || nearDeathLesson;
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
@@ -1749,23 +1872,24 @@ PlanResult LivePlanner::plan(
             if (isShipOrWave) {
                 // For Ship & Wave, Pass 1 already has wider beamWidth (32 vs 24) and capped steps<=2;
                 // only replace a clean Pass 1 with Pass 2 when Pass 2 actually opens cleaner clearance
-                // or clearly outscores Pass 1 over the same horizon (never replace with a 0u solid-slide Pass 2!).
-                if (pass2.minClearance > pass1.minClearance + 0.8f
+                // WITHOUT degrading into a penalized DeathLesson/Backtrack zone, or clearly outscores Pass 1!
+                bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f);
+                if ((pass2.minClearance > pass1.minClearance + 0.8f && pass2NotDegraded)
                     || (pass2.minClearance >= pass1.minClearance - 0.1f && pass2.score > pass1.score + 25.f)
-                    || (tightOrbImminent && pass2.minClearance >= 1.5f)) {
+                    || (tightOrbImminent && pass2.minClearance >= 1.5f && pass2NotDegraded)) {
                     pickPass2 = true;
                 }
             } else {
                 // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can jump 3 ticks early on tight
-                // 4-spike jumps or fire high-velocity orbs 7-10u off altitude — trust clean 240Hz
+                // 4-spike jumps or fire high-velocity orbs 7-10u off altitude — trust clean native-FPS
                 // Pass 2 on imminent orbs, tight scrapes (< 2.2u), or better clearance/score,
-                // EXCEPT never discard a clean, higher-scoring, higher-clearance Pass 1 route when
-                // Pass 2's narrower 24-slot beam fell back to a significantly worse route!
+                // EXCEPT never discard a clean, higher-scoring Pass 1 route when Pass 2 degraded
+                // into a penalized DeathLesson/Backtrack route or lost a clean corridor!
                 bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f)
-                    || (pass2.minClearance >= pass1.minClearance - 0.15f);
+                    || (pass2.minClearance >= pass1.minClearance - 0.15f && pass2.score >= pass1.score - 250.f);
                 if ((tightOrbImminent && pass2.minClearance >= 0.5f && pass2.score >= pass1.score - 400.f)
                     || (pass1.minClearance < 2.2f && pass2NotDegraded)
-                    || pass2.minClearance > pass1.minClearance + 0.25f
+                    || (pass2.minClearance > pass1.minClearance + 0.25f && pass2.score >= pass1.score - 150.f)
                     || pass2.score > pass1.score + 15.f) {
                     pickPass2 = true;
                 }
@@ -1819,18 +1943,21 @@ PlanResult LivePlanner::plan(
     }
 
     if (!usedCachedRescue && result.survivedHorizon && !result.fallDoomed && !result.actionSchedule.empty()) {
-        int const rep = std::clamp(result.stepProgressUnits / 2, 1, 4);
-        m_cachedSchedule240.clear();
-        m_cachedSchedule240.reserve(std::min<size_t>(512, result.actionSchedule.size() * static_cast<size_t>(rep)));
+        float const schedStepDt = std::max(result.stepProgressUnitsF / 480.0f, 1.0f / 360.0f);
+        int const rep = std::clamp(static_cast<int>(std::lround(schedStepDt / fineDt)), 1, 4);
+        m_cachedStepDt = schedStepDt / static_cast<float>(rep);
+        m_cachedSchedule.clear();
+        m_cachedSchedule.reserve(std::min<size_t>(512, result.actionSchedule.size() * static_cast<size_t>(rep)));
         for (bool b : result.actionSchedule) {
-            for (int r = 0; r < rep && m_cachedSchedule240.size() < 512; ++r) {
-                m_cachedSchedule240.push_back(b ? 1u : 0u);
+            for (int r = 0; r < rep && m_cachedSchedule.size() < 512; ++r) {
+                m_cachedSchedule.push_back(b ? 1u : 0u);
             }
         }
         m_cachedStartX = currentState.x;
         m_cachedSpeed = PhysicsSim::horizontalSpeed(currentState);
         m_cachedGoingLeft = currentState.goingLeft;
-        m_hasCachedPlan = (m_cachedSchedule240.size() >= 48);
+        int const minCacheSteps = std::max(12, static_cast<int>(std::lround(0.20f / m_cachedStepDt)));
+        m_hasCachedPlan = (static_cast<int>(m_cachedSchedule.size()) >= minCacheSteps);
     }
 
     m_lastDecision = result.holdButton;

@@ -2290,15 +2290,16 @@ void testSilentClubstepAndExactGD22091PhysicsV27() {
             && "Single button press must only fire ONE overlapping regular orb (exact GD ringJump)!");
     }
 
-    // 4. LevelMemory v4 format clears stale pre-v2.7 memory while round-tripping v4 cleanly.
+    // 4. LevelMemory rejects stale pre-v2.7 v3 memory, loads legacy v4, and round-trips v5 cleanly.
     {
         LevelMemory mem;
         assert(!mem.deserializeJson("{\"format\":\"gd-autopilot-mem-v3\",\"danger\":[[428,124,40,12,1]]}"));
-        mem.recordDeath(350.f, 120.f);
-        std::string v4 = mem.serializeJson();
-        assert(v4.find("gd-autopilot-mem-v4") != std::string::npos);
+        assert(mem.deserializeJson("{\"format\":\"gd-autopilot-mem-v4\",\"danger\":[[350,120,22,1,0]],\"safe\":[],\"traps\":[]}")
+            && mem.dangerZoneCount() == 1);
+        std::string v5 = mem.serializeJson();
+        assert(v5.find("gd-autopilot-mem-v5") != std::string::npos);
         LevelMemory loaded;
-        assert(loaded.deserializeJson(v4) && loaded.dangerZoneCount() == 1);
+        assert(loaded.deserializeJson(v5) && loaded.dangerZoneCount() == 1);
     }
 
     // 5. FULL REAL SILENT CLUBSTEP OPENING (X = 0..1150 at 240Hz):
@@ -3621,6 +3622,196 @@ void testAmethystSpiderNoFlipUnderCeilingV213() {
     std::cout << "[PASS] testAmethystSpiderNoFlipUnderCeilingV213\n";
 }
 
+void testAdaptiveGameFpsAndDeathLearningV214() {
+    auto makeBox = [](int id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. Dynamic Game-FPS Adaptation (60Hz, 120Hz, 144Hz — NO forced 240Hz!):
+    //    Verify LivePlanner matches the player's actual refresh rate in both Pass 1 & Pass 2,
+    //    with exact float stepProgressUnitsF (zero phase drift on 144Hz = 3.333 progress units/frame!),
+    //    and PracticeSolver quantizes fine sweeps to the matching frame step!
+    {
+        std::vector<WorldObject> spikes;
+        int uid = 10100;
+        // Tight spike gap that triggers Pass 2 precision planning
+        spikes.push_back(makeBox(uid++, ObjectKind::Hazard, 240.f, kGroundFloorY + 12.f, 6.f, 12.f));
+        spikes.push_back(makeBox(uid++, ObjectKind::Hazard, 270.f, kGroundFloorY + 12.f, 6.f, 12.f));
+
+        SimState st{};
+        st.x = 120.f; st.y = kGroundFloorY + 15.f; st.mode = PlayerMode::Cube; st.onGround = true;
+
+        for (float targetFps : { 60.f, 120.f, 144.f }) {
+            LivePlanner planner;
+            BotConfig cfg{};
+            cfg.matchGameFps = true;
+            cfg.detectedGameFps = targetFps;
+            cfg.lookaheadSeconds = 1.2f;
+            cfg.beamWidth = 24;
+
+            PlanResult plan = planner.plan(st, spikes, {}, cfg);
+            assert(plan.survivedHorizon && "AI must survive spikes at native 60/120/144Hz!");
+            assert(plan.plannedFps <= targetFps + 1.5f
+                && "AI must NEVER force 240Hz above the player's game FPS when matchGameFps=true!");
+            if (plan.precision240Hz) {
+                assert(std::abs(plan.plannedFps - targetFps) < 1.5f
+                    && "Precision pass must run at exact detected game FPS!");
+                float expectedUnits = 480.0f / targetFps;
+                assert(std::abs(plan.stepProgressUnitsF - expectedUnits) < 0.05f
+                    && "stepProgressUnitsF must match exact 480/FPS for zero drift on 144Hz!");
+            }
+
+            // Full closed-loop run at native targetFps (1 decision per render frame, 240Hz physics!)
+            SimState run = st;
+            ActivatedSet act{};
+            float const frameDur = 1.0f / targetFps;
+            float accum = 0.f;
+            bool hold = false;
+            for (int tick = 0; tick < 240 * 2 && run.alive && run.x < 420.f; ++tick) {
+                if (tick == 0 || accum >= frameDur - 1e-5f) {
+                    accum = std::max(0.f, accum - frameDur);
+                    PlanResult p = planner.plan(run, spikes, {}, cfg);
+                    hold = p.holdButton;
+                }
+                PhysicsSim::step(run, hold, 1.f / 240.f, spikes, act, 0.f);
+                accum += 1.f / 240.f;
+            }
+            assert(run.alive && run.x >= 400.f && "Closed-loop native-FPS AI must clear spikes at 60/120/144Hz!");
+        }
+
+        // Verify PracticeSolver quantizes shifts to 60Hz (step=8) and 144Hz (step=3) instead of 240Hz (step=2)!
+        {
+            PracticeSolver solver60;
+            BotConfig cfg60{};
+            cfg60.mode = BotMode::PracticeSolver;
+            cfg60.matchGameFps = true;
+            cfg60.detectedGameFps = 60.f;
+            solver60.onRespawnAtCheckpoint(0);
+            solver60.observeAppliedInput(200, true);
+            solver60.observeAppliedInput(224, false);
+            solver60.onPlayerDeath(300, 300.f, kGroundFloorY + 15.f, PlayerMode::Cube, cfg60);
+            assert(std::string(solver60.activeStrategyName()) == "Cube fine"
+                && "PracticeSolver at 60Hz must use native-FPS strategy name (not forced 240Hz)!");
+            // First shift at 60Hz should be -8 (192..216), NOT -2 (198..222)!
+            assert(solver60.decideInput(192).value_or(false) && !solver60.decideInput(190).value_or(true)
+                && "PracticeSolver at 60Hz must shift jump by exact 1 native 60Hz frame (-8 progress units)!");
+        }
+    }
+
+    // 2. Live AI & Hybrid Causal Death Learning (DeathLesson + approach credit assignment + auto-conquer):
+    //    Simulate a 2-corridor Ship fork where BOTH upper (Y~285) and lower (Y~155) lanes look safe to
+    //    the static scanner, then teach LevelMemory that the AI's first chosen lane killed it (e.g.
+    //    hidden/invisible trigger hazard at X=420). On the VERY NEXT attempt, pure Live AI must steer
+    //    into the alternate safe lane, survive past X=600, and automatically memorize safeWaypoints!
+    {
+        int uid = 10200;
+        std::vector<WorldObject> world;
+        // Realistic 2-corridor Ship fork (X=340..500, sealed floor & roof so ONLY 2 lanes exist):
+        //   Lower lane: Y=135..195 (center ~165, 60u tall)
+        //   Upper lane: Y=245..305 (center ~275, 60u tall)
+        for (float x = 355.f; x <= 495.f; x += 30.f) {
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 105.f, 30.f, 30.f)); // seal below lower lane
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 120.f, 30.f, 30.f)); // lower floor (top=135)
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 210.f, 30.f, 30.f)); // divider bottom (bot=195)
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 230.f, 30.f, 30.f)); // divider top (top=245)
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 320.f, 30.f, 30.f)); // upper ceiling (bot=305)
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 350.f, 30.f, 30.f)); // seal above upper lane
+            world.push_back(makeBox(uid++, ObjectKind::Solid, x, 380.f, 30.f, 30.f)); // seal to roof (Y=390)
+        }
+
+        SimState start{};
+        start.x = 100.f; start.y = 220.f; start.vy = 0.f;
+        start.mode = PlayerMode::Ship; start.onGround = false;
+        start.hasCeiling = true; start.floorY = 90.f; start.ceilingY = 390.f;
+        start.playerSpeed = 0.9f; start.speedMultiplier = 5.77000189f;
+
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = 120.f;
+        cfg.lookaheadSeconds = 1.45f;
+        cfg.beamWidth = 28;
+
+        auto runAttempt = [&](LevelMemory const& mem, std::vector<TraceSample>& outTrace, float& outMidY) {
+            LivePlanner planner;
+            SimState s = start;
+            ActivatedSet act{};
+            outTrace.clear();
+            outMidY = start.y;
+            bool hold = false;
+            for (int tick = 0; tick < 240 * 2 && s.alive && s.x < 620.f; ++tick) {
+                if ((tick % 2) == 0) {
+                    MemorySlice slice{};
+                    mem.queryWindow(s.x - 120.f, s.x + 600.f, slice);
+                    PlanResult p = planner.plan(s, world, {}, cfg, nullptr, slice.empty() ? nullptr : &slice);
+                    hold = p.holdButton;
+                }
+                if ((tick % 6) == 0) {
+                    outTrace.push_back(TraceSample{ s.x, s.y, tick * 2, hold, s.mode, s.upsideDown });
+                }
+                if (std::abs(s.x - 425.f) < 3.f) {
+                    outMidY = s.y;
+                }
+                PhysicsSim::step(s, hold, 1.f / 240.f, world, act, 0.f);
+            }
+            return s.alive && s.x >= 600.f;
+        };
+
+        LevelMemory mem;
+        std::vector<TraceSample> trace1;
+        float lane1Y = 220.f;
+        bool ok1 = runAttempt(mem, trace1, lane1Y);
+        assert(ok1 && "Baseline Ship run must clear one of the two corridors!");
+        bool const lane1WasUpper = (lane1Y > 220.f);
+
+        // Teach Live AI that its chosen lane had an unexpected fatal obstacle at X=425, Y=lane1Y!
+        std::vector<TraceSample> preDeathTrace;
+        bool holdAt425 = false;
+        for (auto const& ts : trace1) {
+            if (ts.x <= 428.f) {
+                preDeathTrace.push_back(ts);
+                holdAt425 = ts.holding;
+            }
+        }
+        mem.recordDeathWithTrace(425.f, lane1Y, PlayerMode::Ship, false, holdAt425, preDeathTrace);
+        mem.recordDeathWithTrace(425.f, lane1Y, PlayerMode::Ship, false, holdAt425, preDeathTrace);
+        assert(mem.deathLessonCount() == 1 && "Repeated deaths at same spot must reinforce a single DeathLesson!");
+
+        // Verify v5 JSON serialization & deserialization preserves DeathLesson + approach trace!
+        std::string savedJson = mem.serializeJson();
+        assert(savedJson.find("gd-autopilot-mem-v5") != std::string::npos);
+        LevelMemory reloaded;
+        assert(reloaded.deserializeJson(savedJson) && reloaded.deathLessonCount() == 1);
+
+        // Attempt 2: Pure Live AI armed with the reloaded DeathLesson MUST switch to the OTHER lane!
+        std::vector<TraceSample> trace2;
+        float lane2Y = 220.f;
+        bool ok2 = runAttempt(reloaded, trace2, lane2Y);
+        assert(ok2 && "Learned Ship run must still survive cleanly!");
+        bool const lane2WasUpper = (lane2Y > 220.f);
+        assert(lane2WasUpper != lane1WasUpper
+            && "Live AI MUST learn from past DeathLesson and switch to the opposite safe corridor!");
+
+        // Positive reinforcement: conquering past X=600 automatically memorizes safe waypoints!
+        reloaded.recordConqueredRegion(trace2, 600.f, false);
+        assert(reloaded.safeWaypointCount() > 0
+            && "Conquering past a DeathLesson must automatically record safe bypass waypoints!");
+
+        // Reverse-direction recordDoomedPath audit fix check (doomedX < forkX)
+        std::vector<Vec2> revCrumbs{ { 600.f, 150.f }, { 500.f, 150.f }, { 400.f, 150.f }, { 300.f, 150.f } };
+        LevelMemory revMem;
+        revMem.recordDoomedPath(revCrumbs, 600.f, 300.f, 150.f);
+        assert(revMem.dangerZoneCount() >= 3
+            && "recordDoomedPath must backpropagate correctly in 2.2 Reverse (goingLeft) sections!");
+    }
+
+    std::cout << "[PASS] testAdaptiveGameFpsAndDeathLearningV214\n";
+}
+
 } // namespace
 
 int main() {
@@ -3649,6 +3840,7 @@ int main() {
     testPreMoveDashOrbAndCrazy3EntryV211();
     testAmethystOpeningAndUfoOrbPhysicsV212();
     testAmethystSpiderNoFlipUnderCeilingV213();
-    std::cout << "All GD AutoPilot v2.13.0 core tests passed!\n";
+    testAdaptiveGameFpsAndDeathLearningV214();
+    std::cout << "All GD AutoPilot v2.14.0 core tests passed!\n";
     return 0;
 }

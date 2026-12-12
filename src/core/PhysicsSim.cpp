@@ -1571,12 +1571,12 @@ StepMetrics PhysicsSim::step(
                 float prevSnapY = prevY;
                 if (dt > 0.0055f) {
                     float const dxStep = vx * dirX * dt;
-                    float const prevX = state.x - dxStep;
-                    if (dirX > 0.f && (prevX + half) < obj.hitbox.minX && dxStep > 0.01f) {
-                        float const frac = std::clamp((obj.hitbox.minX - (prevX + half)) / dxStep, 0.f, 1.f);
+                    float const stepPrevX = state.x - dxStep;
+                    if (dirX > 0.f && (stepPrevX + half) < obj.hitbox.minX && dxStep > 0.01f) {
+                        float const frac = std::clamp((obj.hitbox.minX - (stepPrevX + half)) / dxStep, 0.f, 1.f);
                         prevSnapY = prevY + frac * (state.y - prevY);
-                    } else if (dirX < 0.f && (prevX - half) > obj.hitbox.maxX && dxStep < -0.01f) {
-                        float const frac = std::clamp(((prevX - half) - obj.hitbox.maxX) / (-dxStep), 0.f, 1.f);
+                    } else if (dirX < 0.f && (stepPrevX - half) > obj.hitbox.maxX && dxStep < -0.01f) {
+                        float const frac = std::clamp(((stepPrevX - half) - obj.hitbox.maxX) / (-dxStep), 0.f, 1.f);
                         prevSnapY = prevY + frac * (state.y - prevY);
                     }
                 }

@@ -217,6 +217,8 @@ struct BotConfig {
     float lookaheadSeconds = 1.55f;
     int beamWidth = 32;
     int replanIntervalTicks = 2;
+    bool matchGameFps = true;
+    float detectedGameFps = 240.f;
 
     float checkpointIntervalSec = 0.70f;
     int maxAttemptsPerCheckpoint = 24;
@@ -236,8 +238,11 @@ struct PlanResult {
     float score = 0.f;
 
     // Planned action sequence so the engine executes crisp timings between replans.
-    // stepProgressUnits = 2 (240Hz precision), 4 (120Hz Wave), 8 (60Hz normal).
+    // stepProgressUnitsF = exact m_currentProgress units per action entry (480.0 / plannedFps),
+    // preventing phase drift on non-integer divisors such as 75Hz, 144Hz, or 165Hz!
     int stepProgressUnits = 8;
+    float stepProgressUnitsF = 8.f;
+    float plannedFps = 60.f;
     std::vector<bool> actionSchedule;
     std::vector<Vec2> bestPath;
     std::vector<std::vector<Vec2>> rejectedPaths;

@@ -19,7 +19,7 @@ AutoPilotPopup* AutoPilotPopup::create() {
 }
 
 bool AutoPilotPopup::init() {
-    if (!Popup::init(380.f, 308.f)) return false;
+    if (!Popup::init(380.f, 334.f)) return false;
 
     this->setTitle("GD AutoPilot");
     auto size = m_mainLayer->getContentSize();
@@ -41,22 +41,28 @@ bool AutoPilotPopup::init() {
         return toggler;
     };
 
-    m_enabledToggler = addToggleRow(250.f, "Enable AutoPilot (F6)", cfg.enabled,
+    m_enabledToggler = addToggleRow(276.f, "Enable AutoPilot (F6)", cfg.enabled,
         [this](Toggler*, bool toggled) {
             AutoPilotEngine::get().setEnabled(toggled, true);
             this->refreshStateLabels();
         }
     );
 
-    m_safeModeToggler = addToggleRow(224.f, "Safe Mode (Protect Account)", cfg.safeMode,
+    m_safeModeToggler = addToggleRow(250.f, "Safe Mode (Protect Account)", cfg.safeMode,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setSafeMode(toggled);
         }
     );
 
-    m_autoPracticeToggler = addToggleRow(198.f, "Auto-Enter Practice Mode", cfg.autoPractice,
+    m_autoPracticeToggler = addToggleRow(224.f, "Auto-Enter Practice Mode", cfg.autoPractice,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setAutoPractice(toggled);
+        }
+    );
+
+    m_matchFpsToggler = addToggleRow(198.f, "Match Game FPS / Hz", cfg.matchGameFps,
+        [](Toggler*, bool toggled) {
+            AutoPilotEngine::get().setMatchGameFps(toggled);
         }
     );
 
@@ -148,6 +154,7 @@ void AutoPilotPopup::refreshStateLabels() {
     if (m_enabledToggler) m_enabledToggler->setToggled(cfg.enabled, false);
     if (m_safeModeToggler) m_safeModeToggler->setToggled(cfg.safeMode, false);
     if (m_autoPracticeToggler) m_autoPracticeToggler->setToggled(cfg.autoPractice, false);
+    if (m_matchFpsToggler) m_matchFpsToggler->setToggled(cfg.matchGameFps, false);
     if (m_drawPathToggler) m_drawPathToggler->setToggled(cfg.drawTrajectory, false);
     if (m_showHudToggler) m_showHudToggler->setToggled(cfg.showHud, false);
     if (m_hideHudReplayToggler) m_hideHudReplayToggler->setToggled(cfg.hideHudInReplay, false);

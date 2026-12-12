@@ -31,6 +31,7 @@ void PracticeSolver::reset() {
 
     m_trackingHold = false;
     m_currentHoldStart = 0;
+    m_minStepUnits = 2;
     m_totalAttempts = 0;
     m_checkpointsPlaced = 0;
     m_backtracks = 0;
@@ -265,6 +266,12 @@ SolverAction PracticeSolver::onPlayerDeath(
         reset();
     }
 
+    float const effFps = config.matchGameFps
+        ? std::clamp(config.detectedGameFps, 30.f, 360.f)
+        : 240.f;
+    m_minStepUnits = std::clamp(static_cast<int>(std::lround(480.0f / effFps)), 2, 16);
+    int const qStep = m_minStepUnits;
+
     bool wasHoldingAtDeath = m_trackingHold;
     finalizeCurrentAttemptIntervals(deathProgress);
 
@@ -303,20 +310,20 @@ SolverAction PracticeSolver::onPlayerDeath(
     normalizeIntervals(normalizedAttempt, top.tick);
     recordElite(top, deathProgress, normalizedAttempt);
 
-    // Directional 240Hz gradient & binary-bisection learning:
-    // - If our last timing shift improved survival even by 1 single 240Hz tick (+2 progress units),
+    // Directional timing gradient & binary-bisection learning (quantized to the game's FPS step `qStep`):
+    // - If our last timing shift improved survival even by 1 native game frame (+qStep progress units),
     //   immediately keep walking in that exact direction!
-    // - If a coarse shift improved and the next step overshot, binary-bisect halfway back (down to ±2)!
+    // - If a coarse shift improved and the next step overshot, binary-bisect halfway back (down to ±qStep)!
     if (top.lastShiftDelta != 0 && top.prevAttemptDeathTick > top.tick) {
-        if (deathProgress >= top.prevAttemptDeathTick + 2) {
+        if (deathProgress >= top.prevAttemptDeathTick + qStep) {
             top.gradientDir = (top.lastShiftDelta < 0) ? -1 : 1;
             top.pendingBisectDelta = 0;
             top.lastImproved = true;
-        } else if (top.lastImproved && std::abs(top.lastShiftDelta) >= 4) {
+        } else if (top.lastImproved && std::abs(top.lastShiftDelta) >= qStep * 2) {
             int halfBack = -(top.lastShiftDelta / 2);
-            halfBack = (halfBack / 2) * 2; // Quantize to exact 240Hz ticks (±2 progress units)
+            halfBack = (halfBack / qStep) * qStep;
             if (halfBack == 0) {
-                halfBack = (top.lastShiftDelta > 0) ? -2 : 2;
+                halfBack = (top.lastShiftDelta > 0) ? -qStep : qStep;
             }
             top.pendingBisectDelta = halfBack;
             top.gradientDir = 0;
@@ -331,9 +338,9 @@ SolverAction PracticeSolver::onPlayerDeath(
     }
 
     bool const wasLiveAttempt = (top.trialEndTick < top.tick);
-    bool const majorProgress = (deathProgress > top.bestTickReached + 10 || top.bestTickReached <= top.tick);
+    bool const majorProgress = (deathProgress > top.bestTickReached + std::max(10, qStep * 2) || top.bestTickReached <= top.tick);
     bool const microProgress = !majorProgress
-        && (deathProgress >= top.bestTickReached + 2)
+        && (deathProgress >= top.bestTickReached + qStep)
         && (top.microProgressStreak < 16);
     if (majorProgress) {
         int const prevBest = top.bestTickReached;
@@ -535,12 +542,14 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     node.lastShiftTarget = 0;
     int customTrialEnd = -1;
 
-    auto applyDeltaToTarget = [](HoldInterval& iv, int delta, int target) {
+    int const qStep = std::max(2, m_minStepUnits);
+    bool const is240Step = (qStep == 2);
+    auto applyDeltaToTarget = [qStep](HoldInterval& iv, int delta, int target) {
         if (target == 1) {
-            iv.endTick = std::max(iv.startTick + 2, iv.endTick + delta);
+            iv.endTick = std::max(iv.startTick + qStep, iv.endTick + delta);
         } else if (target == 2) {
             iv.startTick += delta;
-            if (iv.endTick < iv.startTick + 2) iv.endTick = iv.startTick + 2;
+            if (iv.endTick < iv.startTick + qStep) iv.endTick = iv.startTick + qStep;
         } else {
             iv.startTick += delta;
             iv.endTick += delta;
@@ -579,23 +588,22 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         applyDeltaToTarget(trial[lastIdx], step, prevShiftTarget);
         node.lastShiftDelta = step;
         node.lastShiftTarget = prevShiftTarget;
-        node.strategyName = "FP 240Hz bisect";
+        node.strategyName = is240Step ? "FP 240Hz bisect" : "FP bisect";
         normalizeIntervals(trial, node.tick);
         node.activeTrial = std::move(trial);
         node.trialEndTick = anchorTick + 48;
         return;
     }
 
-    // Phase 0b: 240Hz Directional Gradient Follow (ALL modes!) — because bestGenome already tracks
-    // every +2 tick improvement, step cleanly by ±2 (fine) or ±4 (medium) along the winning axis!
-    if (node.gradientDir != 0 && lastIdx >= 0 && std::abs(node.gradientStep) < 48) {
-        int mag = (std::abs(prevShiftDelta) <= 4) ? 2 : 4;
+    // Phase 0b: Native-FPS Directional Gradient Follow (ALL modes!)
+    if (node.gradientDir != 0 && lastIdx >= 0 && std::abs(node.gradientStep) < std::max(48, qStep * 16)) {
+        int mag = (std::abs(prevShiftDelta) <= qStep * 2) ? qStep : (qStep * 2);
         int step = node.gradientDir * mag;
         node.gradientStep += step;
         applyDeltaToTarget(trial[lastIdx], step, prevShiftTarget);
         node.lastShiftDelta = step;
         node.lastShiftTarget = prevShiftTarget;
-        node.strategyName = "FP 240Hz grad";
+        node.strategyName = is240Step ? "FP 240Hz grad" : "FP grad";
         normalizeIntervals(trial, node.tick);
         node.activeTrial = std::move(trial);
         node.trialEndTick = anchorTick + 48;
@@ -605,29 +613,28 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
     // Offset k relative to when Solver actually started so Phase A covers all cases cleanly!
     int const sk = std::max(0, k - node.liveRecoveryUsed);
 
-    // Gamemode-aware Phase A sweeps (true 240Hz ±2/±4/±6/±8 micro-precision + 120-CPS straight-fly/spam!).
+    // Gamemode-aware Phase A sweeps quantized to the game's refresh-rate step `qStep`.
     if (isWaveMode && sk <= 17) {
-        node.strategyName = "Wave 240Hz";
+        node.strategyName = is240Step ? "Wave 240Hz" : "Wave fine";
         auto applyZigZag = [&](int ws, int we, int period, int phase) {
             clearWindow(trial, ws, we);
-            int halfP = std::max(2, period / 2);
-            for (int t = ws + phase; t < we; t += period) {
+            int p = std::max(qStep * 2, period);
+            int halfP = std::max(qStep, p / 2);
+            for (int t = ws + phase; t < we; t += p) {
                 trial.push_back({ t, std::min(we, t + halfP) });
             }
         };
         if (lastIdx >= 0 && sk <= 7) {
-            // Exact 240Hz single-tick release/press edge refinement for Wave frame-perfects
-            // (Slaughterhouse, GRIEF, Tidal Wave, Sonic Wave, Cataclysm!)
             auto& iv = trial[lastIdx];
             switch (sk) {
-                case 0: applyDeltaToTarget(iv, -2, 1); node.lastShiftDelta = -2; node.lastShiftTarget = 1; break;
-                case 1: applyDeltaToTarget(iv, +2, 1); node.lastShiftDelta = +2; node.lastShiftTarget = 1; break;
-                case 2: applyDeltaToTarget(iv, -2, 2); node.lastShiftDelta = -2; node.lastShiftTarget = 2; break;
-                case 3: applyDeltaToTarget(iv, +2, 2); node.lastShiftDelta = +2; node.lastShiftTarget = 2; break;
-                case 4: applyDeltaToTarget(iv, -4, 1); node.lastShiftDelta = -4; node.lastShiftTarget = 1; break;
-                case 5: applyDeltaToTarget(iv, +4, 1); node.lastShiftDelta = +4; node.lastShiftTarget = 1; break;
-                case 6: applyDeltaToTarget(iv, -4, 2); node.lastShiftDelta = -4; node.lastShiftTarget = 2; break;
-                case 7: applyDeltaToTarget(iv, +4, 2); node.lastShiftDelta = +4; node.lastShiftTarget = 2; break;
+                case 0: applyDeltaToTarget(iv, -qStep, 1);     node.lastShiftDelta = -qStep;     node.lastShiftTarget = 1; break;
+                case 1: applyDeltaToTarget(iv, +qStep, 1);     node.lastShiftDelta = +qStep;     node.lastShiftTarget = 1; break;
+                case 2: applyDeltaToTarget(iv, -qStep, 2);     node.lastShiftDelta = -qStep;     node.lastShiftTarget = 2; break;
+                case 3: applyDeltaToTarget(iv, +qStep, 2);     node.lastShiftDelta = +qStep;     node.lastShiftTarget = 2; break;
+                case 4: applyDeltaToTarget(iv, -qStep * 2, 1); node.lastShiftDelta = -qStep * 2; node.lastShiftTarget = 1; break;
+                case 5: applyDeltaToTarget(iv, +qStep * 2, 1); node.lastShiftDelta = +qStep * 2; node.lastShiftTarget = 1; break;
+                case 6: applyDeltaToTarget(iv, -qStep * 2, 2); node.lastShiftDelta = -qStep * 2; node.lastShiftTarget = 2; break;
+                case 7: applyDeltaToTarget(iv, +qStep * 2, 2); node.lastShiftDelta = +qStep * 2; node.lastShiftTarget = 2; break;
                 default: break;
             }
         } else {
@@ -638,18 +645,16 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                     invertWindow(trial, std::max(node.tick, anchorTick - 24), anchorTick + 8);
                     break;
                 case 1:
-                    // 120-CPS ultra-tight 240Hz Mini-Wave spam (Slaughterhouse / GRIEF / Tidal Wave!)
-                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, 4, 0);
+                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, qStep * 2, 0);
                     break;
                 case 2:
-                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, 4, 2);
+                    applyZigZag(std::max(node.tick, anchorTick - 112), anchorTick + 8, qStep * 2, qStep);
                     break;
                 case 3:
-                    // 80-CPS & 60-CPS crisp Mini-Wave spam
-                    applyZigZag(std::max(node.tick, anchorTick - 128), anchorTick + 8, 6, 0);
+                    applyZigZag(std::max(node.tick, anchorTick - 128), anchorTick + 8, qStep * 3, 0);
                     break;
                 case 4:
-                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, 8, 0);
+                    applyZigZag(std::max(node.tick, anchorTick - 136), anchorTick + 8, qStep * 4, 0);
                     break;
                 case 5:
                     invertWindow(trial, std::max(node.tick, anchorTick - 52), anchorTick + 10);
@@ -676,16 +681,17 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     } else if ((isShipMode || isSwingMode) && sk <= 15) {
         if (lastIdx >= 0 && sk <= 3) {
-            // Exact 240Hz micro-edge trim for Ship straight-fly & Swing frame-perfect flips!
-            node.strategyName = isSwingMode ? "Swing 240Hz" : "Ship 240Hz";
+            node.strategyName = isSwingMode
+                ? (is240Step ? "Swing 240Hz" : "Swing fine")
+                : (is240Step ? "Ship 240Hz" : "Ship fine");
             auto& iv = trial[lastIdx];
             if (isSwingMode) {
-                static constexpr int kSwD[] = { -2, +2, -4, +4 };
-                applyDeltaToTarget(iv, kSwD[sk], 0);
-                node.lastShiftDelta = kSwD[sk];
+                int const swD[4] = { -qStep, +qStep, -qStep * 2, +qStep * 2 };
+                applyDeltaToTarget(iv, swD[sk], 0);
+                node.lastShiftDelta = swD[sk];
                 node.lastShiftTarget = 0;
             } else {
-                int const d = (sk % 2 == 0) ? -2 : +2;
+                int const d = (sk % 2 == 0) ? -qStep : +qStep;
                 int const tgt = (sk < 2) ? 1 : 2;
                 applyDeltaToTarget(iv, d, tgt);
                 node.lastShiftDelta = d;
@@ -696,36 +702,34 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             int const ssk = (lastIdx >= 0) ? (sk - 4) : sk;
             auto applyDutyPulse = [&](int ws, int we, int period, int onTicks, int phase) {
                 clearWindow(trial, ws, we);
-                for (int t = ws + phase; t < we; t += period) {
-                    trial.push_back({ t, std::min(we, t + onTicks) });
+                int p = std::max(qStep * 2, period);
+                int on = std::max(qStep, onTicks);
+                for (int t = ws + phase; t < we; t += p) {
+                    trial.push_back({ t, std::min(we, t + on) });
                 }
             };
             if (isSwingMode && ssk >= 3 && ssk <= 6) {
                 int lead = (ssk == 3) ? 44 : ((ssk == 4) ? 88 : ((ssk == 5) ? 136 : 168));
                 int s = std::max(node.tick, anchorTick - lead);
                 clearWindow(trial, s, anchorTick + 12);
-                trial.push_back({ s, s + 14 });
+                trial.push_back({ s, s + std::max(14, qStep * 2) });
                 if (ssk == 6) {
                     int s2 = std::min(anchorTick - 20, s + 76);
-                    if (s2 > s + 24) trial.push_back({ s2, s2 + 14 });
+                    if (s2 > s + 24) trial.push_back({ s2, s2 + std::max(14, qStep * 2) });
                 }
             } else {
                 switch (ssk) {
                     case 0:
-                        // Laser-flat 120-CPS 240Hz straight-fly (Bloodbath / Slaughterhouse / GRIEF!)
-                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 4, 2, 0);
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, qStep * 2, qStep, 0);
                         break;
                     case 1:
-                        // Gentle climb 67% duty micro-pulse
-                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 6, 4, 0);
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, qStep * 3, qStep * 2, 0);
                         break;
                     case 2:
-                        // Gentle dive 33% duty micro-pulse
-                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, 6, 2, 0);
+                        applyDutyPulse(std::max(node.tick, anchorTick - 176), anchorTick + 12, qStep * 3, qStep, 0);
                         break;
                     case 3:
-                        // 80-CPS straight-fly (period=6, hold=3)
-                        applyDutyPulse(std::max(node.tick, anchorTick - 184), anchorTick + 12, 6, 3, 0);
+                        applyDutyPulse(std::max(node.tick, anchorTick - 184), anchorTick + 12, qStep * 3, std::max(qStep, (qStep * 3) / 2), 0);
                         break;
                     case 4:
                         invertWindow(trial, std::max(node.tick, anchorTick - 76), anchorTick + 14);
@@ -755,11 +759,13 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             }
         }
     } else if (isUfoMode && sk <= 14) {
-        node.strategyName = (lastIdx >= 0 && sk <= 5) ? "UFO 240Hz" : "UFO tap sweep";
+        node.strategyName = (lastIdx >= 0 && sk <= 5)
+            ? (is240Step ? "UFO 240Hz" : "UFO fine")
+            : "UFO tap sweep";
         auto shiftLast = [&](int d) {
             if (lastIdx >= 0) {
                 trial[lastIdx].startTick += d;
-                trial[lastIdx].endTick = trial[lastIdx].startTick + 10;
+                trial[lastIdx].endTick = trial[lastIdx].startTick + std::max(10, qStep);
                 node.lastShiftDelta = d;
                 node.lastShiftTarget = 0;
             }
@@ -767,13 +773,13 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         auto insertTap = [&](int lead) {
             int s = std::max(node.tick, anchorTick - lead);
             clearWindow(trial, std::max(node.tick, s - 6), s + 18);
-            trial.push_back({ s, s + 10 });
+            trial.push_back({ s, s + std::max(10, qStep) });
         };
         if (node.lastWasHoldingAtDeath && sk == 0 && lastIdx >= 0) {
             trial.erase(trial.begin() + lastIdx);
         } else if (lastIdx >= 0 && sk <= 5) {
-            static constexpr int kUfoFine[] = { -2, +2, -4, +4, -6, +6 };
-            shiftLast(kUfoFine[sk]);
+            int const ufoFine[6] = { -qStep, +qStep, -qStep * 2, +qStep * 2, -qStep * 3, +qStep * 3 };
+            shiftLast(ufoFine[sk]);
         } else {
             int const usk = (lastIdx >= 0) ? (sk - 6) : sk;
             switch (usk) {
@@ -798,22 +804,23 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     } else if (isFlipMode && sk <= 14) {
         node.strategyName = (lastIdx >= 0 && sk <= 5)
-            ? ((mode == PlayerMode::Ball) ? "Ball 240Hz" : "Spider 240Hz")
+            ? ((mode == PlayerMode::Ball) ? (is240Step ? "Ball 240Hz" : "Ball fine") : (is240Step ? "Spider 240Hz" : "Spider fine"))
             : ((mode == PlayerMode::Ball) ? "Ball flip" : "Spider flip");
         auto insertFlip = [&](int lead) {
             int s = std::max(node.tick, anchorTick - lead);
             clearWindow(trial, std::max(node.tick, s - 6), s + 20);
-            trial.push_back({ s, s + 12 });
+            trial.push_back({ s, s + std::max(12, qStep) });
         };
         if (lastIdx >= 0) {
             auto& iv = trial[lastIdx];
+            int const fDur = std::max(12, qStep);
             switch (sk) {
-                case 0:  iv.startTick -= 2;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -2;  break;
-                case 1:  iv.startTick += 2;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +2;  break;
-                case 2:  iv.startTick -= 4;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -4;  break;
-                case 3:  iv.startTick += 4;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +4;  break;
-                case 4:  iv.startTick -= 8;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = -8;  break;
-                case 5:  iv.startTick += 8;  iv.endTick = iv.startTick + 12; node.lastShiftDelta = +8;  break;
+                case 0:  iv.startTick -= qStep;     iv.endTick = iv.startTick + fDur; node.lastShiftDelta = -qStep;     break;
+                case 1:  iv.startTick += qStep;     iv.endTick = iv.startTick + fDur; node.lastShiftDelta = +qStep;     break;
+                case 2:  iv.startTick -= qStep * 2; iv.endTick = iv.startTick + fDur; node.lastShiftDelta = -qStep * 2; break;
+                case 3:  iv.startTick += qStep * 2; iv.endTick = iv.startTick + fDur; node.lastShiftDelta = +qStep * 2; break;
+                case 4:  iv.startTick -= qStep * 4; iv.endTick = iv.startTick + fDur; node.lastShiftDelta = -qStep * 4; break;
+                case 5:  iv.startTick += qStep * 4; iv.endTick = iv.startTick + fDur; node.lastShiftDelta = +qStep * 4; break;
                 case 6:  trial.erase(trial.begin() + lastIdx); break;
                 case 7:  iv.startTick -= 16; iv.endTick = iv.startTick + 12; node.lastShiftDelta = -16; break;
                 case 8:  iv.startTick += 16; iv.endTick = iv.startTick + 12; node.lastShiftDelta = +16; break;
@@ -833,7 +840,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             insertFlip(kFlipLeads[sk % 15]);
         }
     } else if (isRobotMode && sk <= 17) {
-        node.strategyName = (lastIdx >= 0 && sk <= 7) ? "Robot 240Hz" : "Robot boost";
+        node.strategyName = (lastIdx >= 0 && sk <= 7) ? (is240Step ? "Robot 240Hz" : "Robot fine") : "Robot boost";
         if (lastIdx >= 0) {
             auto& iv = trial[lastIdx];
             auto addRobotOrbTap = [&](int boostDur, int orbLead) {
@@ -844,24 +851,22 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 customTrialEnd = std::min(anchorTick + 48, orbEnd + 16);
                 node.strategyName = "Robot orb tap";
             };
-            // Exact 240Hz Robot takeoff timing (±2/±4/±8) interleaved with 240Hz boost-duration
-            // micro-tuning (Nullscapes-style 1-tick/2-tick micro-hops & precise boost cutoffs!)
             switch (sk) {
-                case 0:  applyDeltaToTarget(iv, -2, 0); node.lastShiftDelta = -2; node.lastShiftTarget = 0; break;
-                case 1:  applyDeltaToTarget(iv, +2, 0); node.lastShiftDelta = +2; node.lastShiftTarget = 0; break;
-                case 2:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? -4 : +4, 1);
-                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? -4 : +4; node.lastShiftTarget = 1; break;
-                case 3:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? +4 : -4, 1);
-                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? +4 : -4; node.lastShiftTarget = 1; break;
-                case 4:  applyDeltaToTarget(iv, -4, 0); node.lastShiftDelta = -4; node.lastShiftTarget = 0; break;
-                case 5:  applyDeltaToTarget(iv, +4, 0); node.lastShiftDelta = +4; node.lastShiftTarget = 0; break;
-                case 6:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 2 : 140);
+                case 0:  applyDeltaToTarget(iv, -qStep, 0); node.lastShiftDelta = -qStep; node.lastShiftTarget = 0; break;
+                case 1:  applyDeltaToTarget(iv, +qStep, 0); node.lastShiftDelta = +qStep; node.lastShiftTarget = 0; break;
+                case 2:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? -qStep * 2 : +qStep * 2, 1);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? -qStep * 2 : +qStep * 2; node.lastShiftTarget = 1; break;
+                case 3:  applyDeltaToTarget(iv, node.lastWasHoldingAtDeath ? +qStep * 2 : -qStep * 2, 1);
+                         node.lastShiftDelta = node.lastWasHoldingAtDeath ? +qStep * 2 : -qStep * 2; node.lastShiftTarget = 1; break;
+                case 4:  applyDeltaToTarget(iv, -qStep * 2, 0); node.lastShiftDelta = -qStep * 2; node.lastShiftTarget = 0; break;
+                case 5:  applyDeltaToTarget(iv, +qStep * 2, 0); node.lastShiftDelta = +qStep * 2; node.lastShiftTarget = 0; break;
+                case 6:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? qStep : 140);
                          node.lastShiftDelta = node.lastWasHoldingAtDeath ? -12 : +12; node.lastShiftTarget = 1; break;
-                case 7:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? 8 : 76);
+                case 7:  iv.endTick = iv.startTick + (node.lastWasHoldingAtDeath ? qStep * 4 : 76);
                          node.lastShiftDelta = node.lastWasHoldingAtDeath ? -8 : +8; node.lastShiftTarget = 1; break;
                 case 8:  addRobotOrbTap(52, 96); break;
-                case 9:  applyDeltaToTarget(iv, -8, 0); node.lastShiftDelta = -8; node.lastShiftTarget = 0; break;
-                case 10: applyDeltaToTarget(iv, +8, 0); node.lastShiftDelta = +8; node.lastShiftTarget = 0; break;
+                case 9:  applyDeltaToTarget(iv, -qStep * 4, 0); node.lastShiftDelta = -qStep * 4; node.lastShiftTarget = 0; break;
+                case 10: applyDeltaToTarget(iv, +qStep * 4, 0); node.lastShiftDelta = +qStep * 4; node.lastShiftTarget = 0; break;
                 case 11: iv.endTick = iv.startTick + 20; break;
                 case 12: addRobotOrbTap(32, 132); break;
                 case 13: iv.startTick -= 16; iv.endTick = iv.startTick + 140; node.lastShiftDelta = -16; break;
@@ -885,9 +890,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             }
         }
     } else if (lastIdx >= 0 && sk <= 19) {
-        node.strategyName = (sk <= 7) ? "Cube 240Hz" : "Cube sweep";
-        // Exact 240Hz (±2, ±4, ±6, ±8) frame-perfect timing sweep INTERLEAVED with dedicated
-        // Orb-Tap / Double-Orb Chain insertions (hits both 240 FPS Cube timings & Deadlocked 3%!).
+        node.strategyName = (sk <= 7) ? (is240Step ? "Cube 240Hz" : "Cube fine") : "Cube sweep";
         auto& iv = trial[lastIdx];
         auto addOrbTapAfterJump = [&](int orbLead, int shiftJump = 0) {
             if (shiftJump != 0) {
@@ -902,17 +905,17 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             node.strategyName = "Orb tap";
         };
         switch (sk) {
-            case 0:  iv.startTick -= 2;  iv.endTick -= 2;  node.lastShiftDelta = -2;  break;
-            case 1:  iv.startTick += 2;  iv.endTick += 2;  node.lastShiftDelta = +2;  break;
+            case 0:  iv.startTick -= qStep;     iv.endTick -= qStep;     node.lastShiftDelta = -qStep;     break;
+            case 1:  iv.startTick += qStep;     iv.endTick += qStep;     node.lastShiftDelta = +qStep;     break;
             case 2:  addOrbTapAfterJump(96); break;   // Crisp jump + mid orb click
-            case 3:  iv.startTick -= 4;  iv.endTick -= 4;  node.lastShiftDelta = -4;  break;
-            case 4:  iv.startTick += 4;  iv.endTick += 4;  node.lastShiftDelta = +4;  break;
+            case 3:  iv.startTick -= qStep * 2; iv.endTick -= qStep * 2; node.lastShiftDelta = -qStep * 2; break;
+            case 4:  iv.startTick += qStep * 2; iv.endTick += qStep * 2; node.lastShiftDelta = +qStep * 2; break;
             case 5:  addOrbTapAfterJump(132); break;  // Crisp jump + early orb click
-            case 6:  iv.startTick -= 6;  iv.endTick -= 6;  node.lastShiftDelta = -6;  break;
-            case 7:  iv.startTick += 6;  iv.endTick += 6;  node.lastShiftDelta = +6;  break;
+            case 6:  iv.startTick -= qStep * 3; iv.endTick -= qStep * 3; node.lastShiftDelta = -qStep * 3; break;
+            case 7:  iv.startTick += qStep * 3; iv.endTick += qStep * 3; node.lastShiftDelta = +qStep * 3; break;
             case 8:  addOrbTapAfterJump(62); break;   // Crisp jump + late orb click
-            case 9:  iv.startTick -= 8;  iv.endTick -= 8;  node.lastShiftDelta = -8;  break;
-            case 10: iv.startTick += 8;  iv.endTick += 8;  node.lastShiftDelta = +8;  break;
+            case 9:  iv.startTick -= qStep * 4; iv.endTick -= qStep * 4; node.lastShiftDelta = -qStep * 4; break;
+            case 10: iv.startTick += qStep * 4; iv.endTick += qStep * 4; node.lastShiftDelta = +qStep * 4; break;
             case 11: { // Double-orb chain after jump!
                 iv.endTick = std::min(iv.endTick, iv.startTick + 18);
                 if (iv.endTick < iv.startTick + 12) iv.endTick = iv.startTick + 12;
@@ -924,10 +927,10 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 node.strategyName = "Double-orb chain";
                 break;
             }
-            case 12: iv.startTick -= 14; iv.endTick -= 14; node.lastShiftDelta = -14; break;
-            case 13: iv.startTick += 14; iv.endTick += 14; node.lastShiftDelta = +14; break;
-            case 14: iv.endTick = iv.startTick + 2;  break; // 1-tick 240Hz micro-tap!
-            case 15: iv.endTick = iv.startTick + 4;  break; // 2-tick 240Hz micro-tap!
+            case 12: iv.startTick -= std::max(14, qStep * 5); iv.endTick -= std::max(14, qStep * 5); node.lastShiftDelta = -std::max(14, qStep * 5); break;
+            case 13: iv.startTick += std::max(14, qStep * 5); iv.endTick += std::max(14, qStep * 5); node.lastShiftDelta = +std::max(14, qStep * 5); break;
+            case 14: iv.endTick = iv.startTick + qStep;     break; // 1-frame native micro-tap!
+            case 15: iv.endTick = iv.startTick + qStep * 2; break; // 2-frame native micro-tap!
             case 16: iv.startTick -= 26; iv.endTick -= 26; node.lastShiftDelta = -26; break;
             case 17: iv.startTick += 26; iv.endTick += 26; node.lastShiftDelta = +26; break;
             case 18:
@@ -1049,8 +1052,8 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                     int shift = 0;
                     int deltaDur = 0;
                     if (fineFpJitter) {
-                        shift = (static_cast<int>(m_rng() % 9) - 4) * 2; // {-8,-6,-4,-2,0,+2,+4,+6,+8}
-                        deltaDur = (static_cast<int>(m_rng() % 7) - 3) * 2; // {-6,-4,-2,0,+2,+4,+6}
+                        shift = (static_cast<int>(m_rng() % 9) - 4) * qStep;
+                        deltaDur = (static_cast<int>(m_rng() % 7) - 3) * qStep;
                     } else {
                         shift = isWaveMode
                             ? (static_cast<int>(m_rng() % 41) - 20)
@@ -1061,9 +1064,8 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                     }
                     trial[pick].startTick += shift;
                     trial[pick].endTick += shift + deltaDur;
-                    if (trial[pick].endTick < trial[pick].startTick + 2) {
-                        // Allow true 1-tick (2 progress units = 4.167ms) 240Hz Robot/Wave micro-taps!
-                        trial[pick].endTick = trial[pick].startTick + 2;
+                    if (trial[pick].endTick < trial[pick].startTick + qStep) {
+                        trial[pick].endTick = trial[pick].startTick + qStep;
                     }
                     continue;
                 }

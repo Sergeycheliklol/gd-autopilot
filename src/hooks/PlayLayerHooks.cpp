@@ -67,7 +67,7 @@ class $modify(AutoPilotPlayLayer, PlayLayer) {
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
-        AutoPilotEngine::get().onPostUpdate(this);
+        AutoPilotEngine::get().onPostUpdate(this, dt);
         if (m_fields->m_hud) {
             m_fields->m_hud->refresh(this);
         }

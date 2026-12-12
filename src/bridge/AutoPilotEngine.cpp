@@ -128,6 +128,8 @@ void AutoPilotEngine::syncConfigFromSettings() {
     m_config.lookaheadSeconds = static_cast<float>(mod->getSettingValue<double>("lookahead-seconds"));
     m_config.beamWidth = static_cast<int>(mod->getSettingValue<int64_t>("beam-width"));
     m_config.replanIntervalTicks = static_cast<int>(mod->getSettingValue<int64_t>("replan-interval-ticks"));
+    m_config.matchGameFps = mod->getSettingValue<bool>("match-game-fps");
+    refreshDetectedFps();
 
     m_config.checkpointIntervalSec = static_cast<float>(mod->getSettingValue<double>("checkpoint-interval-sec"));
     m_config.maxAttemptsPerCheckpoint = static_cast<int>(mod->getSettingValue<int64_t>("max-attempts-per-checkpoint"));
@@ -225,12 +227,59 @@ void AutoPilotEngine::setReplayAccuracyFix(bool fix) {
     Mod::get()->setSettingValue<bool>("replay-accuracy-fix", fix);
 }
 
-asp::fs::Path AutoPilotEngine::macroPathForLevel(int levelId, std::string const& levelName) const {
-    auto dir = Mod::get()->getSaveDir() / "macros";
-    if (levelId > 0) {
-        return dir / fmt::format("level_{}.json", levelId);
-    }
+void AutoPilotEngine::setMatchGameFps(bool match) {
+    m_config.matchGameFps = match;
+    Mod::get()->setSettingValue<bool>("match-game-fps", match);
+    refreshDetectedFps();
+}
 
+float AutoPilotEngine::snapStandardFps(float rawFps) noexcept {
+    float const clamped = std::clamp(rawFps, 30.f, 360.f);
+    static constexpr float kStd[] = {
+        60.f, 75.f, 90.f, 100.f, 120.f, 144.f, 165.f, 180.f, 200.f, 240.f, 300.f, 360.f
+    };
+    for (float s : kStd) {
+        if (std::abs(clamped - s) <= s * 0.035f) {
+            return s;
+        }
+    }
+    return std::round(clamped);
+}
+
+void AutoPilotEngine::initDetectedFpsFromDirector() noexcept {
+    m_hasRenderClock = false;
+    m_renderFpsSamples = 0;
+    double const animInterval = CCDirector::sharedDirector()->getAnimationInterval();
+    if (animInterval >= 0.002 && animInterval <= 0.05) {
+        m_emaRenderDt = static_cast<float>(animInterval);
+        m_detectedRenderFps = snapStandardFps(static_cast<float>(1.0 / animInterval));
+    } else {
+        m_emaRenderDt = 1.0f / 60.f;
+        m_detectedRenderFps = 60.f;
+    }
+    m_detectedPhysicsTps = 240.f;
+    m_progressPerPhysicsTick = 2;
+    m_prevPhysicsProgress = -1;
+    m_substepInRenderFrame = 0;
+    refreshDetectedFps();
+}
+
+void AutoPilotEngine::refreshDetectedFps() noexcept {
+    if (m_config.matchGameFps) {
+        m_config.detectedGameFps = std::clamp(
+            std::min(m_detectedRenderFps, m_detectedPhysicsTps),
+            30.f,
+            360.f
+        );
+    } else {
+        m_config.detectedGameFps = 240.f;
+    }
+}
+
+std::string AutoPilotEngine::sanitizeLevelFileName(int levelId, std::string const& levelName) {
+    if (levelId > 0) {
+        return fmt::format("level_{}.json", levelId);
+    }
     std::string safeName;
     safeName.reserve(levelName.size());
     for (char c : levelName) {
@@ -241,26 +290,15 @@ asp::fs::Path AutoPilotEngine::macroPathForLevel(int levelId, std::string const&
         }
     }
     if (safeName.empty()) safeName = "local_level";
-    return dir / fmt::format("local_{}.json", safeName);
+    return fmt::format("local_{}.json", safeName);
+}
+
+asp::fs::Path AutoPilotEngine::macroPathForLevel(int levelId, std::string const& levelName) const {
+    return (Mod::get()->getSaveDir() / "macros") / sanitizeLevelFileName(levelId, levelName);
 }
 
 asp::fs::Path AutoPilotEngine::memoryPathForLevel(int levelId, std::string const& levelName) const {
-    auto dir = Mod::get()->getSaveDir() / "memory";
-    if (levelId > 0) {
-        return dir / fmt::format("level_{}.json", levelId);
-    }
-
-    std::string safeName;
-    safeName.reserve(levelName.size());
-    for (char c : levelName) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') {
-            safeName.push_back(c);
-        } else if (c == ' ') {
-            safeName.push_back('_');
-        }
-    }
-    if (safeName.empty()) safeName = "local_level";
-    return dir / fmt::format("local_{}.json", safeName);
+    return (Mod::get()->getSaveDir() / "memory") / sanitizeLevelFileName(levelId, levelName);
 }
 
 bool AutoPilotEngine::loadMacroForCurrentLevel() {
@@ -323,8 +361,9 @@ bool AutoPilotEngine::loadMemoryForCurrentLevel() {
         return false;
     }
     log::info(
-        "GD AutoPilot loaded memory for '{}': {} danger zones, {} safe waypoints, {} trap orbs",
-        m_levelName, m_memory.dangerZoneCount(), m_memory.safeWaypointCount(), m_memory.trapOrbCount()
+        "GD AutoPilot loaded memory for '{}': {} danger zones, {} safe waypoints, {} trap orbs, {} death lessons",
+        m_levelName, m_memory.dangerZoneCount(), m_memory.safeWaypointCount(),
+        m_memory.trapOrbCount(), m_memory.deathLessonCount()
     );
     return true;
 }
@@ -346,6 +385,8 @@ bool AutoPilotEngine::saveMemoryForCurrentLevel() {
 bool AutoPilotEngine::clearMemoryForCurrentLevel() {
     m_memory.clear();
     m_runBreadcrumbs.clear();
+    m_recentTrace.clear();
+    m_deathsSinceMemorySave = 0;
     auto path = memoryPathForLevel(m_levelId, m_levelName);
     (void)asp::fs::remove(path);
     return true;
@@ -353,6 +394,7 @@ bool AutoPilotEngine::clearMemoryForCurrentLevel() {
 
 void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     syncConfigFromSettings();
+    initDetectedFpsFromDirector();
     m_inLevel = false;
     m_isPlatformer = level && (level->m_levelLength == 5);
     m_botUsedThisAttempt = m_config.enabled;
@@ -364,6 +406,9 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_pendingSolverCheckpoint = false;
     m_currentProgress = 0;
     m_lastAnchorProgress = 0;
+    m_lastAnchorProgressP2 = 0;
+    m_lastConquerCheckProgress = 0;
+    m_deathsSinceMemorySave = 0;
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
     m_replansThisRenderFrame = 0;
@@ -401,6 +446,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_savedMacro.clear();
     m_memory.clear();
     m_runBreadcrumbs.clear();
+    m_recentTrace.clear();
     m_seenUsedRingsP1.clear();
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
@@ -482,6 +528,10 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_ticksSinceReplanP2 = 0;
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
+    m_substepInRenderFrame = 0;
+    m_prevPhysicsProgress = -1;
+    m_lastConquerCheckProgress = 0;
+    m_recentTrace.clear();
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
     m_prevTouchingOrbP2 = nullptr;
@@ -532,9 +582,9 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
             m_savedMacro.resetReplayCursor(frame + 1);
         } else {
             // Checkpoints are placed via processCheckpoints() at the end of substep `frame`,
-            // so keep events <= frame and anchor the exact respawn state at `frame + 2`
-            // (the very first 240Hz physics substep executed after reload!).
-            int nextTick = frame + 2;
+            // so keep events <= frame and anchor the exact respawn state at `frame + step`
+            // (the very first physics substep executed after reload!).
+            int nextTick = frame + std::max(1, m_progressPerPhysicsTick);
             m_recordingMacro.truncateAfterTick(frame);
             if (playLayer->m_player1) {
                 cocos2d::CCPoint p1Pos = playLayer->m_player1->getPosition();
@@ -574,20 +624,21 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
                 }
             }
             m_lastAnchorProgress = nextTick;
-            if (playLayer->m_player1) {
-                float restoredX = playLayer->m_player1->getPosition().x;
-                std::erase_if(m_runBreadcrumbs, [restoredX](Vec2 const& pt) {
-                    return pt.x > restoredX + 20.f;
-                });
-            }
+            m_lastAnchorProgressP2 = nextTick;
+            std::erase_if(m_runBreadcrumbs, [frame](RunBreadcrumb const& pt) {
+                return pt.progress > frame;
+            });
             m_solver.onRespawnAtCheckpoint(frame);
         }
     } else {
         m_currentProgress = 0;
         m_lastAnchorProgress = 0;
+        m_lastAnchorProgressP2 = 0;
         m_planStartProgress = 0;
+        m_planStartProgressP2 = 0;
         m_botUsedThisAttempt = m_config.enabled;
         m_runBreadcrumbs.clear();
+        m_recentTrace.clear();
 
         if (m_config.mode == BotMode::Replay) {
             m_savedMacro.resetReplayCursor(0);
@@ -598,11 +649,33 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     }
 }
 
-void AutoPilotEngine::onPostUpdate(PlayLayer* /*playLayer*/) {
-    // Reset per-render-frame replan budgets once per visual frame so GD 2.2 multi-substep
-    // catch-up frames (up to 16 substeps/frame) can NEVER spiral into a 1-4 FPS lag loop!
+void AutoPilotEngine::onPostUpdate(PlayLayer* playLayer, float /*dt*/) {
+    // Reset per-render-frame replan/substep counters once per visual frame so GD 2.2 multi-substep
+    // catch-up frames can NEVER spiral into a lag loop and inputs stay synced to the player's FPS.
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
+    m_substepInRenderFrame = 0;
+
+    if (!playLayer || playLayer->m_isPaused) {
+        m_hasRenderClock = false;
+        return;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    if (m_hasRenderClock) {
+        float const realDt = std::chrono::duration<float>(now - m_lastRenderClock).count();
+        if (realDt >= 0.002f && realDt <= 0.08f) {
+            float const alpha = (m_renderFpsSamples < 16) ? 0.25f : 0.08f;
+            m_emaRenderDt = (m_renderFpsSamples == 0)
+                ? realDt
+                : (m_emaRenderDt * (1.f - alpha) + realDt * alpha);
+            ++m_renderFpsSamples;
+            m_detectedRenderFps = snapStandardFps(1.0f / std::max(m_emaRenderDt, 0.002f));
+            refreshDetectedFps();
+        }
+    }
+    m_lastRenderClock = now;
+    m_hasRenderClock = true;
 }
 
 void AutoPilotEngine::onLevelQuit() {
@@ -623,6 +696,11 @@ void AutoPilotEngine::onLevelQuit() {
     m_solver.reset();
     m_memory.clear();
     m_runBreadcrumbs.clear();
+    m_recentTrace.clear();
+    m_hasRenderClock = false;
+    m_substepInRenderFrame = 0;
+    m_prevPhysicsProgress = -1;
+    m_deathsSinceMemorySave = 0;
     m_seenUsedRingsP1.clear();
     m_seenUsedRingsP2.clear();
     m_lastClickedOrbId = 0;
@@ -761,7 +839,7 @@ void AutoPilotEngine::releaseBotButtons(PlayLayer* playLayer) {
     }
 }
 
-void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isHalfTick) {
+void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfTick) {
     if (!playLayer || !playLayer->m_player1) return;
     if (playLayer->m_isPaused || playLayer->m_playerDied || playLayer->m_player1->m_isDead) return;
     if (playLayer->m_levelEndAnimationStarted || playLayer->m_hasCompletedLevel) return;
@@ -770,6 +848,16 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     m_currentProgress = frame;
     m_currentPercent = playLayer->getCurrentPercent();
     m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
+
+    if (!isHalfTick && dt >= 0.002f && dt <= 0.04f) {
+        m_detectedPhysicsTps = snapStandardFps(1.0f / dt);
+        if (m_prevPhysicsProgress >= 0 && frame > m_prevPhysicsProgress && frame - m_prevPhysicsProgress <= 16) {
+            m_progressPerPhysicsTick = frame - m_prevPhysicsProgress;
+        }
+        m_prevPhysicsProgress = frame;
+        refreshDetectedFps();
+    }
+    int const substepIdx = m_substepInRenderFrame++;
 
     if (!m_config.enabled || m_isPlatformer) {
         return;
@@ -846,20 +934,39 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         && playLayer->m_isPracticeMode;
     bool useLiveAI = (m_config.mode == BotMode::Hybrid || m_config.mode == BotMode::LiveAI);
 
-    // Record breadcrumbs & track recently clicked orbs for persistent LevelMemory learning.
+    // Record breadcrumbs, recent causal trace (~1.0s), & track recently clicked orbs for persistent LevelMemory learning.
     if (!isHalfTick) {
         if (usePracticeSolver) {
             m_solver.observePosition(p1State.x, p1State.y);
         }
+        if (m_recentTrace.empty() || frame - m_recentTrace.back().progress >= 12) {
+            if (m_recentTrace.size() >= 64) {
+                m_recentTrace.erase(m_recentTrace.begin());
+            }
+            m_recentTrace.push_back(TraceSample{
+                p1State.x,
+                p1State.y,
+                frame,
+                m_botHoldingP1,
+                p1State.mode,
+                p1State.upsideDown
+            });
+        }
+        if ((useLiveAI || usePracticeSolver)
+            && m_memory.deathLessonCount() > 0
+            && frame - m_lastConquerCheckProgress >= 48) {
+            m_memory.recordConqueredRegion(m_recentTrace, p1State.x, p1State.goingLeft);
+            m_lastConquerCheckProgress = frame;
+        }
         if (m_runBreadcrumbs.size() < 2048) {
             if (m_runBreadcrumbs.empty()) {
-                m_runBreadcrumbs.push_back({ p1State.x, p1State.y });
+                m_runBreadcrumbs.push_back(RunBreadcrumb{ p1State.x, p1State.y, frame });
             } else {
-                Vec2 const& lastPt = m_runBreadcrumbs.back();
+                auto const& lastPt = m_runBreadcrumbs.back();
                 float dx = p1State.x - lastPt.x;
                 float dy = p1State.y - lastPt.y;
                 if (dx * dx + dy * dy >= 70.f * 70.f) {
-                    m_runBreadcrumbs.push_back({ p1State.x, p1State.y });
+                    m_runBreadcrumbs.push_back(RunBreadcrumb{ p1State.x, p1State.y, frame });
                 }
             }
         }
@@ -929,6 +1036,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
     bool const touchingOrbNow = (orbCountP1 > 0) || (isOnePlayerDual && orbCountDualP2 > 0);
     bool const enteredNewOrb = enteredNewOrbP1 || enteredNewOrbDualP2;
 
+    // When matching the player's in-game refresh rate / FPS (e.g. 60Hz, 120Hz, 144Hz on GD 2.2's
+    // 240 TPS internal physics), only update inputs & replan on the FIRST physics substep of each
+    // visual render frame — matching real human input cadence and eliminating wasted mid-frame replans!
+    bool const holdWithinRenderFrame = m_config.matchGameFps
+        && (m_detectedRenderFps < m_detectedPhysicsTps - 5.f)
+        && (substepIdx > 0);
+    float const activeFps = m_config.detectedGameFps;
+
     std::optional<bool> solverOverride;
     if (usePracticeSolver) {
         solverOverride = m_solver.decideInput(frame);
@@ -936,13 +1051,18 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
 
     bool desiredHoldP1 = m_botHoldingP1;
 
-    if (solverOverride.has_value()) {
+    if (holdWithinRenderFrame) {
+        desiredHoldP1 = m_botHoldingP1;
+    } else if (solverOverride.has_value()) {
         desiredHoldP1 = *solverOverride;
         m_lastSolverOverrideProgress = frame;
         m_ticksSinceReplan = 0; // Immediately replan on handoff back to Live AI
         m_statusNote = fmt::format("Solver: {}", m_solver.activeStrategyName());
     } else if (useLiveAI) {
-        int interval = std::clamp(m_config.replanIntervalTicks, 1, 16);
+        int rawInterval = std::clamp(m_config.replanIntervalTicks, 1, 16);
+        int interval = (activeFps <= 70.f)
+            ? 1
+            : ((activeFps <= 150.f) ? std::min(rawInterval, 2) : rawInterval);
         bool stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown)
@@ -978,26 +1098,17 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             || ufoUrgentReplan
             || robotActiveBoostReplan;
 
-        // Adaptive cadence:
-        // - Full 240Hz (every 4.167ms tick!) when evading frame-perfects (<4.5u), tight falls, or
-        //   no-horizon survival so a 200/240 FPS single-tick window is NEVER skipped!
-        // - Crisp 120Hz (with exact 240Hz schedule + edge-triggered replans) on solved 240Hz plans.
-        // - Relax to 60Hz ONLY when cruising cleanly at <=1x speed with >24u margin and no fall hazard!
         int effectiveInterval = fpUrgentReplan ? 1 : interval;
         if (!fpUrgentReplan && !m_lastPlan.precision240Hz
             && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 24.f
             && p1State.playerSpeed <= 1.0f
             && p1State.mode != PlayerMode::Wave) {
-            effectiveInterval = std::max(interval, 4);
+            int const relaxedCap = (activeFps <= 90.f) ? 2 : 4;
+            effectiveInterval = std::max(interval, relaxedCap);
         }
 
-        // Per-render-frame replan budget: prevents GD 2.2 multi-substep catch-up loops from
-        // running 8..16 heavy replans in a single visual frame (1-4 FPS death spiral!).
-        // On 240Hz normal play (1 substep/frame), m_replansThisRenderFrame is always 0.
-        // On multi-substep frames, subsequent substeps play the exact 240Hz actionSchedule
-        // unless an emergency stateTransition / new orb / unsolved plan allows 1 extra replan (cap 2).
-        int const curStepUnits = std::max(1, m_lastPlan.stepProgressUnits);
-        size_t const curSchedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / curStepUnits));
+        float const curStepUnitsF = std::max(1.f, m_lastPlan.stepProgressUnitsF);
+        size_t const curSchedIdx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgress) / curStepUnitsF));
         bool const hasValidSchedule = m_lastPlan.survivedHorizon
             && !m_lastPlan.fallDoomed
             && (curSchedIdx < m_lastPlan.actionSchedule.size());
@@ -1012,15 +1123,18 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                 320.f,
                 PhysicsSim::horizontalSpeed(p1State) * (effLookaheadSec + 0.18f)
             );
-            float memMinX = p1State.goingLeft ? (p1State.x - lookaheadDist - 120.f) : (p1State.x - 120.f);
-            float memMaxX = p1State.goingLeft ? (p1State.x + 120.f) : (p1State.x + lookaheadDist + 120.f);
-            m_memory.queryWindow(memMinX, memMaxX, m_memorySliceScratch);
-            MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
 
             if (isOnePlayerDual) {
                 SimState p2State = LevelScanner::extractPlayerState(
                     playLayer, playLayer->m_player2, m_botHoldingP1
                 );
+                float const loDualX = std::min(p1State.x, p2State.x);
+                float const hiDualX = std::max(p1State.x, p2State.x);
+                float memMinX = p1State.goingLeft ? (loDualX - lookaheadDist - 120.f) : (loDualX - 120.f);
+                float memMaxX = p1State.goingLeft ? (hiDualX + 120.f) : (hiDualX + lookaheadDist + 120.f);
+                m_memory.queryWindow(memMinX, memMaxX, m_memorySliceScratch);
+                MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+
                 m_scanner.queryLookaheadDual(p1State, p2State, lookaheadDist, m_nearbyScratch, frame);
                 m_lastPlan = m_planner.plan(
                     p1State,
@@ -1031,6 +1145,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
                     memPtr
                 );
             } else {
+                float memMinX = p1State.goingLeft ? (p1State.x - lookaheadDist - 120.f) : (p1State.x - 120.f);
+                float memMaxX = p1State.goingLeft ? (p1State.x + 120.f) : (p1State.x + lookaheadDist + 120.f);
+                m_memory.queryWindow(memMinX, memMaxX, m_memorySliceScratch);
+                MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+
                 m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch, false, frame);
                 m_lastPlan = m_planner.plan(
                     p1State,
@@ -1047,13 +1166,12 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
             m_ticksSinceReplan = 0;
         }
 
-        // Follow planned action schedule cleanly between replans
-        // (stepProgressUnits = 2 for 240Hz Pass 2, 4 for 120Hz Wave, 8 for 60Hz other modes).
-        int stepUnits = std::max(1, m_lastPlan.stepProgressUnits);
-        size_t schedIdx = static_cast<size_t>(std::max(0, (frame - m_planStartProgress) / stepUnits));
+        // Follow planned action schedule using exact float progress-units-per-step so non-integer
+        // refresh rates (75Hz, 144Hz, 165Hz, 180Hz) never accumulate phase drift!
+        float const stepUnitsF = std::max(1.f, m_lastPlan.stepProgressUnitsF);
+        size_t schedIdx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgress) / stepUnitsF));
         if (schedIdx < m_lastPlan.actionSchedule.size()) {
             desiredHoldP1 = m_lastPlan.actionSchedule[schedIdx];
-            // Trigger fresh replan right before a planned button edge so jumps/clicks fire on exact state!
             if (schedIdx + 1 < m_lastPlan.actionSchedule.size()
                 && m_lastPlan.actionSchedule[schedIdx + 1] != desiredHoldP1) {
                 m_ticksSinceReplan = std::max(m_ticksSinceReplan, effectiveInterval - 1);
@@ -1063,20 +1181,21 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         }
 
         ++m_ticksSinceReplan;
+        int const dispFps = static_cast<int>(std::lround(m_lastPlan.plannedFps > 1.f ? m_lastPlan.plannedFps : activeFps));
         if (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0) {
             m_statusNote = fmt::format(
-                "AI{} retry #{} ({:.1f}u)",
-                m_lastPlan.precision240Hz ? " 240Hz" : "",
+                "AI {}Hz retry #{} ({:.1f}u)",
+                dispFps,
                 m_solver.stats().currentCheckpointAttempts,
                 std::min(m_lastPlan.minClearance, 99.f)
             );
         } else if (m_lastPlan.precision240Hz && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed) {
-            m_statusNote = fmt::format("AI 240Hz FP ({:.1f}u)", std::min(m_lastPlan.minClearance, 99.f));
+            m_statusNote = fmt::format("AI {}Hz FP ({:.1f}u)", dispFps, std::min(m_lastPlan.minClearance, 99.f));
         } else if (m_lastPlan.fallDoomed) {
             m_statusNote = "AI avoiding pit fall";
         } else {
             m_statusNote = m_lastPlan.survivedHorizon
-                ? fmt::format("AI clear ({:.0f}u)", std::min(m_lastPlan.minClearance, 99.f))
+                ? fmt::format("AI {}Hz clear ({:.0f}u)", dispFps, std::min(m_lastPlan.minClearance, 99.f))
                 : "AI evading tight obstacle";
         }
     } else {
@@ -1084,25 +1203,29 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_statusNote = "Practice Solver probing";
     }
 
-    m_prevOnGround = p1State.onGround;
-    m_prevUpsideDown = p1State.upsideDown;
-    m_prevMini = p1State.mini;
-    m_prevIsDashing = p1State.isDashing;
-    m_prevDualMode = isOnePlayerDual;
-    m_prevDualP2OnGround = dualP2OnGroundNow;
-    m_prevDualP2IsDashing = dualP2IsDashingNow;
-    m_prevPlayerMode = p1State.mode;
-    m_prevTouchingOrbP1 = firstOrbP1;
-    m_prevTouchingOrbCountP1 = orbCountP1;
-    if (isOnePlayerDual) {
-        m_prevTouchingOrbP2 = firstOrbDualP2;
-        m_prevTouchingOrbCountP2 = orbCountDualP2;
+    if (!holdWithinRenderFrame) {
+        m_prevOnGround = p1State.onGround;
+        m_prevUpsideDown = p1State.upsideDown;
+        m_prevMini = p1State.mini;
+        m_prevIsDashing = p1State.isDashing;
+        m_prevDualMode = isOnePlayerDual;
+        m_prevDualP2OnGround = dualP2OnGroundNow;
+        m_prevDualP2IsDashing = dualP2IsDashingNow;
+        m_prevPlayerMode = p1State.mode;
+        m_prevTouchingOrbP1 = firstOrbP1;
+        m_prevTouchingOrbCountP1 = orbCountP1;
+        if (isOnePlayerDual) {
+            m_prevTouchingOrbP2 = firstOrbDualP2;
+            m_prevTouchingOrbCountP2 = orbCountDualP2;
+        }
     }
 
     cocos2d::CCPoint const prePosP1 = playLayer->m_player1->getPosition();
     double const preYVelP1 = playLayer->m_player1->m_yVelocity;
 
-    applyButtonP1(playLayer, desiredHoldP1, frame);
+    if (!holdWithinRenderFrame) {
+        applyButtonP1(playLayer, desiredHoldP1, frame);
+    }
 
     // Emit periodic trajectory state anchors every 0.25s (120 progress units) so even long
     // Ship/Wave glides or flat runs stay 100% immune to floating-point drift during Replay!
@@ -1111,94 +1234,111 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float /*dt*/, bool isH
         m_lastAnchorProgress = frame;
     }
 
-    // Handle 2-player Dual Mode independently with its own 240Hz/120Hz/60Hz adaptive cadence,
-    // edge-triggered orb/transition triggers, render-frame budget, and action-schedule playback!
+    // Handle 2-player Dual Mode independently, synchronized with the player's game FPS!
     if (playLayer->m_gameState.m_isDualMode
         && playLayer->m_player2
         && !playLayer->m_player2->m_isDead
         && playLayer->m_level
         && playLayer->m_level->m_twoPlayerMode
         && useLiveAI) {
-        SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
-        int intervalP2 = std::clamp(m_config.replanIntervalTicks, 1, 16);
-        bool stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
-            || (p2State.mode != m_prevPlayerModeP2)
-            || (p2State.upsideDown != m_prevUpsideDownP2)
-            || (p2State.mini != m_prevMiniP2)
-            || (p2State.isDashing != m_prevIsDashingP2);
-        int const orbCount2P = playLayer->m_player2->m_touchingRings
-            ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
-            : 0;
-        void* const firstOrb2P = (orbCount2P > 0)
-            ? static_cast<void*>(playLayer->m_player2->m_touchingRings->objectAtIndex(0))
-            : nullptr;
-        bool const enteredNewOrbP2 = (orbCount2P > 0)
-            && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2P != m_prevTouchingOrbCountP2);
-        bool waveUrgentP2 = (p2State.mode == PlayerMode::Wave)
-            && (m_ticksSinceReplanP2 >= 2
-                || (m_ticksSinceReplanP2 >= 1 && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 10.f)));
-        bool fpUrgentP2 = !m_lastPlanP2.survivedHorizon
-            || m_lastPlanP2.fallDoomed
-            || (m_lastPlanP2.minClearance < 4.5f);
-        bool fpCrispP2 = (m_lastPlanP2.precision240Hz || m_lastPlanP2.minClearance < 8.f)
-            && (m_ticksSinceReplanP2 >= 2);
-        int effIntervalP2 = fpUrgentP2 ? 1 : intervalP2;
-        int const curStepUnitsP2 = std::max(1, m_lastPlanP2.stepProgressUnits);
-        size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0, (frame - m_planStartProgressP2) / curStepUnitsP2));
-        bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
-            && !m_lastPlanP2.fallDoomed
-            && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
-        bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0)
-            || (m_replansThisRenderFrameP2 < 2 && (stateTransitionP2 || enteredNewOrbP2 || !hasValidSchedP2));
+        cocos2d::CCPoint const prePosP2 = playLayer->m_player2->getPosition();
+        double const preYVelP2 = playLayer->m_player2->m_yVelocity;
+        if (!holdWithinRenderFrame) {
+            SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
+            int rawIntervalP2 = std::clamp(m_config.replanIntervalTicks, 1, 16);
+            int intervalP2 = (activeFps <= 70.f)
+                ? 1
+                : ((activeFps <= 150.f) ? std::min(rawIntervalP2, 2) : rawIntervalP2);
+            bool stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
+                || (p2State.mode != m_prevPlayerModeP2)
+                || (p2State.upsideDown != m_prevUpsideDownP2)
+                || (p2State.mini != m_prevMiniP2)
+                || (p2State.isDashing != m_prevIsDashingP2);
+            int const orbCount2P = playLayer->m_player2->m_touchingRings
+                ? static_cast<int>(playLayer->m_player2->m_touchingRings->count())
+                : 0;
+            void* const firstOrb2P = (orbCount2P > 0)
+                ? static_cast<void*>(playLayer->m_player2->m_touchingRings->objectAtIndex(0))
+                : nullptr;
+            bool const enteredNewOrbP2 = (orbCount2P > 0)
+                && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2P != m_prevTouchingOrbCountP2);
+            bool waveUrgentP2 = (p2State.mode == PlayerMode::Wave)
+                && (m_ticksSinceReplanP2 >= 2
+                    || (m_ticksSinceReplanP2 >= 1 && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 10.f)));
+            bool shipUrgentP2 = (p2State.mode == PlayerMode::Ship)
+                && ((!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 14.f) && m_ticksSinceReplanP2 >= 2);
+            bool ufoUrgentP2 = (p2State.mode == PlayerMode::UFO || p2State.mode == PlayerMode::Swing)
+                && ((!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 14.f) && m_ticksSinceReplanP2 >= 2);
+            bool robotBoostP2 = (p2State.mode == PlayerMode::Robot)
+                && p2State.robotBoosting
+                && (m_ticksSinceReplanP2 >= 2);
+            bool fpUrgentP2 = !m_lastPlanP2.survivedHorizon
+                || m_lastPlanP2.fallDoomed
+                || (m_lastPlanP2.minClearance < 4.5f);
+            bool fpCrispP2 = (m_lastPlanP2.precision240Hz || m_lastPlanP2.minClearance < 8.f)
+                && (m_ticksSinceReplanP2 >= 2);
+            int effIntervalP2 = fpUrgentP2 ? 1 : intervalP2;
+            float const curStepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
+            size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / curStepUnitsP2F));
+            bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
+                && !m_lastPlanP2.fallDoomed
+                && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
+            bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0)
+                || (m_replansThisRenderFrameP2 < 2 && (stateTransitionP2 || enteredNewOrbP2 || !hasValidSchedP2));
 
-        if (withinBudgetP2 && (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || enteredNewOrbP2
-            || fpUrgentP2 || fpCrispP2 || waveUrgentP2
-            || m_ticksSinceReplanP2 >= effIntervalP2)) {
-            float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
-                ? std::min(m_config.lookaheadSeconds, 0.90f)
-                : m_config.lookaheadSeconds;
-            float lookaheadDistP2 = std::max(
-                320.f,
-                PhysicsSim::horizontalSpeed(p2State) * (effLookSecP2 + 0.18f)
-            );
-            m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
-            float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
-            float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
-            m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
-            MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
-            m_lastPlanP2 = m_plannerP2.plan(
-                p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr
-            );
-            ++m_replansThisRenderFrameP2;
-            m_planStartProgressP2 = frame;
-            m_ticksSinceReplanP2 = 0;
-        }
-
-        int stepUnitsP2 = std::max(1, m_lastPlanP2.stepProgressUnits);
-        size_t schedIdxP2 = static_cast<size_t>(std::max(0, (frame - m_planStartProgressP2) / stepUnitsP2));
-        bool desiredHoldP2 = m_botHoldingP2;
-        if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
-            desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
-            if (schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
-                && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
-                m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
+            if (withinBudgetP2 && (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || enteredNewOrbP2
+                || fpUrgentP2 || fpCrispP2 || waveUrgentP2 || shipUrgentP2 || ufoUrgentP2 || robotBoostP2
+                || m_ticksSinceReplanP2 >= effIntervalP2)) {
+                float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
+                    ? std::min(m_config.lookaheadSeconds, 0.90f)
+                    : m_config.lookaheadSeconds;
+                float lookaheadDistP2 = std::max(
+                    320.f,
+                    PhysicsSim::horizontalSpeed(p2State) * (effLookSecP2 + 0.18f)
+                );
+                m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
+                float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
+                float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
+                m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
+                MemorySlice const* p2MemPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
+                m_lastPlanP2 = m_plannerP2.plan(
+                    p2State, m_nearbyScratch, m_solver.deathZones(), m_config, nullptr, p2MemPtr
+                );
+                ++m_replansThisRenderFrameP2;
+                m_planStartProgressP2 = frame;
+                m_ticksSinceReplanP2 = 0;
             }
-        } else {
-            desiredHoldP2 = m_lastPlanP2.holdButton;
+
+            float const stepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
+            size_t schedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / stepUnitsP2F));
+            bool desiredHoldP2 = m_botHoldingP2;
+            if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
+                desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
+                if (schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
+                    && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
+                    m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
+                }
+            } else {
+                desiredHoldP2 = m_lastPlanP2.holdButton;
+            }
+            ++m_ticksSinceReplanP2;
+            m_prevOnGroundP2 = p2State.onGround;
+            m_prevUpsideDownP2 = p2State.upsideDown;
+            m_prevMiniP2 = p2State.mini;
+            m_prevIsDashingP2 = p2State.isDashing;
+            m_prevPlayerModeP2 = p2State.mode;
+            m_prevTouchingOrbP2 = firstOrb2P;
+            m_prevTouchingOrbCountP2 = orbCount2P;
+            applyButtonP2(playLayer, desiredHoldP2, frame);
         }
-        ++m_ticksSinceReplanP2;
-        m_prevOnGroundP2 = p2State.onGround;
-        m_prevUpsideDownP2 = p2State.upsideDown;
-        m_prevMiniP2 = p2State.mini;
-        m_prevIsDashingP2 = p2State.isDashing;
-        m_prevPlayerModeP2 = p2State.mode;
-        m_prevTouchingOrbP2 = firstOrb2P;
-        m_prevTouchingOrbCountP2 = orbCount2P;
-        applyButtonP2(playLayer, desiredHoldP2, frame);
+        if (!isHalfTick && frame > 0 && frame - m_lastAnchorProgressP2 >= 120) {
+            m_recordingMacro.recordStateAnchor(frame, true, prePosP2.x, prePosP2.y, preYVelP2);
+            m_lastAnchorProgressP2 = frame;
+        }
     }
 
-    if (usePracticeSolver) {
-        // Observe every applied input edge unconditionally (240Hz & half-tick / CBF exact!).
+    if (usePracticeSolver || useLiveAI) {
+        // Track applied inputs in BOTH Hybrid AND LiveAI so DeathZone::wasHolding is always accurate!
         m_solver.observeAppliedInput(frame, m_botHoldingP1);
     }
 
@@ -1245,6 +1385,9 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
     int deathFrame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
     cocos2d::CCPoint deathPos = player->getPosition();
+    PlayerMode const deathMode = detectPlayerMode(player);
+    bool const deathHolding = (player == playLayer->m_player2) ? m_botHoldingP2 : m_botHoldingP1;
+    bool const deathUpsideDown = player->m_isUpsideDown;
     releaseBotButtons(playLayer);
 
     if (m_config.mode == BotMode::Replay) {
@@ -1252,20 +1395,26 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         return;
     }
 
-    // Feed persistent LevelMemory: record death point & blame ONLY an orb clicked <= 0.15s ago
-    // during genuine Live AI control (never during dashing or PracticeSolver blind sweeps,
-    // which click orbs at arbitrary wrong frames and smash into narrow tunnels!).
-    // Otherwise auto-exonerate any falsely suspected trap orb near the death point!
+    // Feed persistent LevelMemory (BOTH Live AI AND Hybrid Mode!):
+    // record causal DeathLesson (death spot + upstream approach trace) & blame ONLY an orb clicked
+    // <= 0.15s ago during genuine Live AI control (never during dashing or PracticeSolver sweeps!).
     bool const diedWhileDashing = player->m_isDashing
         || (playLayer->m_gameState.m_isDualMode && playLayer->m_player2 && playLayer->m_player2->m_isDashing);
     bool const diedInSolverSweep = (m_lastSolverOverrideProgress >= 0)
         && (deathFrame - m_lastSolverOverrideProgress <= 180);
     if (!diedInSolverSweep) {
-        m_memory.recordDeath(deathPos.x, deathPos.y);
+        m_memory.recordDeathWithTrace(
+            deathPos.x, deathPos.y, deathMode, deathUpsideDown, deathHolding, m_recentTrace
+        );
         if (!diedWhileDashing && m_lastClickedOrbId != 0 && deathFrame - m_lastClickedOrbProgress <= 72) {
             m_memory.recordOrbLedToDeath(m_lastClickedOrbId, m_lastClickedOrbX, m_lastClickedOrbY);
         } else {
             m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
+        }
+        ++m_deathsSinceMemorySave;
+        if (m_deathsSinceMemorySave >= 4) {
+            (void)saveMemoryForCurrentLevel();
+            m_deathsSinceMemorySave = 0;
         }
     }
     m_lastClickedOrbId = 0;
@@ -1278,13 +1427,15 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         deathFrame,
         deathPos.x,
         deathPos.y,
-        m_lastPlayerMode,
+        deathMode,
         m_config
     );
 
     if (action == SolverAction::BacktrackPopCheckpoint && playLayer->m_isPracticeMode) {
         auto const& btInfo = m_solver.lastBacktrackInfo();
         m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
+        (void)saveMemoryForCurrentLevel();
+        m_deathsSinceMemorySave = 0;
 
         if (playLayer->m_checkpointArray && playLayer->m_checkpointArray->count() > 0) {
             playLayer->removeCheckpoint(false);
@@ -1301,7 +1452,12 @@ void AutoPilotEngine::onLevelComplete(PlayLayer* playLayer) {
     if (!m_config.enabled) return;
 
     if (m_config.mode != BotMode::Replay) {
-        m_memory.recordSafePath(m_runBreadcrumbs);
+        std::vector<Vec2> safePts;
+        safePts.reserve(m_runBreadcrumbs.size());
+        for (auto const& b : m_runBreadcrumbs) {
+            safePts.push_back(Vec2{ b.x, b.y });
+        }
+        m_memory.recordSafePath(safePts);
         (void)saveMemoryForCurrentLevel();
 
         m_recordingMacro.markCompleted(finalFrame);
@@ -1377,7 +1533,9 @@ HudSnapshot AutoPilotEngine::hudSnapshot() const {
     snap.playerMode = m_lastPlayerMode;
     snap.currentTick = m_currentProgress;
     snap.currentPercent = m_currentPercent;
+    snap.activeFps = m_config.detectedGameFps;
     snap.memoryNodes = memoryEntryCount();
+    snap.deathLessons = m_memory.deathLessonCount();
     snap.solverStats = m_solver.stats();
     snap.statusNote = m_statusNote;
     return snap;
