@@ -563,7 +563,7 @@ StepMetrics PhysicsSim::step(
                     else if (state.mode == PlayerMode::UFO) mod = state.mini ? 1.36f : 1.02f;
                     else if (state.mode == PlayerMode::Ball) mod = 1.34f;
                     else if (state.mode == PlayerMode::Robot) mod = 1.28f;
-                    else if (state.mode == PlayerMode::Spider) mod = 1.0f;
+                    else if (state.mode == PlayerMode::Spider) mod = 1.34f;
                     state.vy = yJump * mod * orbModeScale * gSign;
                     break;
                 }
@@ -757,23 +757,43 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Ball: {
-                // Exact GD 2.2091 PlayerObject::updateJump Ball physics:
-                // Sets vy = oldFlip * m_yStart * vehicleScale * 0.6 (~362 u/s normal, ~290 u/s mini),
-                // flips gravity, and clears jump buffer so Ball never auto-flips on continued hold.
+                // Exact GD 2.2091 PlayerObject::updateJump (0x4EA0DE) + flipGravity (0x4F8563):
+                // 1. Sets vy = oldFlip * m_yStart * vehicleScale (+ slope*0.25 if on uphill slope, cap 1.4x)
+                // 2. Calls flipGravity() which multiplies vy *= 0.5
+                // 3. Multiplies vy *= 0.6 -> exact net initial flip velocity = 0.30 * yJump
+                //    (~181.1 u/s normal, ~144.9 u/s mini — NOT 0.60 * yJump!).
+                // 4. Buffered landing flip (!risingEdge) exits updateJump without tick-0 gravity;
+                //    fresh tap (risingEdge) triggers updateJump(0) in pushButton then applies g*dt!
                 if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                    float const oldGravSign = state.upsideDown ? -1.f : 1.f;
+                    float baseFlip = cubeJumpVelocity(state) * oldGravSign;
+                    float preFlipVy = baseFlip;
+                    if (wasOnSlope && prevSlopeLaunchVy * oldGravSign > 0.f) {
+                        preFlipVy += prevSlopeLaunchVy * 0.25f;
+                        float const maxVel = baseFlip * 1.4f;
+                        if (oldGravSign > 0.f) preFlipVy = std::min(preFlipVy, maxVel);
+                        else preFlipVy = std::max(preFlipVy, maxVel);
+                    }
                     state.upsideDown = !state.upsideDown;
-                    float newGravSign = state.upsideDown ? -1.f : 1.f;
-                    state.vy = -cubeJumpVelocity(state) * 0.6f * newGravSign;
+                    state.vy = preFlipVy * 0.30f; // 0.5 (flipGravity) * 0.6 (updateJump Ball)
                     startVy = state.vy;
                     state.onGround = false;
+                    state.onSlope = false;
+                    state.slopeLaunchVy = 0.f;
                     state.jumpBuffered = false;
                     metrics.jumped = true;
+                    autoJumpHoldTakeoff = !risingEdge;
                 }
-                float curGrav = state.upsideDown ? -1.f : 1.f;
-                float grav = kBallGravity * gMod;
-                state.vy -= grav * curGrav * dt;
-                if (state.vy * curGrav < -kBallMaxFall) {
-                    state.vy = -kBallMaxFall * curGrav;
+                float const gravDt = autoJumpHoldTakeoff
+                    ? std::max(0.f, dt - (1.0f / 240.0f))
+                    : dt;
+                if (gravDt > 0.f) {
+                    float curGrav = state.upsideDown ? -1.f : 1.f;
+                    float grav = kBallGravity * gMod;
+                    state.vy -= grav * curGrav * gravDt;
+                    if (state.vy * curGrav < -kBallMaxFall) {
+                        state.vy = -kBallMaxFall * curGrav;
+                    }
                 }
                 break;
             }
@@ -1417,7 +1437,7 @@ StepMetrics PhysicsSim::step(
                             else if (state.mode == PlayerMode::UFO) mod = state.mini ? 1.36f : 1.02f;
                             else if (state.mode == PlayerMode::Ball) mod = 1.34f;
                             else if (state.mode == PlayerMode::Robot) mod = 1.28f;
-                            else if (state.mode == PlayerMode::Spider) mod = 1.0f;
+                            else if (state.mode == PlayerMode::Spider) mod = 1.34f;
                             state.vy = yJump * mod * orbModeScale * gSign;
                             break;
                         }
@@ -1701,12 +1721,16 @@ StepMetrics PhysicsSim::step(
                 bool const headNearBot = (curTop - dynBotTol <= obj.hitbox.minY)
                     || (prevTop - dynBotTol <= obj.hitbox.minY);
                 // Exact GD 2.2091 PlayerObject::collidedWithObjectInternal (0x4efd50):
-                // hitGround stays true all the way to the exact trailing edge of the block!
-                // Previously `- 2.5f` cut off 2 full 240Hz ticks of coyote-edge jumps on Every End,
-                // Silent Clubstep, Acheron, and Deadlocked Ball platforms!
+                // hitGround stays true to the exact trailing edge (0.05u) for Cube/Robot/Spider and
+                // exact Ball Pass 2 (hazardPadding == 0); coarse 60Hz Ball Pass 1 (hazardPadding > 0)
+                // keeps a 1.25..2.5u edge safety margin so fast 2x/3x Ball schedules never balance on
+                // the last 0.1u pixel of a block and walk off 1 tick early on 144Hz/240Hz!
+                float const trailInset = (state.mode == PlayerMode::Ball && hazardPadding > 0.f)
+                    ? std::min(hazardPadding * 5.0f, 2.5f)
+                    : 0.05f;
                 bool const trailingSafe = (dirX > 0.f)
-                    ? (pOuter.minX <= obj.hitbox.maxX - 0.05f)
-                    : (pOuter.maxX >= obj.hitbox.minX + 0.05f);
+                    ? (pOuter.minX <= obj.hitbox.maxX - trailInset)
+                    : (pOuter.maxX >= obj.hitbox.minX + trailInset);
 
                 bool const allowTopSection = (!state.upsideDown)
                     || ((canSlideCeiling || state.flipGravityOnHead) && !obj.passable);
@@ -1973,8 +1997,9 @@ StepMetrics PhysicsSim::step(
         state.onGround = true;
         metrics.landed = true;
     } else if (!isFlyingBoundedMode(state.mode) || state.mode == PlayerMode::Ball || state.mode == PlayerMode::Spider) {
-        // Lose grounded status if we walked off an edge or jumped.
-        if (std::abs(state.vy) > 5.f) {
+        // Lose grounded status immediately on walking off any edge (even at 240Hz / low gravityMod,
+        // 1 tick of gravity yields |vy| >= 0.7 u/s), while preserving instant Spider teleport landings (vy == 0).
+        if (std::abs(state.vy) > 0.5f) {
             state.onGround = false;
         }
     }

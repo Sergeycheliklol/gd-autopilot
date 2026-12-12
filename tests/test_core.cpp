@@ -611,7 +611,7 @@ void testTightShipAndMiniShipCorridor() {
 }
 
 void testDeadlocked69TransitionsAndPerf() {
-    // 1. Exact GD 2.2 Ball flip velocity (~362 u/s normal, ~290 u/s mini).
+    // 1. Exact GD 2.2091 Ball flip velocity (0.5 flipGravity * 0.6 updateJump = 0.30*yJump ~181.1 u/s + g*dt).
     {
         std::vector<WorldObject> empty;
         ActivatedSet act{};
@@ -620,7 +620,8 @@ void testDeadlocked69TransitionsAndPerf() {
         ball.y = kGroundFloorY + 15.f;
         ball.onGround = true;
         PhysicsSim::step(ball, true, 1.f / 60.f, empty, act, 0.f);
-        assert(ball.upsideDown && ball.vy > 340.f && "Ball flip must launch upward at ~362 u/s!");
+        assert(ball.upsideDown && ball.vy > 195.f && ball.vy < 225.f
+            && "Ball flip must launch upward at exact GD 2.2091 0.30*yJump (~181.1 u/s) + g/60!");
     }
 
     // 2. Teleport Portal shifts bounded Ship ceilingY/floorY so player never snaps back down!
@@ -4821,6 +4822,303 @@ void testAll22MainLevelsGauntletV216() {
     std::cout << "[PASS] testAll22MainLevelsGauntletV216\n";
 }
 
+void testBloodbathAndCataclysmBallV217() {
+    auto mkBox = [](int id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+    auto mkSpike = [&](int id, float cx, float baseY, bool upsideDown = false) {
+        float cy = upsideDown ? (baseY - 12.f) : (baseY + 12.f);
+        return mkBox(id, ObjectKind::Hazard, cx, cy, 6.f, 12.f);
+    };
+    auto mkSlope = [&](int id, float x0, float y0, float w, float h, int dir) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = ObjectKind::Slope;
+        o.hitbox = Rect{ x0, y0, x0 + w, y0 + h };
+        o.slopeDirection = dir;
+        return o;
+    };
+
+    // 1. Exact GD 2.2091 Ball Physics Verification (from PlayerObject::updateJump 0x4EA0DE + flipGravity 0x4F8563):
+    {
+        // 1a. Normal Ball fresh flip velocity == 0.30 * 603.72 = 181.116 u/s (+ 1 tick gravity = 188.10 u/s)
+        SimState st{};
+        st.x = 0.f; st.y = kGroundFloorY + 15.f; st.vy = 0.f;
+        st.mode = PlayerMode::Ball; st.onGround = true;
+        st.hasCeiling = true; st.floorY = kGroundFloorY; st.ceilingY = kGroundFloorY + 240.f;
+        st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+        ActivatedSet act{};
+        StepMetrics m = PhysicsSim::step(st, true, 1.f / 240.f, {}, act, 0.f);
+        assert(m.jumped && st.upsideDown && !st.onGround);
+        float const expectedVy = 603.72f * 0.30f + 1676.46f / 240.f;
+        assert(std::abs(st.vy - expectedVy) < 0.25f
+            && "Normal Ball initial flip vy MUST equal exact GD 2.2091 0.30*yJump (181.1 u/s) + g*dt!");
+
+        // Measure exact crossing time/distance across 210u vertical Ball corridor (floor Y=105 -> ceil Y=315):
+        int crossTicks = 1;
+        while (!st.onGround && crossTicks < 240) {
+            PhysicsSim::step(st, true, 1.f / 240.f, {}, act, 0.f); // keep holding: MUST NOT auto-flip on ceiling!
+            ++crossTicks;
+        }
+        assert(st.onGround && st.upsideDown && "Holding across Ball flip MUST NOT auto-flip upon ceiling landing!");
+        // Exact analytical crossing: 181.12*t + 0.5*1676.46*t^2 = 210 -> t = 0.404s (~97 ticks @ 240Hz, X ~ 126u)
+        assert(crossTicks >= 90 && crossTicks <= 104
+            && "Ball 240u corridor crossing time MUST match real GD (~0.40s, NOT old buggy ~0.32s)!");
+
+        // 1b. Mini Ball flip velocity == 0.30 * 482.976 = 144.89 u/s (+ g*dt)
+        SimState mini{};
+        mini.x = 0.f; mini.y = kGroundFloorY + 9.f; mini.vy = 0.f;
+        mini.mode = PlayerMode::Ball; mini.mini = true; mini.onGround = true;
+        mini.hasCeiling = true; mini.floorY = kGroundFloorY; mini.ceilingY = kGroundFloorY + 240.f;
+        mini.playerSpeed = 0.9f; mini.speedMultiplier = 5.77000189f;
+        ActivatedSet actM{};
+        PhysicsSim::step(mini, true, 1.f / 240.f, {}, actM, 0.f);
+        float const expMiniVy = 603.72f * 0.8f * 0.30f + 1676.46f / 240.f;
+        assert(std::abs(mini.vy - expMiniVy) < 0.25f
+            && "Mini Ball flip vy MUST equal exact GD 2.2091 0.30*0.8*yJump!");
+
+        // 1c. Mid-air buffered press flips IMMEDIATELY on first landing tick (and skips tick-0 gravity!)
+        SimState buf{};
+        buf.x = 0.f; buf.y = kGroundFloorY + 22.f; buf.vy = -240.f;
+        buf.mode = PlayerMode::Ball; buf.onGround = false; buf.holding = false;
+        buf.hasCeiling = true; buf.floorY = kGroundFloorY; buf.ceilingY = kGroundFloorY + 240.f;
+        ActivatedSet actB{};
+        // Press while mid-air -> arms jumpBuffered
+        PhysicsSim::step(buf, true, 1.f / 240.f, {}, actB, 0.f);
+        assert(!buf.upsideDown && buf.jumpBuffered);
+        bool flippedOnLand = false;
+        for (int t = 0; t < 40; ++t) {
+            StepMetrics mb = PhysicsSim::step(buf, true, 1.f / 240.f, {}, actB, 0.f);
+            if (mb.jumped) {
+                flippedOnLand = true;
+                assert(buf.upsideDown && std::abs(buf.vy - 603.72f * 0.30f) < 0.25f
+                    && "Buffered Ball landing flip must apply exact 0.30*yJump with zero tick-0 gravity!");
+                break;
+            }
+        }
+        assert(flippedOnLand && "Mid-air buffered press MUST trigger Ball flip immediately upon landing!");
+    }
+
+    // Shared real-time simulation runner mirroring AutoPilotEngine v2.17.0 cadence!
+    auto runBallCourse = [&](
+        char const* label,
+        float configuredHz,
+        SimState startSt,
+        std::vector<WorldObject> const& baseWorld,
+        float goalX,
+        float maxSec
+    ) {
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = configuredHz;
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        std::vector<WorldObject> sortedWorld = baseWorld;
+        std::sort(
+            sortedWorld.begin(), sortedWorld.end(),
+            [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
+        );
+
+        SimState s = startSt;
+        ActivatedSet act{};
+        std::vector<WorldObject> win;
+        win.reserve(sortedWorld.size());
+
+        float const simDt = 1.f / configuredHz;
+        float const progStepF = 480.f / configuredHz;
+        int const maxTicks = static_cast<int>(std::ceil(maxSec * configuredHz));
+
+        PlanResult lp{};
+        int tsr = 0;
+        float planStartProg = 0.f;
+        bool hold = false;
+        bool prevGround = s.onGround;
+        bool prevUp = s.upsideDown;
+        bool prevMini = s.mini;
+        PlayerMode prevMode = s.mode;
+        int prevOrbId = 0;
+        int replans = 0;
+        double planMs = 0.0;
+
+        for (int tick = 0; tick < maxTicks && s.alive && s.x < goalX; ++tick) {
+            float const prog = static_cast<float>(tick) * progStepF;
+
+            int curOrbId = 0;
+            Rect const pBox = PhysicsSim::outerRect(s);
+            for (auto const& o : sortedWorld) {
+                if (o.kind >= ObjectKind::YellowOrb && o.kind <= ObjectKind::TriggerOrb
+                    && !act.contains(o.uniqueId) && pBox.intersects(o.hitbox)) {
+                    curOrbId = o.uniqueId;
+                    break;
+                }
+            }
+            bool const enteredOrb = (curOrbId != 0 && curOrbId != prevOrbId);
+            bool const stateTrans = (s.onGround != prevGround)
+                || (s.mode != prevMode)
+                || (s.upsideDown != prevUp)
+                || (s.mini != prevMini);
+
+            float const curStepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const curIdx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / curStepF));
+            bool const hasValid = lp.survivedHorizon && !lp.fallDoomed
+                && !lp.actionSchedule.empty() && (curIdx < lp.actionSchedule.size());
+            bool const schedLow = lp.actionSchedule.empty() || (curIdx + 4 >= lp.actionSchedule.size());
+
+            int const crispTicks = std::max(1, static_cast<int>(std::lround(0.025f * configuredHz)));
+            int const normTicks = std::max(1, static_cast<int>(std::lround(0.040f * configuredHz)));
+            int const effInterval = (!hasValid || lp.precision240Hz || lp.minClearance < 12.f)
+                ? crispTicks
+                : normTicks;
+
+            if (tsr == 0 || stateTrans || enteredOrb || schedLow || tsr >= effInterval) {
+                float const lookDist = std::max(360.f, PhysicsSim::horizontalSpeed(s) * (cfg.lookaheadSeconds + 0.25f));
+                win.clear();
+                for (auto const& o : sortedWorld) {
+                    if (o.hitbox.maxX < s.x - 120.f || o.hitbox.minX > s.x + lookDist) continue;
+                    WorldObject wo = o;
+                    if (!wo.isMultiActivate && act.contains(wo.uniqueId)) wo.alreadyActivated = true;
+                    win.push_back(wo);
+                }
+                auto const t0 = std::chrono::steady_clock::now();
+                lp = planner.plan(s, win, {}, cfg);
+                auto const t1 = std::chrono::steady_clock::now();
+                planMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++replans;
+                planStartProg = prog;
+                tsr = 0;
+            }
+
+            float const stepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const idx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / stepF));
+            if (idx < lp.actionSchedule.size()) {
+                hold = lp.actionSchedule[idx];
+                int const minEdge = std::max(1, static_cast<int>(std::lround(0.020f * configuredHz)));
+                if (tsr >= minEdge && idx + 1 < lp.actionSchedule.size()
+                    && lp.actionSchedule[idx + 1] != hold) {
+                    tsr = std::max(tsr, effInterval - 1);
+                }
+            } else {
+                hold = lp.holdButton;
+            }
+            ++tsr;
+
+            prevGround = s.onGround;
+            prevUp = s.upsideDown;
+            prevMini = s.mini;
+            prevMode = s.mode;
+            prevOrbId = curOrbId;
+
+            PhysicsSim::step(s, hold, simDt, sortedWorld, act, 0.f);
+        }
+
+        double const simSec = std::max(0.01, static_cast<double>(s.x - startSt.x) / std::max(100.0, static_cast<double>(PhysicsSim::horizontalSpeed(startSt))));
+        double const cpuPct = planMs / (simSec * 10.0);
+        std::cout << "  [BALL] " << std::left << std::setw(34) << label << std::right
+                  << " | " << std::setw(3) << static_cast<int>(configuredHz) << "Hz"
+                  << " | X=" << std::setw(4) << static_cast<int>(s.x) << "/" << static_cast<int>(goalX)
+                  << " | " << (s.alive && s.x >= goalX ? "PASS" : "FAIL")
+                  << " | " << replans << " repl"
+                  << " | CPU " << std::fixed << std::setprecision(1) << cpuPct << "%\n" << std::flush;
+        assert(s.alive && s.x >= goalX && "Ball extreme-demon course MUST pass cleanly!");
+    };
+
+    // 2. Bloodbath 42%-52% (Michigun / Evasium) 2x Ball + Mini Ball + Blue/Yellow Orb chains (240Hz):
+    {
+        int id = 31000;
+        std::vector<WorldObject> w;
+        // Bounded Ball ceiling at Y=330 (floor Y=90)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1300.f, kGroundFloorY + 255.f, 2600.f, 30.f));
+        // Floor spikes forcing flip onto ceiling, then ceiling spikes forcing flip onto 2-block mid island!
+        for (float x = 230.f; x <= 440.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        for (float x = 500.f; x <= 680.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        // Mid-corridor elevated landing island at X=530..650, Y=180 -> quick buffered flip back to ceiling!
+        w.push_back(mkBox(id++, ObjectKind::Solid, 590.f, kGroundFloorY + 75.f, 120.f, 30.f));
+        for (float x = 510.f; x <= 930.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        // Ceiling spike + Blue Orb mid-drop into Yellow Orb back onto ceiling!
+        w.push_back(mkSpike(id++, 810.f, kGroundFloorY + 240.f, true));
+        w.push_back(mkSpike(id++, 840.f, kGroundFloorY + 240.f, true));
+        w.push_back(mkBox(id++, ObjectKind::BlueOrb, 825.f, kGroundFloorY + 135.f, 36.f, 36.f));
+        // Mini Ball portal + tight rapid Mini Ball floor/ceiling alternating spikes!
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 1020.f, kGroundFloorY + 120.f, 36.f, 220.f));
+        for (float x = 1130.f; x <= 1250.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        for (float x = 1360.f; x <= 1480.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        for (float x = 1590.f; x <= 1710.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        for (float x = 1820.f; x <= 1940.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+
+        SimState st{};
+        st.x = 0.f; st.y = kGroundFloorY + 15.f; st.mode = PlayerMode::Ball; st.onGround = true;
+        st.hasCeiling = true; st.floorY = kGroundFloorY; st.ceilingY = kGroundFloorY + 240.f;
+        st.playerSpeed = 1.1f; st.speedMultiplier = 5.870002f; // 2x speed!
+        runBallCourse("Bloodbath 42% 2x+Mini Ball", 240.f, st, w, 2080.f, 6.5f);
+    }
+
+    // 3. Bloodbath 80%-87% (Etzer / Gboy) 2x->3x Fast Ball with Pads, Blue Orbs & 1-block islands (144Hz & 240Hz):
+    {
+        int id = 32000;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1300.f, kGroundFloorY + 255.f, 2600.f, 30.f));
+        // 3x speed portal right at entry
+        w.push_back(mkBox(id++, ObjectKind::PortalSpeedFaster, 120.f, kGroundFloorY + 120.f, 36.f, 220.f));
+        // Yellow Pad launching over floor spikes + Blue Orb flip to ceiling!
+        w.push_back(mkBox(id++, ObjectKind::YellowPad, 270.f, kGroundFloorY + 4.f, 28.f, 8.f));
+        for (float x = 310.f; x <= 640.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::BlueOrb, 470.f, kGroundFloorY + 125.f, 36.f, 36.f));
+        // Ceiling spikes -> drop onto elevated safe platform at X=850..970 -> flip back up!
+        for (float x = 760.f; x <= 970.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 910.f, kGroundFloorY + 60.f, 120.f, 30.f));
+        for (float x = 760.f; x <= 1300.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        // Ceiling spikes -> flip down past spikes onto clean floor!
+        for (float x = 1230.f; x <= 1440.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        for (float x = 1580.f; x <= 1760.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+
+        SimState st{};
+        st.x = 0.f; st.y = kGroundFloorY + 15.f; st.mode = PlayerMode::Ball; st.onGround = true;
+        st.hasCeiling = true; st.floorY = kGroundFloorY; st.ceilingY = kGroundFloorY + 240.f;
+        st.playerSpeed = 1.1f; st.speedMultiplier = 5.870002f;
+        runBallCourse("Bloodbath 80% 3x Fast Ball (144Hz)", 144.f, st, w, 1920.f, 5.2f);
+        runBallCourse("Bloodbath 80% 3x Fast Ball (240Hz)", 240.f, st, w, 1920.f, 5.2f);
+    }
+
+    // 4. Cataclysm 25%-39% Signature Ball: Slopes + Blue/Yellow/Pink Orbs + Mini Ball tight flips (60/144/240Hz):
+    {
+        int id = 33000;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1300.f, kGroundFloorY + 255.f, 2600.f, 30.f));
+        // Signature Cataclysm Ball uphill slope into spike pit -> flip off slope onto ceiling!
+        w.push_back(mkSlope(id++, 190.f, kGroundFloorY, 60.f, 60.f, 0));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 265.f, kGroundFloorY + 45.f, 30.f, 30.f));
+        for (float x = 300.f; x <= 570.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        // Ceiling spikes -> drop into mid-air Yellow Orb + Pink Orb chain over floor spikes (upsideDown=false)!
+        for (float x = 510.f; x <= 750.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        for (float x = 570.f; x <= 840.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::YellowOrb, 585.f, kGroundFloorY + 70.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::PinkOrb, 745.f, kGroundFloorY + 70.f, 36.f, 36.f));
+        // Mini Ball portal -> rapid tight alternating spikes (Cataclysm 33-39%!)
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 1020.f, kGroundFloorY + 120.f, 36.f, 220.f));
+        for (float x = 1160.f; x <= 1280.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        for (float x = 1410.f; x <= 1530.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 240.f, true));
+        for (float x = 1660.f; x <= 1780.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+
+        SimState st{};
+        st.x = 0.f; st.y = kGroundFloorY + 15.f; st.mode = PlayerMode::Ball; st.onGround = true;
+        st.hasCeiling = true; st.floorY = kGroundFloorY; st.ceilingY = kGroundFloorY + 240.f;
+        st.playerSpeed = 0.9f; st.speedMultiplier = 5.77000189f;
+        runBallCourse("Cataclysm 25% Ball+Slopes (60Hz)", 60.f, st, w, 1940.f, 7.5f);
+        runBallCourse("Cataclysm 25% Ball+Slopes (144Hz)", 144.f, st, w, 1940.f, 7.5f);
+        runBallCourse("Cataclysm 25% Ball+Slopes (240Hz)", 240.f, st, w, 1940.f, 7.5f);
+    }
+
+    std::cout << "[PASS] testBloodbathAndCataclysmBallV217\n";
+}
+
 } // namespace
 
 int main() {
@@ -4853,6 +5151,7 @@ int main() {
     testAdaptiveGameFpsAndDeathLearningV214();
     testTriggerTouchDoorAndGeometricalDominatorV215();
     testAll22MainLevelsGauntletV216();
-    std::cout << "All GD AutoPilot v2.16.0 core tests passed!\n";
+    testBloodbathAndCataclysmBallV217();
+    std::cout << "All GD AutoPilot v2.17.0 core tests passed!\n";
     return 0;
 }

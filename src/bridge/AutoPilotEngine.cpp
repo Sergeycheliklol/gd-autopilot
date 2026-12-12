@@ -51,10 +51,11 @@ int computeReplanIntervalTicks(
 
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
+    bool const isBall = (state.mode == PlayerMode::Ball);
     bool const isUfoOrSwing = (state.mode == PlayerMode::UFO || state.mode == PlayerMode::Swing);
     bool const isRobotBoost = (state.mode == PlayerMode::Robot) && state.robotBoosting;
 
-    // Crisp ~25ms (40 Hz) cadence for emergencies, tight clearance, Wave, moving triggers, or Robot boost.
+    // Crisp ~25ms (40 Hz) cadence for emergencies, tight clearance, Wave, moving triggers, tight Ball, or Robot boost.
     bool const needsCrisp = !hasValidSchedule
         || !plan.survivedHorizon
         || plan.fallDoomed
@@ -63,6 +64,7 @@ int computeReplanIntervalTicks(
         || (plan.minClearance < 8.f)
         || isWave
         || isRobotBoost
+        || (isBall && plan.minClearance < 12.f)
         || ((isShip || isUfoOrSwing) && plan.minClearance < 14.f)
         || (hasRecentRetry && plan.minClearance < 16.f);
     if (needsCrisp) {

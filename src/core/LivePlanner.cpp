@@ -212,20 +212,23 @@ int LivePlanner::stateBucketKey(BeamNode const& node, bool finePrecision) noexce
     SimState const& state = node.state;
     bool const isWave = (state.mode == PlayerMode::Wave);
     bool const isShip = (state.mode == PlayerMode::Ship);
+    bool const isBall = (state.mode == PlayerMode::Ball);
     bool const isUFO = (state.mode == PlayerMode::UFO);
     bool const isSwing = (state.mode == PlayerMode::Swing);
     bool const isRobot = (state.mode == PlayerMode::Robot);
     float const yStep = finePrecision
         ? (isWave ? 2.f : 3.f)
-        : (isWave ? 6.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f)));
+        : (isWave ? 6.f : (isBall ? 8.f : ((isShip || isUFO || isSwing) ? 12.f : (isRobot ? 14.f : 11.f))));
     int yBucket = static_cast<int>(std::floor(state.y / yStep));
     // Use std::round for vy so vy == 0 sits centered in bucket 0 (prevents vy=-1 from trapping
     // accelerating Ship/UFO/Swing dives inside the same bucket as level flight!).
     // In 240Hz precision mode, 1 single 240Hz tick separates two jump parabolas by Δvy = g/240 = 11.6 u/s,
     // so vyStep = 10.f guarantees adjacent 240 FPS jump timings NEVER collide & evict each other at the apex!
+    // For Ball in Pass 1, vy starts at 181 u/s (145 mini) and changes 28 u/s per 60Hz tick, so
+    // vyStep = 42.f prevents adjacent Ball flip timings from merging & evicting each other!
     float const vyStep = finePrecision
         ? (isShip ? 12.f : 10.f)
-        : (isShip ? 38.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f)));
+        : (isShip ? 38.f : (isBall ? 42.f : ((isUFO || isSwing) ? 55.f : (isRobot ? 120.f : 90.f))));
     int vyBucket = isWave
         ? (state.holding ? 1 : 0)
         : static_cast<int>(std::round(state.vy / vyStep));
@@ -374,13 +377,15 @@ float LivePlanner::evaluateNode(
     //    LevelMemory dead-end penalties (-6500..-14000)!
     score += std::min(node.portalBonus, 3200.f);
 
-    // 5. Corridor centering & smooth velocity control for Ship / Wave / UFO / Swing.
-    //    Keep portal-span pull mild so it never fights off-center corridors!
-    if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f) {
+    // 5. Corridor centering & smooth velocity control ONLY for continuous flying modes (Ship / Wave / UFO / Swing).
+    //    NEVER pull Ball or Spider toward mid-air (previously spanPull=42 penalized Ball for rolling
+    //    on the floor/ceiling and triggered suicidal mid-air flips near the lookahead horizon!).
+    if (node.state.hasCeiling && node.state.ceilingY > node.state.floorY + 30.f
+        && (isWave || isShip || isUfoOrSwing)) {
         float midY = 0.5f * (node.state.floorY + node.state.ceilingY);
         float halfSpan = std::max(0.5f * (node.state.ceilingY - node.state.floorY), 30.f);
         float normDist = std::abs(node.state.y - midY) / halfSpan;
-        float spanPull = isWave ? 8.f : (isShip ? 12.f : (isUfoOrSwing ? 14.f : 42.f));
+        float spanPull = isWave ? 8.f : (isShip ? 12.f : 14.f);
         score -= normDist * spanPull;
 
         if (node.state.mode == PlayerMode::Ship || node.state.mode == PlayerMode::Swing) {
@@ -894,6 +899,8 @@ PlanResult LivePlanner::runBeamPass(
                 || parent.state.mode == PlayerMode::Swing
                 || (parent.hasDual && (parent.dualState.mode == PlayerMode::UFO || parent.dualState.mode == PlayerMode::Swing))
             );
+            bool const parentBall = (parent.state.mode == PlayerMode::Ball)
+                || (parent.hasDual && parent.dualState.mode == PlayerMode::Ball);
             bool const parentRobot = (parent.state.mode == PlayerMode::Robot);
             bool orbNear = band.hasAnyOrb && (
                 hasNearbyOrb(parent.state, stepObjects)
@@ -916,9 +923,9 @@ PlanResult LivePlanner::runBeamPass(
             bool const allowExact4CrispTap = useExact4TickEdges && !useExact4StraightFlySpam
                 && !parent.lastAction
                 && (anyTapCapable || orbNear);
-            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || orbNear);
+            bool const allowExact4DoubleTap = allowExact4CrispTap && (parentUfoOrSwing || parentBall || orbNear);
             bool const allowOrbReclick4 = useExact4TickEdges && !useExact4StraightFlySpam
-                && parent.lastAction && (orbNear || parentUfoOrSwing);
+                && parent.lastAction && (orbNear || parentUfoOrSwing || parentBall);
 
             bool allowPulse4 = !useExact4TickEdges && (parentWave || parentShip) && (steps >= 2);
             bool allowTap4 = !useExact4TickEdges && parentUfoOrSwing && (steps >= 2);
@@ -928,8 +935,11 @@ PlanResult LivePlanner::runBeamPass(
                 || (parent.hasDual && parent.dualState.isDashing);
             bool allowDashRelease4 = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4
                 && anyDashing && parent.lastAction && (steps >= 3);
+            // Complete zero-blind-spot tap/buffer/reclick matrix for BOTH orb chains AND Ball mode
+            // (Bloodbath & Cataclysm Ball require mid-air buffered landing flips, step-1 flips at depth 2..5,
+            // and immediate release+reclick sequences on consecutive 1-block platforms & orb chains!).
             bool allowOrbChain = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4
-                && orbNear && (steps >= 2);
+                && (orbNear || parentBall) && (steps >= 2);
             bool allowGroundedDelayedTap = !useExact4TickEdges && !allowPulse4 && !allowTap4 && !allowRobotBoost4 && !allowDashRelease4 && !allowOrbChain
                 && (steps >= 3)
                 && !parent.lastAction
@@ -1114,7 +1124,9 @@ PlanResult LivePlanner::runBeamPass(
                             ? 0.25f
                             : ((stepMode == PlayerMode::Ship)
                                 ? 0.55f
-                                : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing) ? 0.65f : 2.0f));
+                                : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing)
+                                    ? 0.65f
+                                    : ((stepMode == PlayerMode::Ball) ? 1.0f : 2.0f)));
                         child.stepActionPenalty += stepSwCost;
                     }
                     if (input && isGroundedJumpMode(stepMode)
@@ -1187,9 +1199,9 @@ PlanResult LivePlanner::runBeamPass(
                     }
 
                     if (m.jumped && isGroundedJumpMode(stepMode)) {
-                        float const jumpCost = (stepMode == PlayerMode::Spider || stepMode == PlayerMode::Ball)
+                        float const jumpCost = (stepMode == PlayerMode::Spider)
                             ? 85.f
-                            : 34.f;
+                            : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                         child.stepActionPenalty += jumpCost;
                     }
                     if (m.hitGamemodePortal) {
@@ -1199,7 +1211,8 @@ PlanResult LivePlanner::runBeamPass(
                     } else if (m.hitSizeOrSpeedPortal) {
                         child.portalBonus += 320.f;
                     }
-                    if (isGroundedJumpMode(stepMode) && child.state.onGround && !child.state.upsideDown
+                    if ((stepMode == PlayerMode::Cube || stepMode == PlayerMode::Robot)
+                        && child.state.onGround && !child.state.upsideDown
                         && child.state.y > child.state.floorY + PhysicsSim::outerHalfSize(child.state) + 12.f) {
                         child.elevatedGroundSteps += std::max(1, static_cast<int>(std::round(dtScale)));
                     }
@@ -1622,7 +1635,9 @@ bool LivePlanner::tryCachedPlanRescue(
                     ? 0.25f
                     : ((stepMode == PlayerMode::Ship)
                         ? 0.55f
-                        : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing) ? 0.65f : 2.0f));
+                        : ((stepMode == PlayerMode::UFO || stepMode == PlayerMode::Swing)
+                            ? 0.65f
+                            : ((stepMode == PlayerMode::Ball) ? 1.0f : 2.0f)));
                 node.stepActionPenalty += stepSwCost;
             }
             if (input && isGroundedJumpMode(stepMode)
@@ -1731,9 +1746,9 @@ bool LivePlanner::tryCachedPlanRescue(
             }
 
             if (m.jumped && isGroundedJumpMode(stepMode)) {
-                float const jumpCost = (stepMode == PlayerMode::Spider || stepMode == PlayerMode::Ball)
+                float const jumpCost = (stepMode == PlayerMode::Spider)
                     ? 85.f
-                    : 34.f;
+                    : ((stepMode == PlayerMode::Ball) ? 16.f : 34.f);
                 node.stepActionPenalty += jumpCost;
             }
             if (m.hitGamemodePortal) {
@@ -1741,7 +1756,8 @@ bool LivePlanner::tryCachedPlanRescue(
             } else if (m.hitSizeOrSpeedPortal) {
                 node.portalBonus += 320.f;
             }
-            if ((t % elevMod) == 0 && isGroundedJumpMode(stepMode) && node.state.onGround && !node.state.upsideDown
+            if ((t % elevMod) == 0 && (stepMode == PlayerMode::Cube || stepMode == PlayerMode::Robot)
+                && node.state.onGround && !node.state.upsideDown
                 && node.state.y > node.state.floorY + PhysicsSim::outerHalfSize(node.state) + 12.f) {
                 node.elevatedGroundSteps += 1;
             }
@@ -1988,9 +2004,11 @@ PlanResult LivePlanner::plan(
     // Wave's PinkOrb at X=465, 60Hz Pass 1 moves +-10u before firing the orb, so native-Hz Pass 2 is mandatory!).
     bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
         || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
+    bool const isFastOrMiniBall = (currentState.mode == PlayerMode::Ball && (currentState.mini || currentState.playerSpeed >= 1.05f))
+        || (hasDual && dualPartner->mode == PlayerMode::Ball && (dualPartner->mini || dualPartner->playerSpeed >= 1.05f));
     float const tightClrThresh = (effFps <= 65.f)
         ? 3.0f
-        : (isShipOrWave ? 4.5f : (currentState.playerSpeed >= 1.25f ? 7.5f : 5.0f));
+        : (isShipOrWave ? 4.5f : ((currentState.playerSpeed >= 1.25f || isFastOrMiniBall) ? 7.5f : 5.0f));
     bool const tightOrbImminent = (effFps > 65.f)
         && orbImminent
         && (pass1.minClearance < (hasDual ? 6.0f : 11.0f));
