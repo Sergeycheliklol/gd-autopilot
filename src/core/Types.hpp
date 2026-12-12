@@ -117,11 +117,11 @@ enum class ObjectKind : uint8_t {
 
 struct TriggerAction {
     int16_t groupId = 0;
-    float moveX = 0.f;
-    float moveY = 0.f;
-    float duration = 0.f; // seconds for Move transition (0 = instant)
-    bool isToggle = false;
-    bool toggleActivate = false; // false = disable target group (open barrier), true = enable
+    int16_t moveX = 0;
+    int16_t moveY = 0;
+    uint16_t durationMs = 0; // milliseconds for Move transition (0 = instant)
+    uint8_t isToggle = 0;
+    uint8_t toggleActivate = 0; // 0 = disable target group (open barrier), 1 = enable
 };
 
 struct ActiveGroupEffect {
@@ -263,6 +263,7 @@ struct PlanResult {
     bool survivedHorizon = true;
     bool fallDoomed = false;
     bool precision240Hz = false;
+    bool hasMovingObjects = false;
     float survivedSeconds = 0.f;
     float minClearance = 999.f;
     float score = 0.f;

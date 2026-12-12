@@ -80,75 +80,92 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         m_bg->setVisible(showBadge);
     }
 
+    uint64_t const pv = engine.planVersion();
+    int const fpsInt = static_cast<int>(std::lround(snap.activeFps > 1.f ? snap.activeFps : 60.f));
+    ++m_framesSinceTextUpdate;
+    ++m_framesSinceTrajDraw;
+
     if (showBadge) {
-        std::string safeTag = snap.safeMode ? " [SAFE]" : " [UNSAFE]";
-        std::string titleText;
-        ccColor3B titleColor = ccc3(175, 185, 200);
-        if (!snap.enabled) {
-            titleText = fmt::format("AUTOPILOT OFF{}", safeTag);
-        } else if (snap.isPlatformer) {
-            titleText = "AUTOPILOT (CLASSIC ONLY)";
-            titleColor = ccc3(255, 195, 70);
-        } else {
-            titleText = fmt::format("{} {}{}",
-                botModeToDisplayName(snap.mode),
-                snap.holdingP1 ? "[HOLD]" : "[----]",
-                safeTag
-            );
-            titleColor = snap.survivedHorizon ? ccc3(95, 255, 145) : ccc3(255, 185, 75);
-        }
+        int const textStride = std::max(1, fpsInt / 15);
+        bool const needTextUpdate = (m_framesSinceTextUpdate >= textStride)
+            || (pv != m_lastTextPlanVersion)
+            || (snap.enabled != m_lastBadgeEnabled)
+            || (snap.holdingP1 != m_lastBadgeHolding);
+        if (needTextUpdate) {
+            m_framesSinceTextUpdate = 0;
+            m_lastTextPlanVersion = pv;
+            m_lastBadgeEnabled = snap.enabled;
+            m_lastBadgeHolding = snap.holdingP1;
 
-        if (titleText != m_lastTitle) {
-            m_titleLabel->setText(titleText);
-            m_lastTitle = std::move(titleText);
-        }
-        m_titleLabel->setColor(titleColor);
+            std::string safeTag = snap.safeMode ? " [SAFE]" : " [UNSAFE]";
+            std::string titleText;
+            ccColor3B titleColor = ccc3(175, 185, 200);
+            if (!snap.enabled) {
+                titleText = fmt::format("AUTOPILOT OFF{}", safeTag);
+            } else if (snap.isPlatformer) {
+                titleText = "AUTOPILOT (CLASSIC ONLY)";
+                titleColor = ccc3(255, 195, 70);
+            } else {
+                titleText = fmt::format("{} {}{}",
+                    botModeToDisplayName(snap.mode),
+                    snap.holdingP1 ? "[HOLD]" : "[----]",
+                    safeTag
+                );
+                titleColor = snap.survivedHorizon ? ccc3(95, 255, 145) : ccc3(255, 185, 75);
+            }
 
-        std::string detailText;
-        int const fpsInt = static_cast<int>(std::lround(snap.activeFps > 1.f ? snap.activeFps : 60.f));
-        std::string memTag;
-        if (snap.deathLessons > 0) {
-            memTag = fmt::format(" L:{} M:{}", snap.deathLessons, snap.memoryNodes);
-        } else if (snap.memoryNodes > 0) {
-            memTag = fmt::format(" M:{}", snap.memoryNodes);
-        }
-        if (snap.mode == BotMode::Hybrid || snap.mode == BotMode::PracticeSolver) {
-            detailText = fmt::format(
-                "{} {}Hz | CP:{} Try:{} BT:{}{} | {:.1f}%",
-                playerModeToString(snap.playerMode),
-                fpsInt,
-                snap.solverStats.activeCheckpoints,
-                snap.solverStats.totalAttempts,
-                snap.solverStats.backtracks,
-                memTag,
-                snap.currentPercent
-            );
-        } else {
-            detailText = fmt::format(
-                "{} {}Hz | Tick:{}{} | {:.1f}%{}",
-                playerModeToString(snap.playerMode),
-                fpsInt,
-                snap.currentTick,
-                memTag,
-                snap.currentPercent,
-                snap.hasSavedMacro ? " | Macro" : ""
-            );
-        }
-        if (detailText != m_lastDetail) {
-            m_detailLabel->setText(detailText);
-            m_lastDetail = std::move(detailText);
-        }
+            if (titleText != m_lastTitle) {
+                m_titleLabel->setText(titleText);
+                m_lastTitle = std::move(titleText);
+            }
+            m_titleLabel->setColor(titleColor);
 
-        std::string noteText = snap.statusNote.empty()
-            ? std::string("F6:Bot | F7:Mode | F8:Path | F9:HUD")
-            : snap.statusNote;
-        if (noteText != m_lastNote) {
-            m_noteLabel->setText(noteText);
-            m_lastNote = std::move(noteText);
+            std::string detailText;
+            std::string memTag;
+            if (snap.deathLessons > 0) {
+                memTag = fmt::format(" L:{} M:{}", snap.deathLessons, snap.memoryNodes);
+            } else if (snap.memoryNodes > 0) {
+                memTag = fmt::format(" M:{}", snap.memoryNodes);
+            }
+            if (snap.mode == BotMode::Hybrid || snap.mode == BotMode::PracticeSolver) {
+                detailText = fmt::format(
+                    "{} {}Hz | CP:{} Try:{} BT:{}{} | {:.1f}%",
+                    playerModeToString(snap.playerMode),
+                    fpsInt,
+                    snap.solverStats.activeCheckpoints,
+                    snap.solverStats.totalAttempts,
+                    snap.solverStats.backtracks,
+                    memTag,
+                    snap.currentPercent
+                );
+            } else {
+                detailText = fmt::format(
+                    "{} {}Hz | Tick:{}{} | {:.1f}%{}",
+                    playerModeToString(snap.playerMode),
+                    fpsInt,
+                    snap.currentTick,
+                    memTag,
+                    snap.currentPercent,
+                    snap.hasSavedMacro ? " | Macro" : ""
+                );
+            }
+            if (detailText != m_lastDetail) {
+                m_detailLabel->setText(detailText);
+                m_lastDetail = std::move(detailText);
+            }
+
+            std::string noteText = snap.statusNote.empty()
+                ? std::string("F6:Bot | F7:Mode | F8:Path | F9:HUD")
+                : snap.statusNote;
+            if (noteText != m_lastNote) {
+                m_noteLabel->setText(noteText);
+                m_lastNote = std::move(noteText);
+            }
         }
     }
 
-    // Update world-space predicted trajectory drawing ONLY when a new plan was produced!
+    // Update world-space predicted trajectory drawing ONLY when a new plan was produced,
+    // capped at ~30 Hz so OpenGL vertex buffer uploads never drag down 144Hz/240Hz FPS!
     if (!m_worldDrawNode) return;
 
     bool shouldDrawTraj = cfg.drawTrajectory && snap.enabled && !snap.isPlatformer && snap.mode != BotMode::Replay;
@@ -160,15 +177,18 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         return;
     }
 
-    uint64_t const pv = engine.planVersion();
-    if (m_lastTrajVisible && pv == m_lastPlanVersion) {
+    auto const& plan = engine.lastPlan();
+    int const trajStride = std::max(1, fpsInt / 30);
+    bool const statusFlipped = (plan.survivedHorizon != m_lastTrajSurvived);
+    if (m_lastTrajVisible && (pv == m_lastPlanVersion || (!statusFlipped && m_framesSinceTrajDraw < trajStride))) {
         return;
     }
     m_lastTrajVisible = true;
     m_lastPlanVersion = pv;
+    m_lastTrajSurvived = plan.survivedHorizon;
+    m_framesSinceTrajDraw = 0;
 
     m_worldDrawNode->clear();
-    auto const& plan = engine.lastPlan();
 
     // Draw rejected lethal branches in translucent red.
     ccColor4F redLine = ccc4f(1.0f, 0.22f, 0.22f, 0.35f);

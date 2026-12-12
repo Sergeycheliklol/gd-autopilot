@@ -8,8 +8,6 @@
 #include "core/Types.hpp"
 
 #include <Geode/Geode.hpp>
-#include <array>
-#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -175,9 +173,10 @@ private:
     static void applyPlayerFix(PlayerObject* p, PlayerFixState const& fix);
     static std::string sanitizeLevelFileName(int levelId, std::string const& levelName);
     static float snapStandardFps(float rawFps) noexcept;
+    static float readConfiguredRefreshRate() noexcept;
 
-    void initDetectedFpsFromDirector() noexcept;
-    void refreshDetectedFps() noexcept;
+    void refreshConfiguredFps() noexcept;
+    void refreshEffectiveFps() noexcept;
     void applyButtonP1(PlayLayer* playLayer, bool hold, int frame);
     void applyButtonP2(PlayLayer* playLayer, bool hold, int frame);
     void releaseBotButtons(PlayLayer* playLayer);
@@ -215,12 +214,10 @@ private:
     int m_planStartProgress = 0;
     int m_replansThisRenderFrame = 0;
     int m_substepInRenderFrame = 0;
-    std::chrono::steady_clock::time_point m_lastRenderClock{};
-    bool m_hasRenderClock = false;
-    std::array<float, 9> m_renderDtRing{};
-    int m_renderDtRingPos = 0;
-    int m_renderFpsSamples = 0;
-    float m_detectedRenderFps = 60.f;
+    bool m_pendingUrgentReplan = false;
+    bool m_wasPaused = false;
+    int m_fpsRefreshFrameCounter = 0;
+    float m_configuredFps = 60.f;
     float m_detectedPhysicsTps = 240.f;
     int m_progressPerPhysicsTick = 2;
     int m_prevPhysicsProgress = -1;
@@ -239,6 +236,7 @@ private:
     int m_ticksSinceReplanP2 = 0;
     int m_planStartProgressP2 = 0;
     int m_replansThisRenderFrameP2 = 0;
+    bool m_pendingUrgentReplanP2 = false;
     bool m_prevOnGroundP2 = true;
     bool m_prevUpsideDownP2 = false;
     bool m_prevMiniP2 = false;

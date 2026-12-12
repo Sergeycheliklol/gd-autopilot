@@ -125,7 +125,7 @@ private:
 
     PlanResult runBeamPass(
         SimState const& currentState,
-        std::span<WorldObject const> nearbyObjects,
+        std::span<WorldObject const> sortedObjects,
         std::span<DeathZone const> deathZones,
         BotConfig const& config,
         SimState const* dualPartner,
@@ -137,7 +137,7 @@ private:
 
     void probeBallisticFall(
         BeamNode& node,
-        std::span<WorldObject const> nearbyObjects,
+        std::span<WorldObject const> sortedObjects,
         BandInfo const& band,
         bool useSpatialSlice
     ) noexcept;
@@ -173,7 +173,7 @@ private:
 
     bool tryCachedPlanRescue(
         SimState const& currentState,
-        std::span<WorldObject const> nearbyObjects,
+        std::span<WorldObject const> sortedObjects,
         std::span<DeathZone const> deathZones,
         SimState const* dualPartner,
         MemorySlice const* activeMemory,
@@ -187,8 +187,9 @@ private:
     // Reusable scratch buffers keep steady-state heap allocations at ZERO per replan.
     std::vector<BeamNode> m_frontier;
     std::vector<BeamNode> m_nextFrontier;
-    std::vector<BeamNode> m_deduped;
-    std::vector<BeamNode> m_leftover;
+    std::vector<uint32_t> m_orderIdx;
+    std::vector<uint32_t> m_dedupedIdx;
+    std::vector<uint32_t> m_leftoverIdx;
     std::vector<BeamNode> m_pruned;
     std::vector<BeamNode> m_deadBest;
     std::vector<WorldObject> m_sortedObjs;

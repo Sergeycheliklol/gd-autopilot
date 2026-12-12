@@ -60,7 +60,7 @@ bool AutoPilotPopup::init() {
         }
     );
 
-    m_matchFpsToggler = addToggleRow(198.f, "Match Game FPS / Hz", cfg.matchGameFps,
+    m_matchFpsToggler = addToggleRow(198.f, "Match Configured Hz / FPS", cfg.matchGameFps,
         [](Toggler*, bool toggled) {
             AutoPilotEngine::get().setMatchGameFps(toggled);
         }

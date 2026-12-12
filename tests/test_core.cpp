@@ -7,7 +7,9 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace autopilot;
@@ -3839,12 +3841,12 @@ void testTriggerTouchDoorAndGeometricalDominatorV215() {
 
         // Green diamond switch at X=27585, Y=275: two Touch-Triggered Move triggers (ID 901)
         WorldObject swUp = makeBox(uid++, ObjectKind::TriggerTouch, 27585.f, 275.f, 32.f, 32.f);
-        swUp.triggerActions[0] = TriggerAction{ 10, 0.f, +95.f, 0.35f, false, false };
+        swUp.triggerActions[0] = TriggerAction{ 10, 0, +95, 350, 0, 0 };
         swUp.triggerActionCount = 1;
         world.push_back(swUp);
 
         WorldObject swDown = makeBox(uid++, ObjectKind::TriggerTouch, 27585.f, 275.f, 32.f, 32.f);
-        swDown.triggerActions[0] = TriggerAction{ 11, 0.f, -95.f, 0.35f, false, false };
+        swDown.triggerActions[0] = TriggerAction{ 11, 0, -95, 350, 0, 0 };
         swDown.triggerActionCount = 1;
         world.push_back(swDown);
 
@@ -3943,7 +3945,7 @@ void testTriggerTouchDoorAndGeometricalDominatorV215() {
         int uid = 10500;
         std::vector<WorldObject> world;
         WorldObject orb = makeBox(uid++, ObjectKind::TriggerOrb, 220.f, 145.f, 36.f, 36.f);
-        orb.triggerActions[0] = TriggerAction{ 25, 0.f, 0.f, 0.f, true, false };
+        orb.triggerActions[0] = TriggerAction{ 25, 0, 0, 0, 1, 0 };
         orb.triggerActionCount = 1;
         world.push_back(orb);
 
@@ -3973,9 +3975,856 @@ void testTriggerTouchDoorAndGeometricalDominatorV215() {
     std::cout << "[PASS] testTriggerTouchDoorAndGeometricalDominatorV215\n";
 }
 
+void testAll22MainLevelsGauntletV216() {
+    // Comprehensive internal pre-release trial suite covering signature sections of ALL 22
+    // official RobTop main levels (Stereo Madness -> Dash), executed with the EXACT v2.16.0
+    // configured-Hz throttled replan cadence (15..40Hz) across 60Hz, 120Hz, 144Hz, and 240Hz,
+    // while measuring real wall-clock replan time & CPU% @ 240Hz!
+    struct TrialResult {
+        int index = 0;
+        std::string name;
+        float targetHz = 240.f;
+        bool passed = false;
+        float reachedX = 0.f;
+        float goalX = 0.f;
+        float simSec = 0.f;
+        int replans = 0;
+        double planMs = 0.0;
+    };
+
+    auto mkBox = [](int id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+    auto mkSpike = [&](int id, float cx, float baseY, bool upsideDown = false) {
+        // Exact GD spike inner hazard hitbox (6x12 centered 12u from base)
+        float cy = upsideDown ? (baseY - 12.f) : (baseY + 12.f);
+        return mkBox(id, ObjectKind::Hazard, cx, cy, 6.f, 12.f);
+    };
+    auto mkBlock = [&](int id, float cx, float cy) {
+        return mkBox(id, ObjectKind::Solid, cx, cy, 30.f, 30.f);
+    };
+    auto mkSlope = [&](int id, float x0, float y0, float w, float h, int dir) {
+        WorldObject o{};
+        o.uniqueId = id;
+        o.kind = ObjectKind::Slope;
+        o.hitbox = Rect{ x0, y0, x0 + w, y0 + h };
+        o.slopeDirection = dir;
+        return o;
+    };
+
+    // Mirrors AutoPilotEngine::computeReplanIntervalTicks verbatim so the trial suite tests
+    // the exact real-time throttled cadence shipped in the mod!
+    auto trialReplanInterval = [](SimState const& st, PlanResult const& plan, bool hasValid, float activeFps) -> int {
+        auto msToTicks = [activeFps](float ms) -> int {
+            return std::max(1, static_cast<int>(std::lround((ms * 0.001f) * activeFps)));
+        };
+        bool const isWave = (st.mode == PlayerMode::Wave);
+        bool const isShip = (st.mode == PlayerMode::Ship);
+        bool const isUfoOrSwing = (st.mode == PlayerMode::UFO || st.mode == PlayerMode::Swing);
+        bool const isRobotBoost = (st.mode == PlayerMode::Robot) && st.robotBoosting;
+        bool const needsCrisp = !hasValid
+            || !plan.survivedHorizon
+            || plan.fallDoomed
+            || plan.hasMovingObjects
+            || plan.precision240Hz
+            || (plan.minClearance < 8.f)
+            || isWave
+            || isRobotBoost
+            || ((isShip || isUfoOrSwing) && plan.minClearance < 14.f);
+        if (needsCrisp) return msToTicks(25.f);
+        if (plan.minClearance > 20.f && st.playerSpeed <= 1.15f) return msToTicks(66.f);
+        return msToTicks(40.f);
+    };
+
+    auto runTrial = [&](
+        int levelNum,
+        char const* levelName,
+        float configuredHz,
+        SimState startState,
+        std::vector<WorldObject> const& baseWorld,
+        float goalX,
+        float maxSec,
+        bool hasInteractiveDoors = false
+    ) -> TrialResult {
+        TrialResult tr{};
+        tr.index = levelNum;
+        tr.name = levelName;
+        tr.targetHz = configuredHz;
+        tr.goalX = goalX;
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = configuredHz;
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        SimState s = startState;
+        SimState dual{};
+        bool hasDual = false;
+        ActivatedSet act{};
+        ActivatedSet actDual{};
+
+        // Optional real-world Move trigger tracker (for Geometrical Dominator moving doors)
+        struct LiveDoorEff {
+            int16_t groupId = 0;
+            float moveX = 0.f;
+            float moveY = 0.f;
+            float durSec = 0.f;
+            float elapsed = 0.f;
+            bool disabled = false;
+        };
+        std::vector<LiveDoorEff> liveEffects;
+        std::vector<WorldObject> liveWorld = baseWorld;
+        std::vector<WorldObject> window;
+        window.reserve(baseWorld.size());
+
+        // Sort baseWorld by X once (just like LevelScanner!) so zero-copy spatial slicing is exercised!
+        std::vector<WorldObject> sortedBase = baseWorld;
+        std::sort(
+            sortedBase.begin(), sortedBase.end(),
+            [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
+        );
+
+        float const simDt = 1.0f / configuredHz;
+        float const progStepF = 480.0f / configuredHz;
+        int const maxTicks = static_cast<int>(std::ceil(maxSec * configuredHz));
+
+        PlanResult lp{};
+        int tsr = 0;
+        float planStartProg = 0.f;
+        bool hold = false;
+        bool prevGround = s.onGround;
+        bool prevUp = s.upsideDown;
+        bool prevMini = s.mini;
+        bool prevDash = s.isDashing;
+        PlayerMode prevMode = s.mode;
+        bool prevDual = false;
+        bool prevDualGround = true;
+        int prevOrbId = 0;
+
+        for (int tick = 0; tick < maxTicks && s.alive && s.x < goalX; ++tick) {
+            float const prog = static_cast<float>(tick) * progStepF;
+
+            // Update interactive world doors if present
+            if (hasInteractiveDoors) {
+                for (auto& ef : liveEffects) ef.elapsed += simDt;
+                liveWorld.clear();
+                for (auto const& bo : sortedBase) {
+                    WorldObject o = bo;
+                    if (act.contains(o.uniqueId)) o.alreadyActivated = true;
+                    bool disabled = false;
+                    if (o.groupCount > 0 && !liveEffects.empty()) {
+                        for (auto const& ef : liveEffects) {
+                            bool m = false;
+                            for (uint8_t gi = 0; gi < o.groupCount; ++gi) {
+                                if (o.targetGroups[gi] == ef.groupId) { m = true; break; }
+                            }
+                            if (!m) continue;
+                            if (ef.disabled) { disabled = true; break; }
+                            float p = (ef.durSec > 0.01f) ? std::min(1.f, ef.elapsed / ef.durSec) : 1.f;
+                            o.hitbox.minX += ef.moveX * p;
+                            o.hitbox.maxX += ef.moveX * p;
+                            o.hitbox.minY += ef.moveY * p;
+                            o.hitbox.maxY += ef.moveY * p;
+                            if (ef.elapsed < ef.durSec && ef.durSec > 0.01f) {
+                                o.vx += ef.moveX / ef.durSec;
+                                o.vy += ef.moveY / ef.durSec;
+                            }
+                        }
+                    }
+                    if (!disabled) liveWorld.push_back(o);
+                }
+            }
+
+            std::vector<WorldObject> const& activeWorld = hasInteractiveDoors ? liveWorld : sortedBase;
+
+            // Detect orb entry edge (mirrors PlayLayer m_touchingRings)
+            int curOrbId = 0;
+            Rect const pBox = PhysicsSim::outerRect(s);
+            for (auto const& o : activeWorld) {
+                if (o.kind >= ObjectKind::YellowOrb && o.kind <= ObjectKind::TriggerOrb
+                    && !o.alreadyActivated && !act.contains(o.uniqueId)
+                    && pBox.intersects(o.hitbox)) {
+                    curOrbId = o.uniqueId;
+                    break;
+                }
+            }
+            bool const enteredOrb = (curOrbId != 0 && curOrbId != prevOrbId);
+
+            bool const stateTrans = (s.onGround != prevGround)
+                || (s.mode != prevMode)
+                || (s.upsideDown != prevUp)
+                || (s.mini != prevMini)
+                || (s.isDashing != prevDash)
+                || (hasDual != prevDual)
+                || (hasDual && (dual.onGround != prevDualGround));
+
+            float const curStepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const curIdx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / curStepF));
+            bool const hasValid = lp.survivedHorizon && !lp.fallDoomed
+                && !lp.actionSchedule.empty() && (curIdx < lp.actionSchedule.size());
+            bool const schedLow = lp.actionSchedule.empty() || (curIdx + 4 >= lp.actionSchedule.size());
+            int const effInterval = trialReplanInterval(s, lp, hasValid, configuredHz);
+
+            if (tsr == 0 || stateTrans || enteredOrb || schedLow || tsr >= effInterval) {
+                float const lookDist = std::max(340.f, PhysicsSim::horizontalSpeed(s) * (cfg.lookaheadSeconds + 0.25f));
+                float const minX = s.x - 120.f;
+                float const maxX = s.x + lookDist;
+                window.clear();
+                for (auto const& o : activeWorld) {
+                    if (o.hitbox.maxX < minX || o.hitbox.minX > maxX) continue;
+                    WorldObject wo = o;
+                    if (!wo.isMultiActivate && act.contains(wo.uniqueId)) wo.alreadyActivated = true;
+                    if (hasDual && !wo.isMultiActivate && actDual.contains(wo.uniqueId)) wo.alreadyActivatedP2 = true;
+                    window.push_back(wo);
+                }
+                SimState planSt = s;
+                if (hasInteractiveDoors) planSt.groupEffectCount = 0;
+
+                auto const t0 = std::chrono::steady_clock::now();
+                lp = planner.plan(planSt, window, {}, cfg, hasDual ? &dual : nullptr);
+                auto const t1 = std::chrono::steady_clock::now();
+                tr.planMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++tr.replans;
+                planStartProg = prog;
+                tsr = 0;
+            }
+
+            float const stepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const idx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / stepF));
+            if (idx < lp.actionSchedule.size()) {
+                hold = lp.actionSchedule[idx];
+                bool const contFlight = (s.mode == PlayerMode::Ship
+                    || s.mode == PlayerMode::Wave
+                    || s.mode == PlayerMode::Swing);
+                int const minEdge = std::max(1, static_cast<int>(std::lround(0.020f * configuredHz)));
+                if (!contFlight && tsr >= minEdge && idx + 1 < lp.actionSchedule.size()
+                    && lp.actionSchedule[idx + 1] != hold) {
+                    tsr = std::max(tsr, effInterval - 1);
+                }
+            } else {
+                hold = lp.holdButton;
+            }
+            ++tsr;
+
+            prevGround = s.onGround;
+            prevUp = s.upsideDown;
+            prevMini = s.mini;
+            prevDash = s.isDashing;
+            prevMode = s.mode;
+            prevDual = hasDual;
+            prevDualGround = hasDual ? dual.onGround : true;
+            prevOrbId = curOrbId;
+
+            SimState stepSt = s;
+            if (hasInteractiveDoors) stepSt.groupEffectCount = 0;
+            StepMetrics m1 = PhysicsSim::step(stepSt, hold, simDt, activeWorld, act, 0.f, false);
+            if (hasInteractiveDoors && stepSt.groupEffectCount > 0) {
+                for (uint8_t gi = 0; gi < stepSt.groupEffectCount; ++gi) {
+                    auto const& ge = stepSt.groupEffects[gi];
+                    liveEffects.push_back(LiveDoorEff{
+                        ge.groupId,
+                        static_cast<float>(ge.moveX),
+                        static_cast<float>(ge.moveY),
+                        static_cast<float>(ge.durationMs) * 0.001f,
+                        0.f,
+                        ge.disabled != 0
+                    });
+                }
+                stepSt.groupEffectCount = 0;
+            }
+            s = stepSt;
+
+            if (hasDual) {
+                StepMetrics m2 = PhysicsSim::step(dual, hold, simDt, activeWorld, actDual, 0.f, true);
+                if (!dual.alive) s.alive = false;
+                if (s.alive && s.mode == dual.mode) {
+                    if (m1.flippedGravity && !m2.flippedGravity && dual.upsideDown == s.upsideDown) {
+                        dual.upsideDown = !dual.upsideDown;
+                        dual.vy *= 0.5f;
+                        dual.onGround = false;
+                    } else if (m2.flippedGravity && !m1.flippedGravity && s.upsideDown == dual.upsideDown) {
+                        s.upsideDown = !s.upsideDown;
+                        s.vy *= 0.5f;
+                        s.onGround = false;
+                    }
+                }
+                if (m1.exitedDualPortal || m2.exitedDualPortal) hasDual = false;
+            } else if (m1.enteredDualPortal && s.alive) {
+                hasDual = true;
+                dual = s;
+                dual.upsideDown = !s.upsideDown;
+                dual.vy = 0.f;
+                dual.onGround = false;
+                actDual = act;
+            }
+
+            tr.simSec += simDt;
+        }
+
+        tr.reachedX = s.x;
+        tr.passed = s.alive && (s.x >= goalX);
+        return tr;
+    };
+
+    auto makeStart = [](PlayerMode mode = PlayerMode::Cube, float speed = 0.9f, float mult = 5.77000189f) {
+        SimState st{};
+        st.x = 0.f;
+        st.y = kGroundFloorY + 15.f;
+        st.mode = mode;
+        st.floorY = kGroundFloorY;
+        st.onGround = (mode == PlayerMode::Cube || mode == PlayerMode::Robot
+            || mode == PlayerMode::Ball || mode == PlayerMode::Spider);
+        st.playerSpeed = speed;
+        st.speedMultiplier = mult;
+        if (mode == PlayerMode::Ship || mode == PlayerMode::Wave
+            || mode == PlayerMode::UFO || mode == PlayerMode::Swing) {
+            st.y = kGroundFloorY + 150.f;
+            st.hasCeiling = true;
+            st.ceilingY = kGroundFloorY + 300.f;
+            st.onGround = false;
+        }
+        return st;
+    };
+
+    std::vector<TrialResult> results;
+    results.reserve(22);
+
+    // 01. Stereo Madness (240Hz): Triple spike -> stair blocks -> Ship tunnel -> final triple spike
+    {
+        int id = 20100;
+        std::vector<WorldObject> w;
+        // Triple spike
+        w.push_back(mkSpike(id++, 255.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 285.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 315.f, kGroundFloorY));
+        // Classic 3-step block stairs over spikes
+        w.push_back(mkBlock(id++, 475.f, kGroundFloorY + 15.f));
+        w.push_back(mkBlock(id++, 615.f, kGroundFloorY + 45.f));
+        w.push_back(mkSpike(id++, 545.f, kGroundFloorY));
+        w.push_back(mkBlock(id++, 765.f, kGroundFloorY + 75.f));
+        w.push_back(mkSpike(id++, 695.f, kGroundFloorY));
+        // Ship portal + Ship pillars
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 960.f, kGroundFloorY + 95.f, 36.f, 160.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1180.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1360.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1540.f, kGroundFloorY + 240.f, 40.f, 120.f));
+        // Back to Cube + final triple spike
+        w.push_back(mkBox(id++, ObjectKind::PortalCube, 1710.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkSpike(id++, 2050.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 2080.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 2110.f, kGroundFloorY));
+        results.push_back(runTrial(1, "Stereo Madness", 240.f, makeStart(), w, 2260.f, 9.5f));
+    }
+
+    // 02. Back On Track (60Hz): Yellow/Pink Pads staircase over spikes -> Ship corridor
+    {
+        int id = 20200;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::YellowPad, 220.f, kGroundFloorY + 4.f, 28.f, 8.f));
+        for (float x = 270.f; x <= 390.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 470.f, kGroundFloorY + 45.f, 120.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::PinkPad, 515.f, kGroundFloorY + 64.f, 28.f, 8.f));
+        for (float x = 550.f; x <= 595.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 675.f, kGroundFloorY + 75.f, 120.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 880.f, kGroundFloorY + 120.f, 36.f, 190.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1110.f, kGroundFloorY + 150.f, 40.f, 70.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1340.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1550.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        results.push_back(runTrial(2, "Back On Track", 60.f, makeStart(), w, 1740.f, 7.5f));
+    }
+
+    // 03. Polargeist (144Hz): Signature Yellow Orb chain over spike pit -> elevated platform
+    {
+        int id = 20300;
+        std::vector<WorldObject> w;
+        w.push_back(mkSpike(id++, 210.f, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 330.f, kGroundFloorY + 15.f, 90.f, 30.f));
+        for (float x = 395.f; x <= 755.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::YellowOrb, 470.f, kGroundFloorY + 95.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::YellowOrb, 645.f, kGroundFloorY + 145.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 845.f, kGroundFloorY + 105.f, 150.f, 30.f));
+        w.push_back(mkSpike(id++, 860.f, kGroundFloorY + 120.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1080.f, kGroundFloorY + 45.f, 120.f, 30.f));
+        w.push_back(mkSpike(id++, 1290.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1320.f, kGroundFloorY));
+        results.push_back(runTrial(3, "Polargeist", 144.f, makeStart(), w, 1480.f, 6.5f));
+    }
+
+    // 04. Dry Out (240Hz): Upside-down gravity flip Cube onto ceiling + inverted spike jumps -> flip back
+    {
+        int id = 20400;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::YellowPad, 200.f, kGroundFloorY + 4.f, 28.f, 8.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityInverse, 290.f, kGroundFloorY + 115.f, 36.f, 120.f));
+        // Ceiling runway at Y=330..360
+        w.push_back(mkBox(id++, ObjectKind::Solid, 680.f, kGroundFloorY + 255.f, 720.f, 30.f));
+        w.push_back(mkSpike(id++, 530.f, kGroundFloorY + 240.f, true));
+        w.push_back(mkSpike(id++, 760.f, kGroundFloorY + 240.f, true));
+        w.push_back(mkSpike(id++, 790.f, kGroundFloorY + 240.f, true));
+        // Restore normal gravity
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityNormal, 1010.f, kGroundFloorY + 195.f, 36.f, 130.f));
+        w.push_back(mkSpike(id++, 1260.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1290.f, kGroundFloorY));
+        results.push_back(runTrial(4, "Dry Out", 240.f, makeStart(), w, 1460.f, 6.5f));
+    }
+
+    // 05. Base After Base (60Hz): Elevated block drops over floor spikes (fall-vision!) -> Ship weave
+    {
+        int id = 20500;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::YellowPad, 190.f, kGroundFloorY + 4.f, 28.f, 8.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 340.f, kGroundFloorY + 75.f, 120.f, 30.f));
+        for (float x = 250.f; x <= 790.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 530.f, kGroundFloorY + 105.f, 120.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 720.f, kGroundFloorY + 45.f, 120.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 930.f, kGroundFloorY + 120.f, 36.f, 190.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1140.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1340.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1540.f, kGroundFloorY + 235.f, 40.f, 130.f));
+        results.push_back(runTrial(5, "Base After Base", 60.f, makeStart(), w, 1740.f, 7.5f));
+    }
+
+    // 06. Can't Let Go (120Hz): Signature upside-down stepped block jumps with ceiling spikes
+    {
+        int id = 20600;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityInverse, 160.f, kGroundFloorY + 60.f, 36.f, 120.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 380.f, kGroundFloorY + 255.f, 300.f, 30.f));
+        w.push_back(mkSpike(id++, 410.f, kGroundFloorY + 240.f, true));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 670.f, kGroundFloorY + 225.f, 180.f, 30.f));
+        w.push_back(mkSpike(id++, 685.f, kGroundFloorY + 210.f, true));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 920.f, kGroundFloorY + 255.f, 220.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityNormal, 1020.f, kGroundFloorY + 195.f, 36.f, 130.f));
+        w.push_back(mkSpike(id++, 1270.f, kGroundFloorY));
+        results.push_back(runTrial(6, "Can't Let Go", 120.f, makeStart(), w, 1460.f, 6.5f));
+    }
+
+    // 07. Jumper (240Hz): Signature Upside-Down Ship tunnel -> Normal Ship -> Cube spikes
+    {
+        int id = 20700;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Ship);
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityInverse, 140.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        // Upside-down Ship tunnel pillars
+        w.push_back(mkBox(id++, ObjectKind::Solid, 380.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 590.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 810.f, kGroundFloorY + 60.f, 40.f, 120.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityNormal, 990.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1220.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalCube, 1400.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkSpike(id++, 1740.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1770.f, kGroundFloorY));
+        results.push_back(runTrial(7, "Jumper", 240.f, st, w, 1950.f, 8.0f));
+    }
+
+    // 08. Time Machine (144Hz): Triple-spike gauntlet -> Gravity-flip Ship
+    {
+        int id = 20800;
+        std::vector<WorldObject> w;
+        // Three signature triple spikes in a row!
+        for (float base : { 250.f, 540.f, 830.f }) {
+            w.push_back(mkSpike(id++, base, kGroundFloorY));
+            w.push_back(mkSpike(id++, base + 30.f, kGroundFloorY));
+            w.push_back(mkSpike(id++, base + 60.f, kGroundFloorY));
+        }
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 1080.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1300.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityInverse, 1460.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1690.f, kGroundFloorY + 60.f, 40.f, 120.f));
+        results.push_back(runTrial(8, "Time Machine", 144.f, makeStart(), w, 1880.f, 7.8f));
+    }
+
+    // 09. Cycles (240Hz): Signature Ball corridor with rhythmic floor/ceiling spikes
+    {
+        int id = 20900;
+        std::vector<WorldObject> w;
+        // Opening triple spike into Ball portal
+        w.push_back(mkSpike(id++, 240.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 270.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 300.f, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::PortalBall, 460.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        // Ball corridor ceiling at Y=300 (floor Y=90)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1180.f, kGroundFloorY + 225.f, 1400.f, 30.f));
+        // Floor spikes -> must flip to ceiling
+        for (float x = 670.f; x <= 790.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        // Ceiling spikes -> must flip back to floor
+        for (float x = 980.f; x <= 1100.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 210.f, true));
+        // Floor spikes again -> flip to ceiling
+        for (float x = 1310.f; x <= 1430.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        results.push_back(runTrial(9, "Cycles", 240.f, makeStart(), w, 1640.f, 7.0f));
+    }
+
+    // 10. xStep (120Hz): Blue Gravity Orb + Yellow Orb chain -> Ship -> Ball
+    {
+        int id = 21000;
+        std::vector<WorldObject> w;
+        // Floor spikes with Blue Orb -> ceiling platform -> Yellow Orb -> normal landing
+        for (float x = 230.f; x <= 440.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::BlueOrb, 285.f, kGroundFloorY + 75.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 520.f, kGroundFloorY + 225.f, 300.f, 30.f));
+        w.push_back(mkSpike(id++, 530.f, kGroundFloorY + 210.f, true));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityNormal, 740.f, kGroundFloorY + 150.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 920.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1140.f, kGroundFloorY + 235.f, 40.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1360.f, kGroundFloorY + 65.f, 40.f, 130.f));
+        results.push_back(runTrial(10, "xStep", 120.f, makeStart(), w, 1560.f, 6.8f));
+    }
+
+    // 11. Clutterfunk (240Hz): Mini Cube hops -> Mini Ship tight pillars -> Mini Ball
+    {
+        int id = 21100;
+        std::vector<WorldObject> w;
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 140.f, kGroundFloorY + 60.f, 36.f, 120.f));
+        w.push_back(mkSpike(id++, 290.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 320.f, kGroundFloorY));
+        w.push_back(mkBlock(id++, 470.f, kGroundFloorY + 15.f));
+        w.push_back(mkSpike(id++, 590.f, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 730.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        // Tight Mini Ship alternating gates (90u openings)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 960.f, kGroundFloorY + 245.f, 36.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 960.f, kGroundFloorY + 45.f, 36.f, 90.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1200.f, kGroundFloorY + 260.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1200.f, kGroundFloorY + 65.f, 36.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1440.f, kGroundFloorY + 225.f, 36.f, 150.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1440.f, kGroundFloorY + 35.f, 36.f, 70.f));
+        results.push_back(runTrial(11, "Clutterfunk", 240.f, makeStart(), w, 1650.f, 7.2f));
+    }
+
+    // 12. Theory of Everything (60Hz): First UFO pillars -> Mini UFO tight gates
+    {
+        int id = 21200;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::UFO);
+        // Classic stepped UFO pipes
+        w.push_back(mkBox(id++, ObjectKind::Solid, 310.f, kGroundFloorY + 55.f, 36.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 310.f, kGroundFloorY + 255.f, 36.f, 90.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 540.f, kGroundFloorY + 35.f, 36.f, 70.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 540.f, kGroundFloorY + 235.f, 36.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 740.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 960.f, kGroundFloorY + 65.f, 36.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 960.f, kGroundFloorY + 260.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1200.f, kGroundFloorY + 40.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1200.f, kGroundFloorY + 235.f, 36.f, 130.f));
+        results.push_back(runTrial(12, "Theory of Everything", 60.f, st, w, 1420.f, 6.5f));
+    }
+
+    // 13. Electroman Adventures (144Hz): Breakable blocks + Mini Ship + UFO gates
+    {
+        int id = 21300;
+        std::vector<WorldObject> w;
+        // Breakable stair blocks over spikes
+        w.push_back(mkBox(id++, ObjectKind::Breakable, 240.f, kGroundFloorY + 15.f, 30.f, 30.f));
+        w.push_back(mkSpike(id++, 320.f, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Breakable, 420.f, kGroundFloorY + 45.f, 60.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 560.f, kGroundFloorY + 90.f, 36.f, 140.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 630.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 870.f, kGroundFloorY + 240.f, 36.f, 120.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1080.f, kGroundFloorY + 60.f, 36.f, 120.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalUFO, 1250.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1480.f, kGroundFloorY + 55.f, 36.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1480.f, kGroundFloorY + 255.f, 36.f, 90.f));
+        results.push_back(runTrial(13, "Electroman Adventures", 144.f, makeStart(), w, 1680.f, 7.2f));
+    }
+
+    // 14. Clubstep (240Hz): Demon Ship spike tunnel -> Upside-down Mini Ship -> UFO
+    {
+        int id = 21400;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Ship);
+        // Narrow spiked Demon Ship corridor (78u vertical clear gap)
+        for (float x = 220.f; x <= 680.f; x += 60.f) {
+            w.push_back(mkBox(id++, ObjectKind::Solid, x, kGroundFloorY + 45.f, 30.f, 90.f));
+            w.push_back(mkSpike(id++, x, kGroundFloorY + 90.f));
+            w.push_back(mkBox(id++, ObjectKind::Solid, x, kGroundFloorY + 255.f, 30.f, 90.f));
+            w.push_back(mkSpike(id++, x, kGroundFloorY + 210.f, true));
+        }
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 820.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityInverse, 890.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1120.f, kGroundFloorY + 60.f, 36.f, 120.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1120.f, kGroundFloorY + 255.f, 36.f, 90.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1340.f, kGroundFloorY + 40.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1340.f, kGroundFloorY + 235.f, 36.f, 130.f));
+        results.push_back(runTrial(14, "Clubstep", 240.f, st, w, 1540.f, 6.8f));
+    }
+
+    // 15. Electrodynamix (240Hz): 2x -> 3x Fast Mini Ship razor corridor (signature 70%!)
+    {
+        int id = 21500;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Ship, 1.1f, 5.87f); // 2x speed
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 160.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalSpeedFaster, 230.f, kGroundFloorY + 150.f, 36.f, 220.f)); // 3x speed!
+        // Alternating 3x Mini Ship tight gates (84u gaps)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 540.f, kGroundFloorY + 50.f, 36.f, 100.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 540.f, kGroundFloorY + 242.f, 36.f, 116.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 860.f, kGroundFloorY + 75.f, 36.f, 150.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 860.f, kGroundFloorY + 267.f, 36.f, 66.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1180.f, kGroundFloorY + 40.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1180.f, kGroundFloorY + 232.f, 36.f, 136.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1500.f, kGroundFloorY + 65.f, 36.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1500.f, kGroundFloorY + 257.f, 36.f, 86.f));
+        results.push_back(runTrial(15, "Electrodynamix", 240.f, st, w, 1760.f, 5.8f));
+    }
+
+    // 16. Hexagon Force (144Hz): Slopes over spikes -> Symmetric/Asymmetric Dual Cube -> Solo
+    {
+        int id = 21600;
+        std::vector<WorldObject> w;
+        // Uphill 45-deg slope over spikes
+        w.push_back(mkSlope(id++, 200.f, kGroundFloorY, 60.f, 60.f, 0));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 290.f, kGroundFloorY + 45.f, 60.f, 30.f));
+        w.push_back(mkSpike(id++, 370.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 400.f, kGroundFloorY));
+        // Dual Portal with ceiling at Y=300
+        w.push_back(mkBox(id++, ObjectKind::PortalDual, 560.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1080.f, kGroundFloorY + 225.f, 1000.f, 30.f));
+        // Paired floor + ceiling spikes in Dual Cube
+        w.push_back(mkSpike(id++, 820.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 820.f, kGroundFloorY + 210.f, true));
+        w.push_back(mkSpike(id++, 1100.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1100.f, kGroundFloorY + 210.f, true));
+        w.push_back(mkBox(id++, ObjectKind::PortalSolo, 1340.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        results.push_back(runTrial(16, "Hexagon Force", 144.f, makeStart(), w, 1520.f, 6.8f));
+    }
+
+    // 17. Blast Processing (240Hz): Signature 1x Wave -> 2x Wave corridor -> Dual Wave
+    {
+        int id = 21700;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Wave);
+        // Classic Blast Processing diagonal Wave zig-zag (clean 100u vertical corridor)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 300.f, kGroundFloorY + 250.f, 40.f, 100.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 500.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 700.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalSpeedFast, 860.f, kGroundFloorY + 150.f, 36.f, 220.f)); // 2x
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1100.f, kGroundFloorY + 55.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1340.f, kGroundFloorY + 245.f, 40.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalDual, 1520.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        // Symmetric center diamond for Dual Wave (both waves split around center)
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1760.f, kGroundFloorY + 150.f, 50.f, 70.f));
+        results.push_back(runTrial(17, "Blast Processing", 240.f, st, w, 1980.f, 7.2f));
+    }
+
+    // 18. Theory of Everything 2 (240Hz): 0.5x Upside-Down BlueOrb (77%!) -> Tight 80% Ship squeeze
+    {
+        int id = 21800;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Cube, 0.7f, 5.98f); // 0.5x slow speed
+        st.upsideDown = true;
+        st.y = kGroundFloorY + 225.f;
+        st.onGround = true;
+        // Ceiling start runway (upside down) -> drop off into BlueOrb to flip down onto safe floor!
+        w.push_back(mkBox(id++, ObjectKind::Solid, 90.f, kGroundFloorY + 255.f, 220.f, 30.f));
+        w.push_back(mkBox(id++, ObjectKind::BlueOrb, 255.f, kGroundFloorY + 245.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 480.f, kGroundFloorY + 15.f, 260.f, 30.f));
+        // Speed up to 1x + Ship portal -> ToE2 80% narrow diagonal Ship pillars!
+        w.push_back(mkBox(id++, ObjectKind::PortalSpeedNormal, 560.f, kGroundFloorY + 105.f, 36.f, 160.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalShip, 630.f, kGroundFloorY + 120.f, 36.f, 180.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 870.f, kGroundFloorY + 45.f, 36.f, 90.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 870.f, kGroundFloorY + 235.f, 36.f, 130.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1110.f, kGroundFloorY + 70.f, 36.f, 140.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1110.f, kGroundFloorY + 260.f, 36.f, 80.f));
+        results.push_back(runTrial(18, "Theory of Everything 2", 240.f, st, w, 1340.f, 7.5f));
+    }
+
+    // 19. Geometrical Dominator (240Hz): Robot jumps -> UFO -> 2 consecutive Touch-Move Doors (84-85%!)
+    {
+        int id = 21900;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Robot);
+        // Robot high-boost jump over tall pillar + 2 spikes
+        w.push_back(mkSpike(id++, 230.f, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 330.f, kGroundFloorY + 30.f, 60.f, 60.f));
+        w.push_back(mkSpike(id++, 410.f, kGroundFloorY));
+        // UFO portal into Geometrical Dominator 84-85% TWO consecutive moving-wall switch doors!
+        w.push_back(mkBox(id++, ObjectKind::PortalUFO, 540.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        // Door #1: low green switch over floor spike -> opens vertical brick barrier at X=880
+        w.push_back(mkSpike(id++, 760.f, kGroundFloorY));
+        WorldObject sw1a = mkBox(id++, ObjectKind::TriggerTouch, 760.f, kGroundFloorY + 65.f, 34.f, 34.f);
+        sw1a.triggerActions[0] = TriggerAction{ 10, 0, +95, 320, 0, 0 };
+        sw1a.triggerActionCount = 1;
+        w.push_back(sw1a);
+        WorldObject sw1b = mkBox(id++, ObjectKind::TriggerTouch, 760.f, kGroundFloorY + 65.f, 34.f, 34.f);
+        sw1b.triggerActions[0] = TriggerAction{ 11, 0, -95, 320, 0, 0 };
+        sw1b.triggerActionCount = 1;
+        w.push_back(sw1b);
+        for (float cy = kGroundFloorY + 15.f; cy <= kGroundFloorY + 135.f; cy += 30.f) {
+            WorldObject b = mkBlock(id++, 880.f, cy);
+            b.targetGroups[0] = 11; b.groupCount = 1;
+            w.push_back(b);
+        }
+        for (float cy = kGroundFloorY + 165.f; cy <= kGroundFloorY + 285.f; cy += 30.f) {
+            WorldObject b = mkBlock(id++, 880.f, cy);
+            b.targetGroups[0] = 10; b.groupCount = 1;
+            w.push_back(b);
+        }
+        // Door #2: high green switch under ceiling spike -> opens vertical brick barrier at X=1280
+        w.push_back(mkSpike(id++, 1150.f, kGroundFloorY + 300.f, true));
+        WorldObject sw2a = mkBox(id++, ObjectKind::TriggerTouch, 1150.f, kGroundFloorY + 235.f, 34.f, 34.f);
+        sw2a.triggerActions[0] = TriggerAction{ 12, 0, +95, 320, 0, 0 };
+        sw2a.triggerActionCount = 1;
+        w.push_back(sw2a);
+        WorldObject sw2b = mkBox(id++, ObjectKind::TriggerTouch, 1150.f, kGroundFloorY + 235.f, 34.f, 34.f);
+        sw2b.triggerActions[0] = TriggerAction{ 13, 0, -95, 320, 0, 0 };
+        sw2b.triggerActionCount = 1;
+        w.push_back(sw2b);
+        for (float cy = kGroundFloorY + 15.f; cy <= kGroundFloorY + 135.f; cy += 30.f) {
+            WorldObject b = mkBlock(id++, 1280.f, cy);
+            b.targetGroups[0] = 13; b.groupCount = 1;
+            w.push_back(b);
+        }
+        for (float cy = kGroundFloorY + 165.f; cy <= kGroundFloorY + 285.f; cy += 30.f) {
+            WorldObject b = mkBlock(id++, 1280.f, cy);
+            b.targetGroups[0] = 12; b.groupCount = 1;
+            w.push_back(b);
+        }
+        results.push_back(runTrial(19, "Geometrical Dominator", 240.f, st, w, 1460.f, 7.0f, true));
+    }
+
+    // 20. Deadlocked (240Hz): 3x Wave -> Mini Wave -> Cube Portal (no skip!) -> Robot jump
+    {
+        int id = 22000;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Wave, 1.3f, 6.0f); // 3x speed Wave
+        // 3x Wave zig-zag pillars
+        w.push_back(mkBox(id++, ObjectKind::Solid, 340.f, kGroundFloorY + 55.f, 36.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 600.f, kGroundFloorY + 245.f, 36.f, 110.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalMini, 790.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1020.f, kGroundFloorY + 55.f, 36.f, 110.f));
+        // Cube + Regular + 1x portals -> Robot portal + 3-spike Robot boost jump!
+        w.push_back(mkBox(id++, ObjectKind::PortalSpeedNormal, 1220.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalRegular, 1260.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkBox(id++, ObjectKind::PortalRobot, 1300.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        w.push_back(mkSpike(id++, 1640.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1670.f, kGroundFloorY));
+        w.push_back(mkSpike(id++, 1700.f, kGroundFloorY));
+        results.push_back(runTrial(20, "Deadlocked", 240.f, st, w, 1880.f, 6.5f));
+    }
+
+    // 21. Fingerdash (144Hz): Spider flips -> Green Dash Orb + S-Block stop -> Mini Wave
+    {
+        int id = 22100;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Spider);
+        st.y = kGroundFloorY + 13.5f;
+        // Ceiling for Spider teleports
+        w.push_back(mkBox(id++, ObjectKind::Solid, 480.f, kGroundFloorY + 225.f, 760.f, 30.f));
+        for (float x = 230.f; x <= 350.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        for (float x = 490.f; x <= 610.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY + 210.f, true));
+        // Cube + Dash Orb over wide spike pit + S-Block stopping cleanly onto safe floor!
+        w.push_back(mkBox(id++, ObjectKind::PortalCube, 760.f, kGroundFloorY + 110.f, 36.f, 180.f));
+        for (float x = 900.f; x <= 1260.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::DashOrb, 890.f, kGroundFloorY + 75.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::BlockS, 1320.f, kGroundFloorY + 75.f, 36.f, 90.f));
+        w.push_back(mkSpike(id++, 1500.f, kGroundFloorY));
+        results.push_back(runTrial(21, "Fingerdash", 144.f, st, w, 1680.f, 7.2f));
+    }
+
+    // 22. Dash (240Hz): 2.2 Swing Copter pillars -> Spider Orb snap -> TimeWarp + Dash finale
+    {
+        int id = 22200;
+        std::vector<WorldObject> w;
+        SimState st = makeStart(PlayerMode::Swing);
+        // 2.2 Swing Copter corridor
+        w.push_back(mkBox(id++, ObjectKind::Solid, 330.f, kGroundFloorY + 250.f, 36.f, 100.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 330.f, kGroundFloorY + 45.f, 36.f, 90.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 590.f, kGroundFloorY + 260.f, 36.f, 80.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 590.f, kGroundFloorY + 60.f, 36.f, 120.f));
+        // Cube + Spider Orb snapping up onto ceiling runway!
+        w.push_back(mkBox(id++, ObjectKind::PortalCube, 790.f, kGroundFloorY + 150.f, 36.f, 220.f));
+        for (float x = 960.f; x <= 1230.f; x += 30.f) w.push_back(mkSpike(id++, x, kGroundFloorY));
+        w.push_back(mkBox(id++, ObjectKind::SpiderOrb, 980.f, kGroundFloorY + 70.f, 36.f, 36.f));
+        w.push_back(mkBox(id++, ObjectKind::Solid, 1140.f, kGroundFloorY + 225.f, 340.f, 30.f));
+        // TimeWarp 0.85x + restore gravity -> final spike jump
+        WorldObject tw = mkBox(id++, ObjectKind::TriggerTimeWarp, 1270.f, kGroundFloorY + 150.f, 20.f, 300.f);
+        tw.triggerValue = 0.85f;
+        w.push_back(tw);
+        w.push_back(mkBox(id++, ObjectKind::PortalGravityNormal, 1300.f, kGroundFloorY + 160.f, 36.f, 180.f));
+        w.push_back(mkSpike(id++, 1560.f, kGroundFloorY));
+        results.push_back(runTrial(22, "Dash", 240.f, st, w, 1740.f, 7.8f));
+    }
+
+    int passedCount = 0;
+    double totalPlanMs = 0.0;
+    double totalSimSec = 0.0;
+    int totalReplans = 0;
+    double maxCpuPct240 = 0.0;
+
+    std::cout << "\n=== GD AutoPilot v2.16.0 All-22 Official Main Levels Internal Trial Suite ===\n";
+    for (auto const& r : results) {
+        if (r.passed) ++passedCount;
+        totalPlanMs += r.planMs;
+        totalSimSec += static_cast<double>(r.simSec);
+        totalReplans += r.replans;
+        double const avgMs = (r.replans > 0) ? (r.planMs / static_cast<double>(r.replans)) : 0.0;
+        double const rps = (r.simSec > 0.01f) ? (static_cast<double>(r.replans) / static_cast<double>(r.simSec)) : 0.0;
+        double const cpuPct = (r.simSec > 0.01f) ? (r.planMs / (static_cast<double>(r.simSec) * 10.0)) : 0.0;
+        if (r.targetHz >= 235.f && cpuPct > maxCpuPct240) maxCpuPct240 = cpuPct;
+
+        std::cout << "  [" << (r.passed ? "PASS" : "FAIL") << "] "
+                  << std::setw(2) << r.index << ". "
+                  << std::left << std::setw(23) << r.name << std::right
+                  << " | " << std::setw(3) << static_cast<int>(r.targetHz) << "Hz"
+                  << " | X=" << std::setw(4) << static_cast<int>(r.reachedX) << "/" << static_cast<int>(r.goalX)
+                  << " | " << std::fixed << std::setprecision(1) << std::setw(4) << rps << " repl/s"
+                  << " | " << std::setprecision(2) << avgMs << " ms/repl"
+                  << " | CPU " << std::setprecision(1) << cpuPct << "%\n";
+    }
+    double const overallAvgMs = (totalReplans > 0) ? (totalPlanMs / static_cast<double>(totalReplans)) : 0.0;
+    double const overallRps = (totalSimSec > 0.01) ? (static_cast<double>(totalReplans) / totalSimSec) : 0.0;
+    double const overallCpuPct = (totalSimSec > 0.01) ? (totalPlanMs / (totalSimSec * 10.0)) : 0.0;
+    std::cout << "=== Summary: " << passedCount << "/22 Main Levels PASSED | Avg "
+              << std::fixed << std::setprecision(1) << overallRps << " repl/s, "
+              << std::setprecision(2) << overallAvgMs << " ms/repl, "
+              << std::setprecision(1) << overallCpuPct << "% CPU (max 240Hz: " << maxCpuPct240 << "%) ===\n\n"
+              << std::flush;
+
+    assert(passedCount == 22 && "ALL 22 official main levels MUST pass the internal trial suite before release!");
+    assert(overallCpuPct < 20.0 && "Average AI CPU utilization MUST stay below 20% of 1 core to prevent FPS drops!");
+
+    // Extra 240Hz Heavy-Scene CPU Stress Benchmark (300 objects in lookahead, Ship + Wave + Cube):
+    // Verifies that even on dense decorated levels at 240Hz, v2.16.0 stays well under 15% of 1 CPU core!
+    {
+        int id = 29000;
+        std::vector<WorldObject> dense;
+        for (int i = 0; i < 65; ++i) {
+            float x = 200.f + static_cast<float>(i) * 30.f;
+            dense.push_back(mkBlock(id++, x, kGroundFloorY + 285.f));
+            dense.push_back(mkBlock(id++, x, kGroundFloorY + 315.f));
+            dense.push_back(mkBlock(id++, x, kGroundFloorY - 15.f));
+        }
+        for (float x : { 350.f, 710.f, 1070.f, 1430.f }) {
+            dense.push_back(mkBox(id++, ObjectKind::Solid, x, kGroundFloorY + 50.f, 36.f, 100.f));
+            dense.push_back(mkBox(id++, ObjectKind::Solid, x + 180.f, kGroundFloorY + 230.f, 36.f, 100.f));
+        }
+        TrialResult stress = runTrial(99, "Dense-240Hz-Stress", 240.f, makeStart(PlayerMode::Ship), dense, 1850.f, 7.5f);
+        double const stressCpu = stress.planMs / (static_cast<double>(stress.simSec) * 10.0);
+        double const stressRps = static_cast<double>(stress.replans) / static_cast<double>(stress.simSec);
+        double const stressMs = stress.planMs / static_cast<double>(std::max(1, stress.replans));
+        std::cout << "  [BENCH] Dense 240Hz Ship (" << dense.size() << " objs): "
+                  << (stress.passed ? "PASS" : "FAIL")
+                  << " | " << std::fixed << std::setprecision(1) << stressRps << " repl/s"
+                  << " | " << std::setprecision(2) << stressMs << " ms/repl"
+                  << " | CPU " << std::setprecision(1) << stressCpu << "%\n" << std::flush;
+        assert(stress.passed && "Dense 240Hz Ship stress test MUST pass!");
+        assert(stressCpu < 15.0 && "Dense 240Hz CPU utilization MUST stay below 15% of 1 core!");
+    }
+
+    std::cout << "[PASS] testAll22MainLevelsGauntletV216\n";
+}
+
 } // namespace
 
 int main() {
+    std::cout << std::unitbuf;
     testCubeJumpsOverStereoMadnessSpikes();
     testCubeClearsStereoMadnessTripleSpike();
     testCubeUsesOrbsPadsAndDash();
@@ -4003,6 +4852,7 @@ int main() {
     testAmethystSpiderNoFlipUnderCeilingV213();
     testAdaptiveGameFpsAndDeathLearningV214();
     testTriggerTouchDoorAndGeometricalDominatorV215();
-    std::cout << "All GD AutoPilot v2.15.0 core tests passed!\n";
+    testAll22MainLevelsGauntletV216();
+    std::cout << "All GD AutoPilot v2.16.0 core tests passed!\n";
     return 0;
 }

@@ -8,7 +8,7 @@
 	},
 	"id": "autopilot.gd-autopilot",
 	"name": "GD AutoPilot",
-	"version": "v2.15.0",
+	"version": "v2.16.0",
 	"developer": "AutoPilot",
 	"description": "Hybrid autonomous Geometry Dash level solver: real-time lookahead AI + Practice Mode checkpoint backtrack solver + macro replay with Safe Mode.",
 	"tags": [
@@ -100,14 +100,14 @@
 		},
 		"match-game-fps": {
 			"type": "bool",
-			"name": "Match Game FPS / Hz",
-			"description": "Automatically adapts AI planning precision, click cadence, and solver steps to your actual in-game refresh rate / FPS instead of forcing 240Hz.",
+			"name": "Match Configured Hz / FPS",
+			"description": "Reads the target refresh rate / FPS from GD Graphics Settings (Unlock FPS or VSync monitor Hz) instead of measuring live FPS, so bot precision stays rock-solid even under load.",
 			"default": true
 		},
 		"replan-interval-ticks": {
 			"type": "int",
-			"name": "AI Replan Interval (frames)",
-			"description": "How many game frames between full lookahead replans (automatically scales to your in-game FPS).",
+			"name": "AI Replan Cadence Scale",
+			"description": "Controls how often the AI refreshes its full lookahead plan (2 = balanced low-CPU 15-40Hz adaptive cadence, 1 = extra-frequent, 4+ = ultra-low CPU). Full native-Hz inputs still execute every frame.",
 			"default": 2,
 			"min": 1,
 			"max": 12,

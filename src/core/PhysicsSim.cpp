@@ -414,10 +414,7 @@ StepMetrics PhysicsSim::step(
                     pushEffect(ActiveGroupEffect{ act.groupId, 0, 0, 0, 0.f, act.toggleActivate ? uint8_t{ 0 } : uint8_t{ 1 } });
                 }
             } else {
-                int16_t const mx = static_cast<int16_t>(std::clamp(std::lround(act.moveX), -30000L, 30000L));
-                int16_t const my = static_cast<int16_t>(std::clamp(std::lround(act.moveY), -30000L, 30000L));
-                uint16_t const dMs = static_cast<uint16_t>(std::clamp(std::lround(std::max(0.f, act.duration) * 1000.f), 0L, 60000L));
-                pushEffect(ActiveGroupEffect{ act.groupId, mx, my, dMs, 0.f, 0 });
+                pushEffect(ActiveGroupEffect{ act.groupId, act.moveX, act.moveY, act.durationMs, 0.f, 0 });
             }
         }
     };

@@ -214,9 +214,9 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
                     && (std::abs(eff->m_moveOffset.x) >= 1e-2f || std::abs(eff->m_moveOffset.y) >= 1e-2f)) {
                     TriggerAction act{};
                     act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
-                    act.moveX = eff->m_moveOffset.x;
-                    act.moveY = eff->m_moveOffset.y;
-                    act.duration = std::max(0.f, eff->m_duration);
+                    act.moveX = static_cast<int16_t>(std::clamp(std::lround(eff->m_moveOffset.x), -30000L, 30000L));
+                    act.moveY = static_cast<int16_t>(std::clamp(std::lround(eff->m_moveOffset.y), -30000L, 30000L));
+                    act.durationMs = static_cast<uint16_t>(std::clamp(std::lround(std::max(0.f, eff->m_duration) * 1000.f), 0L, 60000L));
                     for (int gi = 0; gi < obj->m_groupCount; ++gi) {
                         auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
                         if (vec.size() < 4) vec.push_back(act);
@@ -224,8 +224,8 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
                 } else if (oid == 1049 && eff->m_targetGroupID > 0) {
                     TriggerAction act{};
                     act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
-                    act.isToggle = true;
-                    act.toggleActivate = eff->m_activateGroup;
+                    act.isToggle = 1;
+                    act.toggleActivate = eff->m_activateGroup ? 1 : 0;
                     for (int gi = 0; gi < obj->m_groupCount; ++gi) {
                         auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
                         if (vec.size() < 4) vec.push_back(act);
@@ -304,18 +304,18 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
                 if (std::abs(eff->m_moveOffset.x) < 1e-2f && std::abs(eff->m_moveOffset.y) < 1e-2f) return false;
                 outActs[outCount++] = TriggerAction{
                     static_cast<int16_t>(eff->m_targetGroupID),
-                    eff->m_moveOffset.x,
-                    eff->m_moveOffset.y,
-                    std::max(0.f, eff->m_duration),
-                    false,
-                    false
+                    static_cast<int16_t>(std::clamp(std::lround(eff->m_moveOffset.x), -30000L, 30000L)),
+                    static_cast<int16_t>(std::clamp(std::lround(eff->m_moveOffset.y), -30000L, 30000L)),
+                    static_cast<uint16_t>(std::clamp(std::lround(std::max(0.f, eff->m_duration) * 1000.f), 0L, 60000L)),
+                    0,
+                    0
                 };
                 return true;
             }
             if (obj->m_objectID == 1049) {
                 outActs[outCount++] = TriggerAction{
                     static_cast<int16_t>(eff->m_targetGroupID),
-                    0.f, 0.f, 0.f, true, eff->m_activateGroup
+                    0, 0, 0, 1, static_cast<uint8_t>(eff->m_activateGroup ? 1 : 0)
                 };
                 return true;
             }
@@ -338,7 +338,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         }
         outActs[outCount++] = TriggerAction{
             static_cast<int16_t>(eff->m_targetGroupID),
-            0.f, 0.f, 0.f, true, eff->m_activateGroup
+            0, 0, 0, 1, static_cast<uint8_t>(eff->m_activateGroup ? 1 : 0)
         };
         return true;
     };

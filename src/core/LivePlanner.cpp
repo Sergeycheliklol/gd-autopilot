@@ -539,7 +539,7 @@ float LivePlanner::evaluateNode(
 
 void LivePlanner::probeBallisticFall(
     BeamNode& node,
-    std::span<WorldObject const> nearbyObjects,
+    std::span<WorldObject const> sortedObjects,
     BandInfo const& band,
     bool useSpatialSlice
 ) noexcept {
@@ -558,6 +558,13 @@ void LivePlanner::probeBallisticFall(
         ActivatedSet probeAct = startAct;
         bool passedOrb = false;
         int groundVerifySteps = 0;
+
+        // Cache zero-copy X-window across ~4..6 consecutive probe steps (eliminates ~30 binary searches
+        // and ~36 WorldObject vector copies per frontier node!).
+        std::span<WorldObject const> slice = sortedObjects;
+        bool sliceValid = false;
+        float sliceCoverLo = 0.f;
+        float sliceCoverHi = -1.f;
 
         for (int i = 0; i < kMaxProbeSteps; ++i) {
             // Stop cleanly if the ballistic arc exits the scanned lookahead X window (unknown terrain),
@@ -582,24 +589,42 @@ void LivePlanner::probeBallisticFall(
                 }
             }
 
-            // Fast local X-slice around probe position
-            std::span<WorldObject const> slice = nearbyObjects;
-            if (useSpatialSlice) {
-                float const margin = PhysicsSim::horizontalSpeed(probe) * kProbeDt + 36.f;
-                float const sMinX = probe.x - margin - band.maxObjWidth - band.maxMoveMarginX;
-                float const sMaxX = probe.x + margin + band.maxMoveMarginX;
-                auto it = std::lower_bound(
-                    m_sortedObjs.begin(), m_sortedObjs.end(),
+            if (useSpatialSlice && (!sliceValid || probe.x < sliceCoverLo || probe.x > sliceCoverHi)) {
+                float const stepTravel = PhysicsSim::horizontalSpeed(probe) * kProbeDt;
+                float const winSpan = std::max(96.f, stepTravel * 5.0f);
+                float const coverLo = probe.goingLeft ? (probe.x - winSpan) : (probe.x - 16.f);
+                float const coverHi = probe.goingLeft ? (probe.x + 16.f) : (probe.x + winSpan);
+                float const margin = stepTravel + 36.f;
+                float const sMinX = coverLo - margin - band.maxObjWidth - band.maxMoveMarginX;
+                float const sMaxX = coverHi + margin + band.maxMoveMarginX;
+                auto itBegin = std::lower_bound(
+                    sortedObjects.begin(), sortedObjects.end(),
                     sMinX,
                     [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
                 );
-                m_depthObjs.clear();
-                for (; it != m_sortedObjs.end(); ++it) {
-                    if (it->hitbox.minX > sMaxX) break;
-                    if (it->hitbox.maxX + band.maxMoveMarginX < probe.x - margin) continue;
-                    m_depthObjs.push_back(*it);
+                auto itEnd = std::upper_bound(
+                    itBegin, sortedObjects.end(),
+                    sMaxX,
+                    [](float val, WorldObject const& o) { return val < o.hitbox.minX; }
+                );
+                ptrdiff_t const spanCount = itEnd - itBegin;
+                if (spanCount <= 48) {
+                    slice = sortedObjects.subspan(
+                        static_cast<size_t>(itBegin - sortedObjects.begin()),
+                        static_cast<size_t>(spanCount)
+                    );
+                } else {
+                    m_depthObjs.clear();
+                    float const backEdge = coverLo - margin;
+                    for (auto it = itBegin; it != itEnd; ++it) {
+                        if (it->hitbox.maxX + band.maxMoveMarginX < backEdge) continue;
+                        m_depthObjs.push_back(*it);
+                    }
+                    slice = m_depthObjs;
                 }
-                slice = m_depthObjs;
+                sliceCoverLo = coverLo;
+                sliceCoverHi = coverHi;
+                sliceValid = true;
             }
 
             // Detect whether this fall passes through any unactivated orb that could save the player!
@@ -670,7 +695,7 @@ void LivePlanner::probeBallisticFall(
 
 PlanResult LivePlanner::runBeamPass(
     SimState const& currentState,
-    std::span<WorldObject const> nearbyObjects,
+    std::span<WorldObject const> sortedObjects,
     std::span<DeathZone const> deathZones,
     BotConfig const& config,
     SimState const* dualPartner,
@@ -769,7 +794,7 @@ PlanResult LivePlanner::runBeamPass(
         // and extrapolate live velocity of moving boss lasers/blocks into this time slice.
         // Cap extrapolation to 0.14s and +-42u so brief high-speed GD Move triggers (e.g. Deadlocked
         // grp=21 dropping -60u in 0.116s at -517 u/s!) NEVER hallucinate platforms 284u off-screen!
-        std::span<WorldObject const> stepObjects = nearbyObjects;
+        std::span<WorldObject const> stepObjects = sortedObjects;
         float const extT = std::min(elapsed + 0.5f * segDuration, 0.14f);
 
         if (useSpatialSlice) {
@@ -790,29 +815,54 @@ PlanResult LivePlanner::runBeamPass(
             float const sliceMinX = xLo - travel - band.maxObjWidth - band.maxMoveMarginX - 30.f;
             float const sliceMaxX = xHi + travel + band.maxMoveMarginX + 30.f;
 
-            auto it = std::lower_bound(
-                m_sortedObjs.begin(), m_sortedObjs.end(),
+            auto itBegin = std::lower_bound(
+                sortedObjects.begin(), sortedObjects.end(),
                 sliceMinX,
                 [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
             );
-            m_depthObjs.clear();
-            for (; it != m_sortedObjs.end(); ++it) {
-                if (it->hitbox.minX > sliceMaxX) break;
-                if (it->hitbox.maxX + band.maxMoveMarginX < xLo - travel - 30.f) continue;
-                WorldObject o = *it;
-                if (band.hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
-                    float dx = std::clamp(o.vx * extT, -42.f, 42.f);
-                    float dy = std::clamp(o.vy * extT, -42.f, 42.f);
-                    o.hitbox.minX += dx;
-                    o.hitbox.maxX += dx;
-                    o.hitbox.minY += dy;
-                    o.hitbox.maxY += dy;
+            if (!band.hasMoving) {
+                // Zero-copy L1-resident subspan for static terrain (~90% of GD gameplay)!
+                auto itEnd = std::upper_bound(
+                    itBegin, sortedObjects.end(),
+                    sliceMaxX,
+                    [](float val, WorldObject const& o) { return val < o.hitbox.minX; }
+                );
+                ptrdiff_t const spanCount = itEnd - itBegin;
+                if (spanCount <= 48) {
+                    stepObjects = sortedObjects.subspan(
+                        static_cast<size_t>(itBegin - sortedObjects.begin()),
+                        static_cast<size_t>(spanCount)
+                    );
+                } else {
+                    m_depthObjs.clear();
+                    float const backEdge = xLo - travel - 30.f;
+                    for (auto it = itBegin; it != itEnd; ++it) {
+                        if (it->hitbox.maxX + band.maxMoveMarginX < backEdge) continue;
+                        m_depthObjs.push_back(*it);
+                    }
+                    stepObjects = m_depthObjs;
                 }
-                m_depthObjs.push_back(o);
+            } else {
+                m_depthObjs.clear();
+                float const backEdge = xLo - travel - 30.f;
+                for (auto it = itBegin; it != sortedObjects.end(); ++it) {
+                    if (it->hitbox.minX > sliceMaxX) break;
+                    if (it->hitbox.maxX + band.maxMoveMarginX < backEdge) continue;
+                    WorldObject o = *it;
+                    if (o.vx != 0.f || o.vy != 0.f) {
+                        float dx = std::clamp(o.vx * extT, -42.f, 42.f);
+                        float dy = std::clamp(o.vy * extT, -42.f, 42.f);
+                        o.hitbox.minX += dx;
+                        o.hitbox.maxX += dx;
+                        o.hitbox.minY += dy;
+                        o.hitbox.maxY += dy;
+                    }
+                    m_depthObjs.push_back(o);
+                }
+                stepObjects = m_depthObjs;
             }
-            stepObjects = m_depthObjs;
         } else if (band.hasMoving) {
-            m_depthObjs.assign(m_sortedObjs.begin(), m_sortedObjs.end());
+            m_depthObjs.assign(sortedObjects.begin(), sortedObjects.end());
             for (auto& o : m_depthObjs) {
                 if (o.vx != 0.f || o.vy != 0.f) {
                     float dx = std::clamp(o.vx * extT, -42.f, 42.f);
@@ -827,7 +877,7 @@ PlanResult LivePlanner::runBeamPass(
         }
 
         m_nextFrontier.clear();
-        m_nextFrontier.reserve(m_frontier.size() * 6);
+        m_nextFrontier.reserve(m_frontier.size() * 7 + 8);
 
         float const dtScale = stepDt / kSimDt;
         // Zero artificial hitbox padding in 240Hz Precision Pass so true 200/240 FPS 1-tick windows
@@ -915,7 +965,8 @@ PlanResult LivePlanner::runBeamPass(
             }
 
             for (int actionIdx = 0; actionIdx < numActions; ++actionIdx) {
-                BeamNode child = parent;
+                m_nextFrontier.push_back(parent);
+                BeamNode& child = m_nextFrontier.back();
 
                 for (int s = 0; s < steps; ++s) {
                     bool input = false;
@@ -1178,7 +1229,6 @@ PlanResult LivePlanner::runBeamPass(
 
                 if (child.state.alive) {
                     child.pushPath({ child.state.x, child.state.y }, child.lastAction, child.state.upsideDown, child.state.mode);
-                    m_nextFrontier.push_back(child);
                 } else {
                     if (!child.firstAction
                         && (!hasBestWaitDead
@@ -1201,13 +1251,20 @@ PlanResult LivePlanner::runBeamPass(
                             *worstIt = child;
                         }
                     }
+                    m_nextFrontier.pop_back();
                 }
             }
         }
 
+        // Index-based sort & deduplication: moves 4-byte uint32_t indices instead of 1.2KB BeamNodes!
+        size_t const nextCount = m_nextFrontier.size();
+        m_orderIdx.resize(nextCount);
+        for (size_t i = 0; i < nextCount; ++i) {
+            m_orderIdx[i] = static_cast<uint32_t>(i);
+        }
         std::sort(
-            m_nextFrontier.begin(), m_nextFrontier.end(),
-            [](BeamNode const& a, BeamNode const& b) { return a.score > b.score; }
+            m_orderIdx.begin(), m_orderIdx.end(),
+            [&](uint32_t a, uint32_t b) { return m_nextFrontier[a].score > m_nextFrontier[b].score; }
         );
 
         m_pruned.clear();
@@ -1221,37 +1278,42 @@ PlanResult LivePlanner::runBeamPass(
         //    protect the highest-scoring representative of EVERY distinct 56u (altitude, gravity, mode)
         //    corridor, and protect kinematic envelope extremes (min/max Y, min/max Vy, dive/climb)!
         BucketTable buckets{};
-        m_deduped.clear();
-        m_leftover.clear();
+        m_dedupedIdx.clear();
+        m_leftoverIdx.clear();
+        m_dedupedIdx.reserve(nextCount);
+        m_leftoverIdx.reserve(nextCount);
 
         bool const fineBucket = precision240Hz;
         // Keep hold=false and hold=true root decisions in separate dedup buckets during early
         // divergence (depth <= 5) so an immediate jump/orb click can NEVER be evicted by a
         // slightly-delayed clone that hasn't hit the obstacle yet!
         bool const splitFirstAction = (depth <= 5);
-        for (auto const& candidate : m_nextFrontier) {
+        for (uint32_t idx : m_orderIdx) {
+            BeamNode const& candidate = m_nextFrontier[idx];
             int key = stateBucketKey(candidate, fineBucket);
             if (splitFirstAction && candidate.firstAction) {
                 key ^= 0x517cc1b7;
             }
             if (buckets.incrementAndGet(key) == 1) {
-                m_deduped.push_back(candidate);
+                m_dedupedIdx.push_back(idx);
             } else {
-                m_leftover.push_back(candidate);
+                m_leftoverIdx.push_back(idx);
             }
         }
 
-        if (static_cast<int>(m_deduped.size()) <= beamWidth) {
-            m_pruned.assign(m_deduped.begin(), m_deduped.end());
-            for (auto const& extra : m_leftover) {
+        if (static_cast<int>(m_dedupedIdx.size()) <= beamWidth) {
+            for (uint32_t idx : m_dedupedIdx) {
+                m_pruned.push_back(m_nextFrontier[idx]);
+            }
+            for (uint32_t idx : m_leftoverIdx) {
                 if (static_cast<int>(m_pruned.size()) >= beamWidth) break;
-                m_pruned.push_back(extra);
+                m_pruned.push_back(m_nextFrontier[idx]);
             }
         } else {
             int const reserveSlots = std::min(12, std::max(4, (beamWidth * 3) / 8));
             int const coreCount = std::max(1, beamWidth - reserveSlots);
 
-            m_pickedScratch.assign(m_deduped.size(), 0);
+            m_pickedScratch.assign(m_dedupedIdx.size(), 0);
             std::array<int, 64> seenBands{};
             int seenBandCount = 0;
 
@@ -1284,21 +1346,24 @@ PlanResult LivePlanner::runBeamPass(
             bool hasFirstFalse = false;
             bool hasFirstTrue = false;
             for (int i = 0; i < coreCount; ++i) {
+                BeamNode const& n = m_nextFrontier[m_dedupedIdx[static_cast<size_t>(i)]];
                 m_pickedScratch[static_cast<size_t>(i)] = 1;
-                m_pruned.push_back(m_deduped[static_cast<size_t>(i)]);
-                addSeenBand(corridorBandKey(m_deduped[static_cast<size_t>(i)]));
-                if (m_deduped[static_cast<size_t>(i)].firstAction) hasFirstTrue = true;
+                m_pruned.push_back(n);
+                addSeenBand(corridorBandKey(n));
+                if (n.firstAction) hasFirstTrue = true;
                 else hasFirstFalse = true;
             }
 
             // Guarantee both firstAction decisions survive if viable paths exist for both.
             if ((!hasFirstFalse || !hasFirstTrue) && static_cast<int>(m_pruned.size()) < beamWidth) {
                 bool const wantAction = !hasFirstTrue;
-                for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
-                    if (!m_pickedScratch[i] && m_deduped[i].firstAction == wantAction) {
+                for (size_t i = static_cast<size_t>(coreCount); i < m_dedupedIdx.size(); ++i) {
+                    if (m_pickedScratch[i]) continue;
+                    BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
+                    if (n.firstAction == wantAction) {
                         m_pickedScratch[i] = 1;
-                        m_pruned.push_back(m_deduped[i]);
-                        addSeenBand(corridorBandKey(m_deduped[i]));
+                        m_pruned.push_back(n);
+                        addSeenBand(corridorBandKey(n));
                         break;
                     }
                 }
@@ -1310,12 +1375,14 @@ PlanResult LivePlanner::runBeamPass(
             if (band.hasTriggerSwitch) {
                 int savedTrig = 0;
                 for (size_t i = static_cast<size_t>(coreCount);
-                     i < m_deduped.size() && savedTrig < 2 && static_cast<int>(m_pruned.size()) < beamWidth;
+                     i < m_dedupedIdx.size() && savedTrig < 2 && static_cast<int>(m_pruned.size()) < beamWidth;
                      ++i) {
-                    if (!m_pickedScratch[i] && m_deduped[i].state.groupEffectCount > 0) {
+                    if (m_pickedScratch[i]) continue;
+                    BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
+                    if (n.state.groupEffectCount > 0) {
                         m_pickedScratch[i] = 1;
-                        m_pruned.push_back(m_deduped[i]);
-                        addSeenBand(corridorBandKey(m_deduped[i]));
+                        m_pruned.push_back(n);
+                        addSeenBand(corridorBandKey(n));
                         ++savedTrig;
                     }
                 }
@@ -1325,35 +1392,36 @@ PlanResult LivePlanner::runBeamPass(
             int const maxCorridorRescues = std::min(6, std::max(2, reserveSlots / 2));
             int corridorRescued = 0;
             for (size_t i = static_cast<size_t>(coreCount);
-                 i < m_deduped.size()
+                 i < m_dedupedIdx.size()
                  && corridorRescued < maxCorridorRescues
                  && static_cast<int>(m_pruned.size()) < beamWidth;
                  ++i) {
                 if (m_pickedScratch[i]) continue;
-                int bk = corridorBandKey(m_deduped[i]);
+                BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
+                int bk = corridorBandKey(n);
                 if (!hasSeenBand(bk)) {
                     addSeenBand(bk);
                     m_pickedScratch[i] = 1;
-                    m_pruned.push_back(m_deduped[i]);
+                    m_pruned.push_back(n);
                     ++corridorRescued;
                 }
             }
 
             auto pickExtreme = [&](auto&& scoreFn) {
                 if (static_cast<int>(m_pruned.size()) >= beamWidth) return;
-                size_t bestIdx = m_deduped.size();
+                size_t bestIdx = m_dedupedIdx.size();
                 float bestVal = -1e30f;
-                for (size_t i = static_cast<size_t>(coreCount); i < m_deduped.size(); ++i) {
+                for (size_t i = static_cast<size_t>(coreCount); i < m_dedupedIdx.size(); ++i) {
                     if (m_pickedScratch[i]) continue;
-                    float v = scoreFn(m_deduped[i]);
+                    float v = scoreFn(m_nextFrontier[m_dedupedIdx[i]]);
                     if (v > bestVal) {
                         bestVal = v;
                         bestIdx = i;
                     }
                 }
-                if (bestIdx < m_deduped.size()) {
+                if (bestIdx < m_dedupedIdx.size()) {
                     m_pickedScratch[bestIdx] = 1;
-                    m_pruned.push_back(m_deduped[bestIdx]);
+                    m_pruned.push_back(m_nextFrontier[m_dedupedIdx[bestIdx]]);
                 }
             };
 
@@ -1367,9 +1435,9 @@ PlanResult LivePlanner::runBeamPass(
             pickExtreme([](BeamNode const& n) { return -n.state.y + 0.15f * n.state.vy; });
 
             for (size_t i = static_cast<size_t>(coreCount);
-                 i < m_deduped.size() && static_cast<int>(m_pruned.size()) < beamWidth; ++i) {
+                 i < m_dedupedIdx.size() && static_cast<int>(m_pruned.size()) < beamWidth; ++i) {
                 if (!m_pickedScratch[i]) {
-                    m_pruned.push_back(m_deduped[i]);
+                    m_pruned.push_back(m_nextFrontier[m_dedupedIdx[i]]);
                 }
             }
         }
@@ -1382,7 +1450,7 @@ PlanResult LivePlanner::runBeamPass(
     // Ballistic Fall-Landing Probe (+1.20s) on all final surviving airborne/falling frontier nodes:
     // reveals floor spikes, lower hazards, and bottomless abysses BEYOND the main planning horizon!
     for (auto& node : m_frontier) {
-        probeBallisticFall(node, nearbyObjects, band, useSpatialSlice);
+        probeBallisticFall(node, sortedObjects, band, useSpatialSlice);
     }
 
     size_t maxRejected = std::min<size_t>(m_deadBest.size(), 6);
@@ -1467,7 +1535,7 @@ PlanResult LivePlanner::runBeamPass(
 
 bool LivePlanner::tryCachedPlanRescue(
     SimState const& currentState,
-    std::span<WorldObject const> nearbyObjects,
+    std::span<WorldObject const> sortedObjects,
     std::span<DeathZone const> deathZones,
     SimState const* dualPartner,
     MemorySlice const* activeMemory,
@@ -1532,6 +1600,12 @@ bool LivePlanner::tryCachedPlanRescue(
         node.lastAction = currentState.holding;
         node.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
 
+        std::span<WorldObject const> slice = sortedObjects;
+        bool sliceValid = false;
+        float sliceCoverLo = 0.f;
+        float sliceCoverHi = -1.f;
+        int sliceRefreshT = -999;
+
         for (int t = 0; t < simTicks; ++t) {
             bool input = false;
             if (off + t < totalLen) {
@@ -1558,32 +1632,68 @@ bool LivePlanner::tryCachedPlanRescue(
                 node.stepActionPenalty += 1.4f * rescueDtScale;
             }
 
-            std::span<WorldObject const> slice = nearbyObjects;
             if (useSpatialSlice) {
                 float const xLo = node.hasDual ? std::min(node.state.x, node.dualState.x) : node.state.x;
                 float const xHi = node.hasDual ? std::max(node.state.x, node.dualState.x) : node.state.x;
-                float const sMinX = xLo - band.maxObjWidth - band.maxMoveMarginX - 36.f;
-                float const sMaxX = xHi + band.maxMoveMarginX + 36.f;
-                auto it = std::lower_bound(
-                    m_sortedObjs.begin(), m_sortedObjs.end(),
-                    sMinX,
-                    [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
-                );
-                m_depthObjs.clear();
-                float const extT = std::min(static_cast<float>(t) * simDt, 0.14f);
-                for (; it != m_sortedObjs.end(); ++it) {
-                    if (it->hitbox.minX > sMaxX) break;
-                    if (it->hitbox.maxX + band.maxMoveMarginX < xLo - 36.f) continue;
-                    WorldObject o = *it;
-                    if (band.hasMoving && (o.vx != 0.f || o.vy != 0.f)) {
-                        float dx = std::clamp(o.vx * extT, -42.f, 42.f);
-                        float dy = std::clamp(o.vy * extT, -42.f, 42.f);
-                        o.hitbox.minX += dx; o.hitbox.maxX += dx;
-                        o.hitbox.minY += dy; o.hitbox.maxY += dy;
+                bool const needSliceRefresh = !sliceValid
+                    || xLo < sliceCoverLo
+                    || xHi > sliceCoverHi
+                    || (band.hasMoving && (t - sliceRefreshT) >= 12);
+                if (needSliceRefresh) {
+                    float const winSpan = 96.f;
+                    float const coverLo = node.state.goingLeft ? (xLo - winSpan) : (xLo - 16.f);
+                    float const coverHi = node.state.goingLeft ? (xHi + 16.f) : (xHi + winSpan);
+                    float const sMinX = coverLo - band.maxObjWidth - band.maxMoveMarginX - 36.f;
+                    float const sMaxX = coverHi + band.maxMoveMarginX + 36.f;
+                    auto itBegin = std::lower_bound(
+                        sortedObjects.begin(), sortedObjects.end(),
+                        sMinX,
+                        [](WorldObject const& o, float val) { return o.hitbox.minX < val; }
+                    );
+                    if (!band.hasMoving) {
+                        auto itEnd = std::upper_bound(
+                            itBegin, sortedObjects.end(),
+                            sMaxX,
+                            [](float val, WorldObject const& o) { return val < o.hitbox.minX; }
+                        );
+                        ptrdiff_t const spanCount = itEnd - itBegin;
+                        if (spanCount <= 48) {
+                            slice = sortedObjects.subspan(
+                                static_cast<size_t>(itBegin - sortedObjects.begin()),
+                                static_cast<size_t>(spanCount)
+                            );
+                        } else {
+                            m_depthObjs.clear();
+                            float const backEdge = coverLo - 36.f;
+                            for (auto it = itBegin; it != itEnd; ++it) {
+                                if (it->hitbox.maxX + band.maxMoveMarginX < backEdge) continue;
+                                m_depthObjs.push_back(*it);
+                            }
+                            slice = m_depthObjs;
+                        }
+                    } else {
+                        m_depthObjs.clear();
+                        float const extT = std::min(static_cast<float>(t) * simDt, 0.14f);
+                        float const backEdge = coverLo - 36.f;
+                        for (auto it = itBegin; it != sortedObjects.end(); ++it) {
+                            if (it->hitbox.minX > sMaxX) break;
+                            if (it->hitbox.maxX + band.maxMoveMarginX < backEdge) continue;
+                            WorldObject o = *it;
+                            if (o.vx != 0.f || o.vy != 0.f) {
+                                float dx = std::clamp(o.vx * extT, -42.f, 42.f);
+                                float dy = std::clamp(o.vy * extT, -42.f, 42.f);
+                                o.hitbox.minX += dx; o.hitbox.maxX += dx;
+                                o.hitbox.minY += dy; o.hitbox.maxY += dy;
+                            }
+                            m_depthObjs.push_back(o);
+                        }
+                        slice = m_depthObjs;
                     }
-                    m_depthObjs.push_back(o);
+                    sliceCoverLo = coverLo;
+                    sliceCoverHi = coverHi;
+                    sliceRefreshT = t;
+                    sliceValid = true;
                 }
-                slice = m_depthObjs;
             }
 
             StepMetrics m = PhysicsSim::step(node.state, input, simDt, slice, node.activated, 0.0f);
@@ -1656,7 +1766,7 @@ bool LivePlanner::tryCachedPlanRescue(
 
         if (!node.state.alive) continue;
         node.score = evaluateNode(node, horizonSec, band, deathZones, activeMemory);
-        probeBallisticFall(node, nearbyObjects, band, useSpatialSlice);
+        probeBallisticFall(node, sortedObjects, band, useSpatialSlice);
         if (node.fallDoomed || node.score < 8000.f) continue;
 
         if (!foundRescue || node.score > bestScore) {
@@ -1753,7 +1863,7 @@ PlanResult LivePlanner::plan(
             if (!obj.alreadyActivated || (hasDual && !obj.alreadyActivatedP2)) {
                 band.hasTriggerSwitch = true;
                 for (uint8_t ai = 0; ai < obj.triggerActionCount && ai < 2; ++ai) {
-                    float tmx = std::min(std::abs(obj.triggerActions[ai].moveX), 240.f);
+                    float tmx = std::min(std::abs(static_cast<float>(obj.triggerActions[ai].moveX)), 240.f);
                     if (tmx > band.maxMoveMarginX) band.maxMoveMarginX = tmx;
                 }
             }
@@ -1847,34 +1957,43 @@ PlanResult LivePlanner::plan(
         return result;
     }
 
-    // Prepare spatially X-sorted object array ONCE for both Pass 1 and optional Pass 2!
+    // Prepare spatially X-sorted object view ONCE for both Pass 1 and optional Pass 2!
+    // Skip copying & sorting completely when LevelScanner already delivered sorted static terrain.
     bool const useSpatialSlice = !band.hasGlobalWarp && nearbyObjects.size() > 16;
-    if (useSpatialSlice || band.hasMoving) {
-        m_sortedObjs.assign(nearbyObjects.begin(), nearbyObjects.end());
-        if (useSpatialSlice) {
+    std::span<WorldObject const> sortedSpan = nearbyObjects;
+    if (useSpatialSlice) {
+        bool const alreadySorted = std::is_sorted(
+            nearbyObjects.begin(), nearbyObjects.end(),
+            [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
+        );
+        if (!alreadySorted) {
+            m_sortedObjs.assign(nearbyObjects.begin(), nearbyObjects.end());
             std::sort(
                 m_sortedObjs.begin(), m_sortedObjs.end(),
                 [](WorldObject const& a, WorldObject const& b) { return a.hitbox.minX < b.hitbox.minX; }
             );
+            sortedSpan = m_sortedObjs;
         }
     }
 
     // Pass 1: Fast normal beam search (60Hz / 120Hz Wave, safety padding 0.5u -> 0.25u).
     PlanResult pass1 = runBeamPass(
-        currentState, nearbyObjects, deathZones, config, dualPartner, activeMemory,
+        currentState, sortedSpan, deathZones, config, dualPartner, activeMemory,
         band, useSpatialSlice, false
     );
 
-    // Pass 2 (Adaptive 240Hz Zero-Padding Frame-Perfect, High-Speed Orb, & Straight-Fly Rescue):
+    // Pass 2 (Adaptive Native-Hz Zero-Padding Frame-Perfect, High-Speed Orb, & Straight-Fly Rescue):
     // Runs whenever Pass 1 couldn't survive cleanly, saw a fatal pit-fall, hit tight clearance,
-    // OR has an imminent unactivated orb (at 4x speed / fast falls like Tidal Wave's PinkOrb at X=465,
-    // 60Hz Pass 1 moves +-10u before firing the orb, so exact 240Hz timing is mandatory!).
+    // OR has an imminent unactivated orb at high refresh rates (at 4x speed / fast falls like Tidal
+    // Wave's PinkOrb at X=465, 60Hz Pass 1 moves +-10u before firing the orb, so native-Hz Pass 2 is mandatory!).
     bool const isShipOrWave = (currentState.mode == PlayerMode::Ship || currentState.mode == PlayerMode::Wave)
         || (hasDual && (dualPartner->mode == PlayerMode::Ship || dualPartner->mode == PlayerMode::Wave));
-    float const tightClrThresh = isShipOrWave
-        ? 4.5f
-        : (currentState.playerSpeed >= 1.25f ? 7.5f : 5.0f);
-    bool const tightOrbImminent = orbImminent && (pass1.minClearance < (hasDual ? 6.0f : 11.0f));
+    float const tightClrThresh = (effFps <= 65.f)
+        ? 3.0f
+        : (isShipOrWave ? 4.5f : (currentState.playerSpeed >= 1.25f ? 7.5f : 5.0f));
+    bool const tightOrbImminent = (effFps > 65.f)
+        && orbImminent
+        && (pass1.minClearance < (hasDual ? 6.0f : 11.0f));
     bool nearDeathLesson = false;
     if (activeMemory && !activeMemory->deathLessons.empty()) {
         for (auto const& l : activeMemory->deathLessons) {
@@ -1895,7 +2014,7 @@ PlanResult LivePlanner::plan(
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
-            currentState, nearbyObjects, deathZones, config, dualPartner, activeMemory,
+            currentState, sortedSpan, deathZones, config, dualPartner, activeMemory,
             band, useSpatialSlice, true
         );
 
@@ -1956,7 +2075,7 @@ PlanResult LivePlanner::plan(
         float const rescueHorizon = std::clamp(config.lookaheadSeconds, 0.70f, 1.55f);
         PlanResult rescued{};
         if (tryCachedPlanRescue(
-                currentState, nearbyObjects, deathZones, dualPartner, activeMemory,
+                currentState, sortedSpan, deathZones, dualPartner, activeMemory,
                 band, useSpatialSlice, rescueHorizon, rescued, false)) {
             result = std::move(rescued);
             usedCachedRescue = true;
@@ -1968,7 +2087,7 @@ PlanResult LivePlanner::plan(
         float const cmpHorizon = std::clamp(result.survivedSeconds, 0.70f, 1.85f);
         PlanResult rescued{};
         if (tryCachedPlanRescue(
-                currentState, nearbyObjects, deathZones, dualPartner, activeMemory,
+                currentState, sortedSpan, deathZones, dualPartner, activeMemory,
                 band, useSpatialSlice, cmpHorizon, rescued, true)) {
             float const resQual = result.score - result.survivedSeconds * 2500.f;
             float const rscQual = rescued.score - rescued.survivedSeconds * 2500.f;
@@ -1978,6 +2097,8 @@ PlanResult LivePlanner::plan(
             }
         }
     }
+
+    result.hasMovingObjects = band.hasMoving;
 
     if (!usedCachedRescue && result.survivedHorizon && !result.fallDoomed && !result.actionSchedule.empty()) {
         float const schedStepDt = std::max(result.stepProgressUnitsF / 480.0f, 1.0f / 360.0f);

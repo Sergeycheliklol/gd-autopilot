@@ -25,12 +25,18 @@ private:
     geode::Label* m_noteLabel = nullptr;
     cocos2d::CCDrawNode* m_worldDrawNode = nullptr;
 
-    // Dirty-checking avoids rebuilding BMFont quads and OpenGL buffers on unchanged frames.
+    // Dirty-checking & frame throttling avoid rebuilding BMFont quads and OpenGL buffers every 240Hz frame.
     std::string m_lastTitle;
     std::string m_lastDetail;
     std::string m_lastNote;
     uint64_t m_lastPlanVersion = ~uint64_t{ 0 };
+    uint64_t m_lastTextPlanVersion = ~uint64_t{ 0 };
     bool m_lastTrajVisible = false;
+    bool m_lastTrajSurvived = true;
+    bool m_lastBadgeEnabled = false;
+    bool m_lastBadgeHolding = false;
+    int m_framesSinceTextUpdate = 999;
+    int m_framesSinceTrajDraw = 999;
 };
 
 } // namespace autopilot

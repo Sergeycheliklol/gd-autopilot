@@ -6,6 +6,16 @@
 #include <cctype>
 #include <cmath>
 
+#ifdef GEODE_IS_WINDOWS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
 using namespace geode::prelude;
 
 namespace autopilot {
@@ -22,6 +32,50 @@ PlayerMode detectPlayerMode(PlayerObject* player) noexcept {
     if (player->m_isSpider) return PlayerMode::Spider;
     if (player->m_isSwing)  return PlayerMode::Swing;
     return PlayerMode::Cube;
+}
+
+// Compute real-time replan interval in active decision frames so CPU load stays low & constant
+// across 60Hz, 120Hz, 144Hz, 240Hz, and 360Hz while preserving full native-Hz schedule execution!
+int computeReplanIntervalTicks(
+    SimState const& state,
+    PlanResult const& plan,
+    bool hasValidSchedule,
+    float activeFps,
+    int rawReplanSetting,
+    bool hasRecentRetry
+) noexcept {
+    float const userScale = static_cast<float>(std::clamp(rawReplanSetting, 1, 12)) * 0.5f;
+    auto msToTicks = [activeFps](float ms) noexcept -> int {
+        return std::max(1, static_cast<int>(std::lround((ms * 0.001f) * activeFps)));
+    };
+
+    bool const isWave = (state.mode == PlayerMode::Wave);
+    bool const isShip = (state.mode == PlayerMode::Ship);
+    bool const isUfoOrSwing = (state.mode == PlayerMode::UFO || state.mode == PlayerMode::Swing);
+    bool const isRobotBoost = (state.mode == PlayerMode::Robot) && state.robotBoosting;
+
+    // Crisp ~25ms (40 Hz) cadence for emergencies, tight clearance, Wave, moving triggers, or Robot boost.
+    bool const needsCrisp = !hasValidSchedule
+        || !plan.survivedHorizon
+        || plan.fallDoomed
+        || plan.hasMovingObjects
+        || plan.precision240Hz
+        || (plan.minClearance < 8.f)
+        || isWave
+        || isRobotBoost
+        || ((isShip || isUfoOrSwing) && plan.minClearance < 14.f)
+        || (hasRecentRetry && plan.minClearance < 16.f);
+    if (needsCrisp) {
+        return msToTicks(25.f * userScale);
+    }
+
+    // Relaxed ~66ms (15 Hz) cruising cadence in wide-open static terrain (zero wasted CPU!).
+    if (plan.minClearance > 20.f && state.playerSpeed <= 1.15f) {
+        return msToTicks(66.f * userScale);
+    }
+
+    // Standard ~40ms (25 Hz) cadence for normal Ship / UFO / Cube / Ball / Spider / Robot gameplay.
+    return msToTicks(40.f * userScale);
 }
 
 } // namespace
@@ -129,7 +183,7 @@ void AutoPilotEngine::syncConfigFromSettings() {
     m_config.beamWidth = static_cast<int>(mod->getSettingValue<int64_t>("beam-width"));
     m_config.replanIntervalTicks = static_cast<int>(mod->getSettingValue<int64_t>("replan-interval-ticks"));
     m_config.matchGameFps = mod->getSettingValue<bool>("match-game-fps");
-    refreshDetectedFps();
+    refreshConfiguredFps();
 
     m_config.checkpointIntervalSec = static_cast<float>(mod->getSettingValue<double>("checkpoint-interval-sec"));
     m_config.maxAttemptsPerCheckpoint = static_cast<int>(mod->getSettingValue<int64_t>("max-attempts-per-checkpoint"));
@@ -230,7 +284,7 @@ void AutoPilotEngine::setReplayAccuracyFix(bool fix) {
 void AutoPilotEngine::setMatchGameFps(bool match) {
     m_config.matchGameFps = match;
     Mod::get()->setSettingValue<bool>("match-game-fps", match);
-    refreshDetectedFps();
+    refreshConfiguredFps();
 }
 
 float AutoPilotEngine::snapStandardFps(float rawFps) noexcept {
@@ -246,27 +300,67 @@ float AutoPilotEngine::snapStandardFps(float rawFps) noexcept {
     return std::round(clamped);
 }
 
-void AutoPilotEngine::initDetectedFpsFromDirector() noexcept {
-    m_hasRenderClock = false;
-    m_renderDtRingPos = 0;
-    m_renderFpsSamples = 0;
-    double const animInterval = CCDirector::sharedDirector()->getAnimationInterval();
-    float initDt = (animInterval >= 0.002 && animInterval <= 0.05)
-        ? static_cast<float>(animInterval)
-        : (1.0f / 60.f);
-    m_renderDtRing.fill(initDt);
-    m_detectedRenderFps = snapStandardFps(1.0f / initDt);
-    m_detectedPhysicsTps = 240.f;
-    m_progressPerPhysicsTick = 2;
-    m_prevPhysicsProgress = -1;
-    m_substepInRenderFrame = 0;
-    refreshDetectedFps();
+float AutoPilotEngine::readConfiguredRefreshRate() noexcept {
+    // Reads the CONFIGURED target refresh rate / FPS from GD settings & monitor settings
+    // (100% immune to temporary frame drops or CPU load!).
+    auto* gm = GameManager::get();
+    bool const vsyncOn = gm ? gm->getGameVariable("0030") : false;
+    bool const customFpsOn = gm ? gm->getGameVariable("0116") : false;
+
+    float directorFps = 0.f;
+    if (auto* dir = CCDirector::sharedDirector()) {
+        double const iv = dir->getAnimationInterval();
+        if (iv >= 0.0005 && iv <= 0.05) {
+            directorFps = static_cast<float>(1.0 / iv);
+        }
+    }
+
+    // 1. VSync ON ("0030"): game locks to monitor's configured display refresh rate (Hz).
+    if (vsyncOn) {
+#ifdef GEODE_IS_WINDOWS
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)
+            && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 480) {
+            return std::clamp(static_cast<float>(dm.dmDisplayFrequency), 30.f, 360.f);
+        }
+#endif
+        if (directorFps >= 30.f) {
+            return snapStandardFps(directorFps);
+        }
+        return 60.f;
+    }
+
+    // 2. GD 2.2 Graphics Settings -> Unlock FPS ("0116") with custom target (`m_customFPSTarget`).
+    if (gm && customFpsOn && gm->m_customFPSTarget >= 30.f && gm->m_customFPSTarget <= 2400.f) {
+        // Honor an external FPS bypass mod (MegaHack/Eclipse/QOLMod) if it explicitly overrode
+        // CCDirector's animationInterval away from both 60Hz and m_customFPSTarget.
+        if (directorFps >= 30.f
+            && std::abs(directorFps - 60.f) > 2.f
+            && std::abs(directorFps - gm->m_customFPSTarget) > 4.f) {
+            return std::round(std::clamp(directorFps, 30.f, 360.f));
+        }
+        return std::round(std::clamp(gm->m_customFPSTarget, 30.f, 360.f));
+    }
+
+    // 3. External FPS bypass mod modifying CCDirector::animationInterval while "0116" is off.
+    if (directorFps >= 30.f && std::abs(directorFps - 60.f) > 2.f) {
+        return std::round(std::clamp(directorFps, 30.f, 360.f));
+    }
+
+    // 4. Default GD 60 FPS cap (VSync OFF, Unlock FPS OFF).
+    return 60.f;
 }
 
-void AutoPilotEngine::refreshDetectedFps() noexcept {
+void AutoPilotEngine::refreshConfiguredFps() noexcept {
+    m_configuredFps = readConfiguredRefreshRate();
+    refreshEffectiveFps();
+}
+
+void AutoPilotEngine::refreshEffectiveFps() noexcept {
     if (m_config.matchGameFps) {
         m_config.detectedGameFps = std::clamp(
-            std::min(m_detectedRenderFps, m_detectedPhysicsTps),
+            std::min(m_configuredFps, m_detectedPhysicsTps),
             30.f,
             360.f
         );
@@ -393,7 +487,13 @@ bool AutoPilotEngine::clearMemoryForCurrentLevel() {
 
 void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     syncConfigFromSettings();
-    initDetectedFpsFromDirector();
+    m_detectedPhysicsTps = 240.f;
+    m_progressPerPhysicsTick = 2;
+    m_prevPhysicsProgress = -1;
+    m_substepInRenderFrame = 0;
+    m_wasPaused = false;
+    m_fpsRefreshFrameCounter = 0;
+    refreshConfiguredFps();
     m_inLevel = false;
     m_isPlatformer = level && (level->m_levelLength == 5);
     m_botUsedThisAttempt = m_config.enabled;
@@ -411,6 +511,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_ticksSinceReplan = 0;
     m_planStartProgress = 0;
     m_replansThisRenderFrame = 0;
+    m_pendingUrgentReplan = false;
     m_prevOnGround = true;
     m_prevUpsideDown = false;
     m_prevMini = false;
@@ -424,6 +525,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_ticksSinceReplanP2 = 0;
     m_planStartProgressP2 = 0;
     m_replansThisRenderFrameP2 = 0;
+    m_pendingUrgentReplanP2 = false;
     m_prevOnGroundP2 = true;
     m_prevUpsideDownP2 = false;
     m_prevMiniP2 = false;
@@ -487,6 +589,7 @@ void AutoPilotEngine::onLevelInitialized(PlayLayer* playLayer) {
     m_inLevel = true;
     m_isPlatformer = playLayer->m_isPlatformer;
     m_lastPlayerMode = detectPlayerMode(playLayer->m_player1);
+    refreshConfiguredFps();
 
     // Fallback: if setupHasCompleted did not index yet, index now without clearing.
     if (m_scanner.indexedStaticCount() == 0 && m_scanner.indexedDynamicCount() == 0
@@ -506,7 +609,6 @@ void AutoPilotEngine::onLevelInitialized(PlayLayer* playLayer) {
 void AutoPilotEngine::onBeforeLevelReset(PlayLayer* playLayer) {
     if (!playLayer) return;
     m_lastLoadedCheckpoint = nullptr;
-    m_hasRenderClock = false; // Exclude level-reset spike from FPS measurement!
 
     if (m_pendingSwitchToReplay) {
         m_pendingSwitchToReplay = false;
@@ -529,10 +631,12 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
     m_ticksSinceReplanP2 = 0;
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
+    m_pendingUrgentReplan = false;
+    m_pendingUrgentReplanP2 = false;
     m_substepInRenderFrame = 0;
-    m_hasRenderClock = false;
     m_prevPhysicsProgress = -1;
     m_lastConquerCheckProgress = 0;
+    refreshConfiguredFps();
     m_recentTrace.clear();
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
@@ -653,39 +757,27 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
 
 void AutoPilotEngine::onPostUpdate(PlayLayer* playLayer, float /*dt*/) {
     // Reset per-render-frame replan/substep counters once per visual frame so GD 2.2 multi-substep
-    // catch-up frames can NEVER spiral into a lag loop and inputs stay synced to the player's FPS.
+    // catch-up frames can NEVER spiral into a lag loop and inputs stay synced to configured Hz.
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
     m_substepInRenderFrame = 0;
 
-    if (!playLayer || playLayer->m_isPaused) {
-        m_hasRenderClock = false;
+    if (!playLayer) return;
+    if (playLayer->m_isPaused) {
+        m_wasPaused = true;
         return;
     }
 
-    auto const now = std::chrono::steady_clock::now();
-    if (m_hasRenderClock) {
-        float const realDt = std::chrono::duration<float>(now - m_lastRenderClock).count();
-        if (realDt >= 0.002f && realDt <= 0.08f) {
-            m_renderDtRing[static_cast<size_t>(m_renderDtRingPos)] = realDt;
-            m_renderDtRingPos = (m_renderDtRingPos + 1) % static_cast<int>(m_renderDtRing.size());
-            if (m_renderFpsSamples < static_cast<int>(m_renderDtRing.size())) {
-                ++m_renderFpsSamples;
-            }
-            // Median of last 9 visual frames is 100% immune to death/respawn/OBS frame spikes
-            // while adapting smoothly within ~0.15s if the player changes refresh rate / FPS!
-            if (m_renderFpsSamples >= 5) {
-                std::array<float, 9> sorted = m_renderDtRing;
-                int const n = m_renderFpsSamples;
-                std::sort(sorted.begin(), sorted.begin() + n);
-                float const medDt = sorted[static_cast<size_t>(n / 2)];
-                m_detectedRenderFps = snapStandardFps(1.0f / std::max(medDt, 0.002f));
-                refreshDetectedFps();
-            }
-        }
+    // Re-read GD/monitor configured refresh rate immediately on unpause (in case player changed
+    // Graphics -> FPS / VSync in Options) and once every ~240 frames (never measuring live lag!).
+    if (m_wasPaused) {
+        m_wasPaused = false;
+        refreshConfiguredFps();
+        m_fpsRefreshFrameCounter = 0;
+    } else if (++m_fpsRefreshFrameCounter >= 240) {
+        m_fpsRefreshFrameCounter = 0;
+        refreshConfiguredFps();
     }
-    m_lastRenderClock = now;
-    m_hasRenderClock = true;
 }
 
 void AutoPilotEngine::onLevelQuit() {
@@ -707,7 +799,8 @@ void AutoPilotEngine::onLevelQuit() {
     m_memory.clear();
     m_runBreadcrumbs.clear();
     m_recentTrace.clear();
-    m_hasRenderClock = false;
+    m_wasPaused = false;
+    m_fpsRefreshFrameCounter = 0;
     m_substepInRenderFrame = 0;
     m_prevPhysicsProgress = -1;
     m_deathsSinceMemorySave = 0;
@@ -718,6 +811,8 @@ void AutoPilotEngine::onLevelQuit() {
     m_lastSolverOverrideProgress = -10000;
     m_replansThisRenderFrame = 0;
     m_replansThisRenderFrameP2 = 0;
+    m_pendingUrgentReplan = false;
+    m_pendingUrgentReplanP2 = false;
     m_prevTouchingOrbP1 = nullptr;
     m_prevTouchingOrbCountP1 = 0;
     m_prevTouchingOrbP2 = nullptr;
@@ -865,7 +960,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             m_progressPerPhysicsTick = frame - m_prevPhysicsProgress;
         }
         m_prevPhysicsProgress = frame;
-        refreshDetectedFps();
+        refreshEffectiveFps();
     }
     int const substepIdx = m_substepInRenderFrame++;
 
@@ -1046,11 +1141,11 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
     bool const touchingOrbNow = (orbCountP1 > 0) || (isOnePlayerDual && orbCountDualP2 > 0);
     bool const enteredNewOrb = enteredNewOrbP1 || enteredNewOrbDualP2;
 
-    // When matching the player's in-game refresh rate / FPS (e.g. 60Hz, 120Hz, 144Hz on GD 2.2's
+    // When matching the player's configured refresh rate / FPS (e.g. 60Hz, 120Hz, 144Hz on GD 2.2's
     // 240 TPS internal physics), only update inputs & replan on the FIRST physics substep of each
     // visual render frame — matching real human input cadence and eliminating wasted mid-frame replans!
     bool const holdWithinRenderFrame = m_config.matchGameFps
-        && (m_detectedRenderFps < m_detectedPhysicsTps - 5.f)
+        && (m_configuredFps < m_detectedPhysicsTps - 5.f)
         && (substepIdx > 0);
     float const activeFps = m_config.detectedGameFps;
 
@@ -1067,13 +1162,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         desiredHoldP1 = *solverOverride;
         m_lastSolverOverrideProgress = frame;
         m_ticksSinceReplan = 0; // Immediately replan on handoff back to Live AI
+        m_pendingUrgentReplan = false;
         m_statusNote = fmt::format("Solver: {}", m_solver.activeStrategyName());
     } else if (useLiveAI) {
-        int rawInterval = std::clamp(m_config.replanIntervalTicks, 1, 16);
-        int interval = (activeFps <= 70.f)
-            ? 1
-            : ((activeFps <= 150.f) ? std::min(rawInterval, 2) : rawInterval);
-        bool stateTransition = (p1State.onGround != m_prevOnGround)
+        bool const stateTransition = (p1State.onGround != m_prevOnGround)
             || (p1State.mode != m_prevPlayerMode)
             || (p1State.upsideDown != m_prevUpsideDown)
             || (p1State.mini != m_prevMini)
@@ -1081,51 +1173,33 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             || (isOnePlayerDual != m_prevDualMode)
             || (isOnePlayerDual && (dualP2OnGroundNow != m_prevDualP2OnGround))
             || (isOnePlayerDual && (dualP2IsDashingNow != m_prevDualP2IsDashing));
-        bool waveUrgentReplan = (p1State.mode == PlayerMode::Wave)
-            && (m_ticksSinceReplan >= 2
-                || (m_ticksSinceReplan >= 1 && (!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 10.f)));
-        bool shipUrgentReplan = (p1State.mode == PlayerMode::Ship)
-            && ((!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f) && m_ticksSinceReplan >= 2);
-        bool ufoUrgentReplan = (p1State.mode == PlayerMode::UFO || p1State.mode == PlayerMode::Swing)
-            && ((!m_lastPlan.survivedHorizon || m_lastPlan.minClearance < 14.f) && m_ticksSinceReplan >= 2);
-        bool robotActiveBoostReplan = (p1State.mode == PlayerMode::Robot)
-            && p1State.robotBoosting
-            && (m_ticksSinceReplan >= 2);
-        bool fpUrgentReplan = !m_lastPlan.survivedHorizon
-            || m_lastPlan.fallDoomed
-            || (m_lastPlan.minClearance < 4.5f);
-        bool fpCrispReplan = (m_lastPlan.precision240Hz
-            || (m_lastPlan.minClearance < 8.f)
-            || (usePracticeSolver && m_solver.stats().currentCheckpointAttempts > 0 && m_lastPlan.minClearance < 16.f))
-            && (m_ticksSinceReplan >= 2);
-        bool forceReplan = (m_ticksSinceReplan == 0)
-            || stateTransition
-            || enteredNewOrb
-            || fpUrgentReplan
-            || fpCrispReplan
-            || waveUrgentReplan
-            || shipUrgentReplan
-            || ufoUrgentReplan
-            || robotActiveBoostReplan;
-
-        int effectiveInterval = fpUrgentReplan ? 1 : interval;
-        if (!fpUrgentReplan && !m_lastPlan.precision240Hz
-            && m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 24.f
-            && p1State.playerSpeed <= 1.0f
-            && p1State.mode != PlayerMode::Wave) {
-            int const relaxedCap = (activeFps <= 90.f) ? 2 : 4;
-            effectiveInterval = std::max(interval, relaxedCap);
-        }
 
         float const curStepUnitsF = std::max(1.f, m_lastPlan.stepProgressUnitsF);
         size_t const curSchedIdx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgress) / curStepUnitsF));
         bool const hasValidSchedule = m_lastPlan.survivedHorizon
             && !m_lastPlan.fallDoomed
+            && !m_lastPlan.actionSchedule.empty()
             && (curSchedIdx < m_lastPlan.actionSchedule.size());
-        bool const withinRenderBudget = (m_replansThisRenderFrame == 0)
-            || (m_replansThisRenderFrame < 2 && (stateTransition || enteredNewOrb || !hasValidSchedule));
+        bool const scheduleLow = m_lastPlan.actionSchedule.empty()
+            || (curSchedIdx + 4 >= m_lastPlan.actionSchedule.size());
 
-        if (withinRenderBudget && (forceReplan || m_ticksSinceReplan >= effectiveInterval)) {
+        bool const hasRecentRetry = usePracticeSolver && (m_solver.stats().currentCheckpointAttempts > 0);
+        int const effectiveInterval = computeReplanIntervalTicks(
+            p1State, m_lastPlan, hasValidSchedule, activeFps, m_config.replanIntervalTicks, hasRecentRetry
+        );
+        bool const urgentEvent = stateTransition || enteredNewOrb || scheduleLow || m_pendingUrgentReplan;
+        bool const wantReplan = (m_ticksSinceReplan == 0)
+            || urgentEvent
+            || (m_ticksSinceReplan >= effectiveInterval);
+
+        // Strictly cap to AT MOST 1 replan per visual render frame so multi-substep catch-up
+        // frames can NEVER enter a lag death spiral! Preserve urgent transitions for next frame.
+        bool const withinRenderBudget = (m_replansThisRenderFrame == 0);
+        if (!withinRenderBudget && urgentEvent) {
+            m_pendingUrgentReplan = true;
+        }
+
+        if (withinRenderBudget && wantReplan) {
             float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
                 ? std::min(m_config.lookaheadSeconds, 0.90f)
                 : m_config.lookaheadSeconds;
@@ -1174,6 +1248,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             ++m_replansThisRenderFrame;
             m_planStartProgress = frame;
             m_ticksSinceReplan = 0;
+            m_pendingUrgentReplan = false;
         }
 
         // Follow planned action schedule using exact float progress-units-per-step so non-integer
@@ -1182,7 +1257,15 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         size_t schedIdx = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgress) / stepUnitsF));
         if (schedIdx < m_lastPlan.actionSchedule.size()) {
             desiredHoldP1 = m_lastPlan.actionSchedule[schedIdx];
-            if (schedIdx + 1 < m_lastPlan.actionSchedule.size()
+            // Refresh right before a discrete click/release edge in jump/orb modes (NOT in Ship/Wave/Swing
+            // where straight-fly oscillates every 1-2 ticks and would otherwise spam 120+ replans/sec!).
+            bool const continuousFlight = (p1State.mode == PlayerMode::Ship
+                || p1State.mode == PlayerMode::Wave
+                || p1State.mode == PlayerMode::Swing);
+            int const minEdgeTicks = std::max(1, static_cast<int>(std::lround(0.020f * activeFps)));
+            if (!continuousFlight
+                && m_ticksSinceReplan >= minEdgeTicks
+                && schedIdx + 1 < m_lastPlan.actionSchedule.size()
                 && m_lastPlan.actionSchedule[schedIdx + 1] != desiredHoldP1) {
                 m_ticksSinceReplan = std::max(m_ticksSinceReplan, effectiveInterval - 1);
             }
@@ -1255,11 +1338,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
         double const preYVelP2 = playLayer->m_player2->m_yVelocity;
         if (!holdWithinRenderFrame) {
             SimState p2State = LevelScanner::extractPlayerState(playLayer, playLayer->m_player2, m_botHoldingP2);
-            int rawIntervalP2 = std::clamp(m_config.replanIntervalTicks, 1, 16);
-            int intervalP2 = (activeFps <= 70.f)
-                ? 1
-                : ((activeFps <= 150.f) ? std::min(rawIntervalP2, 2) : rawIntervalP2);
-            bool stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
+            bool const stateTransitionP2 = (p2State.onGround != m_prevOnGroundP2)
                 || (p2State.mode != m_prevPlayerModeP2)
                 || (p2State.upsideDown != m_prevUpsideDownP2)
                 || (p2State.mini != m_prevMiniP2)
@@ -1272,33 +1351,29 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 : nullptr;
             bool const enteredNewOrbP2 = (orbCount2P > 0)
                 && (firstOrb2P != m_prevTouchingOrbP2 || orbCount2P != m_prevTouchingOrbCountP2);
-            bool waveUrgentP2 = (p2State.mode == PlayerMode::Wave)
-                && (m_ticksSinceReplanP2 >= 2
-                    || (m_ticksSinceReplanP2 >= 1 && (!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 10.f)));
-            bool shipUrgentP2 = (p2State.mode == PlayerMode::Ship)
-                && ((!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 14.f) && m_ticksSinceReplanP2 >= 2);
-            bool ufoUrgentP2 = (p2State.mode == PlayerMode::UFO || p2State.mode == PlayerMode::Swing)
-                && ((!m_lastPlanP2.survivedHorizon || m_lastPlanP2.minClearance < 14.f) && m_ticksSinceReplanP2 >= 2);
-            bool robotBoostP2 = (p2State.mode == PlayerMode::Robot)
-                && p2State.robotBoosting
-                && (m_ticksSinceReplanP2 >= 2);
-            bool fpUrgentP2 = !m_lastPlanP2.survivedHorizon
-                || m_lastPlanP2.fallDoomed
-                || (m_lastPlanP2.minClearance < 4.5f);
-            bool fpCrispP2 = (m_lastPlanP2.precision240Hz || m_lastPlanP2.minClearance < 8.f)
-                && (m_ticksSinceReplanP2 >= 2);
-            int effIntervalP2 = fpUrgentP2 ? 1 : intervalP2;
+
             float const curStepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
             size_t const curSchedIdxP2 = static_cast<size_t>(std::max(0.f, static_cast<float>(frame - m_planStartProgressP2) / curStepUnitsP2F));
             bool const hasValidSchedP2 = m_lastPlanP2.survivedHorizon
                 && !m_lastPlanP2.fallDoomed
+                && !m_lastPlanP2.actionSchedule.empty()
                 && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
-            bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0)
-                || (m_replansThisRenderFrameP2 < 2 && (stateTransitionP2 || enteredNewOrbP2 || !hasValidSchedP2));
+            bool const schedLowP2 = m_lastPlanP2.actionSchedule.empty()
+                || (curSchedIdxP2 + 4 >= m_lastPlanP2.actionSchedule.size());
 
-            if (withinBudgetP2 && (m_ticksSinceReplanP2 == 0 || stateTransitionP2 || enteredNewOrbP2
-                || fpUrgentP2 || fpCrispP2 || waveUrgentP2 || shipUrgentP2 || ufoUrgentP2 || robotBoostP2
-                || m_ticksSinceReplanP2 >= effIntervalP2)) {
+            int const effIntervalP2 = computeReplanIntervalTicks(
+                p2State, m_lastPlanP2, hasValidSchedP2, activeFps, m_config.replanIntervalTicks, false
+            );
+            bool const urgentEventP2 = stateTransitionP2 || enteredNewOrbP2 || schedLowP2 || m_pendingUrgentReplanP2;
+            bool const wantReplanP2 = (m_ticksSinceReplanP2 == 0)
+                || urgentEventP2
+                || (m_ticksSinceReplanP2 >= effIntervalP2);
+            bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0);
+            if (!withinBudgetP2 && urgentEventP2) {
+                m_pendingUrgentReplanP2 = true;
+            }
+
+            if (withinBudgetP2 && wantReplanP2) {
                 float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
                     ? std::min(m_config.lookaheadSeconds, 0.90f)
                     : m_config.lookaheadSeconds;
@@ -1317,6 +1392,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 ++m_replansThisRenderFrameP2;
                 m_planStartProgressP2 = frame;
                 m_ticksSinceReplanP2 = 0;
+                m_pendingUrgentReplanP2 = false;
             }
 
             float const stepUnitsP2F = std::max(1.f, m_lastPlanP2.stepProgressUnitsF);
@@ -1324,7 +1400,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             bool desiredHoldP2 = m_botHoldingP2;
             if (schedIdxP2 < m_lastPlanP2.actionSchedule.size()) {
                 desiredHoldP2 = m_lastPlanP2.actionSchedule[schedIdxP2];
-                if (schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
+                bool const contFlightP2 = (p2State.mode == PlayerMode::Ship
+                    || p2State.mode == PlayerMode::Wave
+                    || p2State.mode == PlayerMode::Swing);
+                int const minEdgeTicksP2 = std::max(1, static_cast<int>(std::lround(0.020f * activeFps)));
+                if (!contFlightP2
+                    && m_ticksSinceReplanP2 >= minEdgeTicksP2
+                    && schedIdxP2 + 1 < m_lastPlanP2.actionSchedule.size()
                     && m_lastPlanP2.actionSchedule[schedIdxP2 + 1] != desiredHoldP2) {
                     m_ticksSinceReplanP2 = std::max(m_ticksSinceReplanP2, effIntervalP2 - 1);
                 }
@@ -1390,7 +1472,6 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
 void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* player) {
     if (!m_config.enabled || !playLayer || !player || m_deathHandledThisAttempt) return;
     m_deathHandledThisAttempt = true;
-    m_hasRenderClock = false;
     m_pendingSolverCheckpoint = false;
     playLayer->m_tryPlaceCheckpoint = false;
 
