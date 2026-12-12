@@ -55,11 +55,17 @@ int computeReplanIntervalTicks(
     bool const isUfoOrSwing = (state.mode == PlayerMode::UFO || state.mode == PlayerMode::Swing);
     bool const isRobotBoost = (state.mode == PlayerMode::Robot) && state.robotBoosting;
 
-    // Crisp ~25ms (40 Hz) cadence for emergencies, tight clearance, Wave, moving triggers, tight Ball, or Robot boost.
-    bool const needsCrisp = !hasValidSchedule
+    // Ultra-crisp ~16ms (60 Hz) cadence for immediate emergencies or razor-thin (< 4.5u) Demon gaps.
+    bool const needsUltraCrisp = !hasValidSchedule
         || !plan.survivedHorizon
         || plan.fallDoomed
-        || plan.hasMovingObjects
+        || (plan.minClearance < 4.5f);
+    if (needsUltraCrisp) {
+        return msToTicks(16.f * userScale);
+    }
+
+    // Crisp ~25ms (40 Hz) cadence for tight clearance, Wave, moving triggers, tight Ball, or Robot boost.
+    bool const needsCrisp = plan.hasMovingObjects
         || plan.precision240Hz
         || (plan.minClearance < 8.f)
         || isWave
@@ -839,7 +845,10 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
         cocos2d::CCPoint pos = playLayer->m_player1
             ? playLayer->m_player1->getPosition()
             : cocos2d::CCPoint{ 0.f, kGroundFloorY + 15.f };
-        m_solver.onCheckpointPlaced(frame, pos.x, pos.y, m_botHoldingP1);
+        PlayerMode const cpMode = playLayer->m_player1
+            ? detectPlayerMode(playLayer->m_player1)
+            : PlayerMode::Cube;
+        m_solver.onCheckpointPlaced(frame, pos.x, pos.y, m_botHoldingP1, cpMode);
         if (m_solver.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0) {
             m_memory.recordSafePath(m_solver.lastSafeSegment());
         }
@@ -1060,7 +1069,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             });
         }
         if ((useLiveAI || usePracticeSolver)
-            && m_memory.deathLessonCount() > 0
+            && (m_memory.deathLessonCount() > 0 || m_memory.dangerZoneCount() > 0)
             && frame - m_lastConquerCheckProgress >= 48) {
             m_memory.recordConqueredRegion(m_recentTrace, p1State.x, p1State.goingLeft);
             m_lastConquerCheckProgress = frame;
@@ -1205,9 +1214,12 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             float effLookaheadSec = (p1State.mode == PlayerMode::Wave)
                 ? std::min(m_config.lookaheadSeconds, 0.90f)
                 : m_config.lookaheadSeconds;
+            // Floor scan speed at 420 u/s so Slow (0.5x) sections right before a 3x/4x speed portal
+            // (e.g. Bloodbath 6.9% Slow Ship -> 3x Mini Ball) never clip upcoming high-speed obstacles!
+            float const scanSpeed = std::max(PhysicsSim::horizontalSpeed(p1State), 420.f);
             float lookaheadDist = std::max(
-                320.f,
-                PhysicsSim::horizontalSpeed(p1State) * (effLookaheadSec + 0.18f)
+                420.f,
+                scanSpeed * (effLookaheadSec + 0.18f)
             );
 
             if (isOnePlayerDual) {
@@ -1379,9 +1391,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 float effLookSecP2 = (p2State.mode == PlayerMode::Wave)
                     ? std::min(m_config.lookaheadSeconds, 0.90f)
                     : m_config.lookaheadSeconds;
+                float const scanSpeedP2 = std::max(PhysicsSim::horizontalSpeed(p2State), 420.f);
                 float lookaheadDistP2 = std::max(
-                    320.f,
-                    PhysicsSim::horizontalSpeed(p2State) * (effLookSecP2 + 0.18f)
+                    420.f,
+                    scanSpeedP2 * (effLookSecP2 + 0.18f)
                 );
                 m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
                 float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
@@ -1459,7 +1472,7 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             && !p2UnstableAir
             && !escapingIntoSky
             && !plungingUnbounded
-            && (!useLiveAI || (m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 2.5f))
+            && (!useLiveAI || (m_lastPlan.survivedHorizon && !m_lastPlan.fallDoomed && m_lastPlan.minClearance > 1.35f))
             && (p1State.onGround || isSafeAir);
 
         if (m_solver.shouldPlaceCheckpoint(frame, p1State.x, p1State.mode, isStable, m_botHoldingP1, m_config)) {
@@ -1527,7 +1540,13 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
     if (action == SolverAction::BacktrackPopCheckpoint && playLayer->m_isPracticeMode) {
         auto const& btInfo = m_solver.lastBacktrackInfo();
-        m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
+        if (!btInfo.crossModeOrDistant) {
+            m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
+        } else {
+            // Distant or cross-mode death (e.g. Ship CP -> Ball timing death 800u ahead):
+            // avoid poisoning the earlier corridor with a massive fromBacktrack wall!
+            m_memory.recordDeath(btInfo.doomedX, btInfo.doomedY);
+        }
         (void)saveMemoryForCurrentLevel();
         m_deathsSinceMemorySave = 0;
 

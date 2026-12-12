@@ -194,7 +194,7 @@ void LevelMemory::recordConqueredRegion(
     float currentX,
     bool goingLeft
 ) {
-    if (recentTrace.empty() || m_deathLessons.empty()) return;
+    if (recentTrace.empty() || (m_deathLessons.empty() && m_dangerZones.empty())) return;
 
     bool changed = false;
     for (size_t i = 0; i < m_deathLessons.size(); ) {
@@ -234,6 +234,41 @@ void LevelMemory::recordConqueredRegion(
             changed = true;
             if (lesson.failCount <= 0) {
                 m_deathLessons.erase(m_deathLessons.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
+        ++i;
+    }
+
+    // Self-healing for danger zones (including stale/false fromBacktrack corridor walls!):
+    // If the player passed cleanly through a marked danger zone and survived >= 200u past it
+    // (>= 160u for normal death zones), that region is demonstrably traversable, NOT a dead end!
+    for (size_t i = 0; i < m_dangerZones.size(); ) {
+        auto& dz = m_dangerZones[i];
+        float const advance = goingLeft ? (dz.x - currentX) : (currentX - dz.x);
+        float const requiredAdvance = dz.fromBacktrack ? 200.f : 160.f;
+        if (advance < requiredAdvance || advance > 520.f) {
+            ++i;
+            continue;
+        }
+
+        float const hitRad = std::max(dz.radius + 18.f, 48.f);
+        float const hitRad2 = hitRad * hitRad;
+        bool traversedZone = false;
+        for (auto const& s : recentTrace) {
+            float const dx = s.x - dz.x;
+            float const dy = s.y - dz.y;
+            if (dx * dx + dy * dy <= hitRad2) {
+                traversedZone = true;
+                break;
+            }
+        }
+
+        if (traversedZone) {
+            dz.weight -= dz.fromBacktrack ? 4 : 1;
+            changed = true;
+            if (dz.weight <= 0) {
+                m_dangerZones.erase(m_dangerZones.begin() + static_cast<std::ptrdiff_t>(i));
                 continue;
             }
         }

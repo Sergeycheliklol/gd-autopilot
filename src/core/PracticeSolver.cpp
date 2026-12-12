@@ -26,6 +26,8 @@ void PracticeSolver::reset() {
     root.y = kGroundFloorY + 15.f;
     root.initialHolding = false;
     root.isRoot = true;
+    root.checkpointMode = PlayerMode::Cube;
+    root.trialStartTick = -1;
     root.trialEndTick = -1;
     m_stack.push_back(std::move(root));
 
@@ -121,7 +123,8 @@ bool PracticeSolver::isHoldingInIntervals(std::vector<HoldInterval> const& inter
 std::optional<bool> PracticeSolver::decideInput(int currentProgress) const noexcept {
     if (m_stack.empty()) return std::nullopt;
     auto const& top = m_stack.back();
-    if (top.trialEndTick >= top.tick && currentProgress <= top.trialEndTick) {
+    int const startTick = (top.trialStartTick >= top.tick) ? top.trialStartTick : top.tick;
+    if (top.trialEndTick >= startTick && currentProgress >= startTick && currentProgress <= top.trialEndTick) {
         return isHoldingInIntervals(top.activeTrial, currentProgress);
     }
     return std::nullopt;
@@ -174,14 +177,17 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     int baseInterval = std::max(120, static_cast<int>(config.checkpointIntervalSec * kProgressPerSecond));
     float minDist = 130.f;
 
-    // Fast 3x/4x Wave and steady Ship sections cover huge ground quickly; lock in safe checkpoints
-    // more frequently (crucial for Zodiac, Tidal Wave, Bloodbath, Slaughterhouse, Sonic Wave!).
+    // Fast 3x/4x Wave, steady Ship, and fast Ball sections cover huge ground quickly; lock in safe
+    // checkpoints more frequently (crucial for Zodiac, Tidal Wave, Bloodbath, Slaughterhouse, Sonic Wave!).
     if (mode == PlayerMode::Wave) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.45f * kProgressPerSecond));
         minDist = 100.f;
     } else if (mode == PlayerMode::Ship) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
         minDist = 105.f;
+    } else if (mode == PlayerMode::Ball) {
+        baseInterval = std::min(baseInterval, static_cast<int>(0.50f * kProgressPerSecond));
+        minDist = 95.f;
     }
 
     // Smart adaptive micro-checkpoint: if we just pushed past our previous hardest spot
@@ -203,8 +209,12 @@ bool PracticeSolver::shouldPlaceCheckpoint(
         return false;
     }
 
-    // Do not drop a checkpoint while still inside an active exploratory trial window.
-    if (top.trialEndTick >= top.tick && currentProgress <= top.trialEndTick + 24) {
+    // Do not drop a checkpoint while inside an active exploratory trial window
+    // (but allow progress checkpoints during the clean Live AI prefix before a surgical trial!).
+    int const trialStart = (top.trialStartTick >= top.tick) ? top.trialStartTick : top.tick;
+    if (top.trialEndTick >= trialStart
+        && currentProgress >= trialStart - 24
+        && currentProgress <= top.trialEndTick + 24) {
         return false;
     }
 
@@ -218,7 +228,13 @@ bool PracticeSolver::shouldPlaceCheckpoint(
     return true;
 }
 
-void PracticeSolver::onCheckpointPlaced(int progress, float playerX, float playerY, bool isHolding) {
+void PracticeSolver::onCheckpointPlaced(
+    int progress,
+    float playerX,
+    float playerY,
+    bool isHolding,
+    PlayerMode mode
+) {
     if (progress > m_bestTickOverall) {
         m_bestTickOverall = progress;
     }
@@ -232,8 +248,11 @@ void PracticeSolver::onCheckpointPlaced(int progress, float playerX, float playe
     node.y = playerY;
     node.initialHolding = isHolding;
     node.isRoot = false;
+    node.checkpointMode = mode;
     node.bestTickReached = progress;
     node.bestXReached = playerX;
+    node.bestDeathMode = mode;
+    node.trialStartTick = -1;
     node.trialEndTick = -1;
 
     if (m_attemptBreadcrumbs.empty()
@@ -295,9 +314,19 @@ SolverAction PracticeSolver::onPlayerDeath(
 
     auto& top = m_stack.back();
     ++top.attempts;
+    bool const isHybrid = (config.mode == BotMode::Hybrid);
+    int const activeTrialStart = (top.trialStartTick >= top.tick) ? top.trialStartTick : top.tick;
+    bool const wasSurgicalTrial = isHybrid
+        && (top.trialEndTick >= activeTrialStart)
+        && (activeTrialStart > top.tick);
+    bool const diedBeforeSurgicalWindow = wasSurgicalTrial && (deathProgress < activeTrialStart);
+
     top.lastDeathMode = modeAtDeath;
     top.lastWasHoldingAtDeath = wasHoldingAtDeath;
     top.lastDeathY = deathY;
+    if (top.bestTickReached <= top.tick || deathProgress >= top.bestTickReached - 24) {
+        top.bestDeathMode = modeAtDeath;
+    }
 
     if (deathProgress > m_bestTickOverall) {
         m_bestTickOverall = deathProgress;
@@ -314,30 +343,41 @@ SolverAction PracticeSolver::onPlayerDeath(
     // - If our last timing shift improved survival even by 1 native game frame (+qStep progress units),
     //   immediately keep walking in that exact direction!
     // - If a coarse shift improved and the next step overshot, binary-bisect halfway back (down to ±qStep)!
-    if (top.lastShiftDelta != 0 && top.prevAttemptDeathTick > top.tick) {
-        if (deathProgress >= top.prevAttemptDeathTick + qStep) {
-            top.gradientDir = (top.lastShiftDelta < 0) ? -1 : 1;
-            top.pendingBisectDelta = 0;
-            top.lastImproved = true;
-        } else if (top.lastImproved && std::abs(top.lastShiftDelta) >= qStep * 2) {
-            int halfBack = -(top.lastShiftDelta / 2);
-            halfBack = (halfBack / qStep) * qStep;
-            if (halfBack == 0) {
-                halfBack = (top.lastShiftDelta > 0) ? -qStep : qStep;
+    // Skip gradient updates when a Hybrid attempt tripped early before reaching the surgical Solver window.
+    if (diedBeforeSurgicalWindow) {
+        ++top.earlyPrefixFails;
+        top.gradientDir = 0;
+        top.gradientStep = 0;
+        top.pendingBisectDelta = 0;
+        top.lastImproved = false;
+        top.lastShiftDelta = 0;
+    } else {
+        top.earlyPrefixFails = 0;
+        if (top.lastShiftDelta != 0 && top.prevAttemptDeathTick > top.tick) {
+            if (deathProgress >= top.prevAttemptDeathTick + qStep) {
+                top.gradientDir = (top.lastShiftDelta < 0) ? -1 : 1;
+                top.pendingBisectDelta = 0;
+                top.lastImproved = true;
+            } else if (top.lastImproved && std::abs(top.lastShiftDelta) >= qStep * 2) {
+                int halfBack = -(top.lastShiftDelta / 2);
+                halfBack = (halfBack / qStep) * qStep;
+                if (halfBack == 0) {
+                    halfBack = (top.lastShiftDelta > 0) ? -qStep : qStep;
+                }
+                top.pendingBisectDelta = halfBack;
+                top.gradientDir = 0;
+                top.gradientStep = 0;
+                top.lastImproved = false;
+            } else {
+                top.gradientDir = 0;
+                top.gradientStep = 0;
+                top.pendingBisectDelta = 0;
+                top.lastImproved = false;
             }
-            top.pendingBisectDelta = halfBack;
-            top.gradientDir = 0;
-            top.gradientStep = 0;
-            top.lastImproved = false;
-        } else {
-            top.gradientDir = 0;
-            top.gradientStep = 0;
-            top.pendingBisectDelta = 0;
-            top.lastImproved = false;
         }
     }
 
-    bool const wasLiveAttempt = (top.trialEndTick < top.tick);
+    bool const wasLiveAttempt = (top.trialEndTick < top.tick) || diedBeforeSurgicalWindow;
     bool const majorProgress = (deathProgress > top.bestTickReached + std::max(10, qStep * 2) || top.bestTickReached <= top.tick);
     bool const microProgress = !majorProgress
         && (deathProgress >= top.bestTickReached + qStep)
@@ -346,9 +386,11 @@ SolverAction PracticeSolver::onPlayerDeath(
         int const prevBest = top.bestTickReached;
         top.bestTickReached = std::max(top.bestTickReached, deathProgress);
         top.bestXReached = std::max(top.bestXReached, deathX);
+        top.bestDeathMode = modeAtDeath;
         top.bestGenome = std::move(normalizedAttempt);
         top.stagnantAttempts = 0;
         top.microProgressStreak = 0;
+        top.earlyPrefixFails = 0;
         // Grant fresh Live AI recovery when Live AI itself advanced or Solver broke cleanly
         // past the obstacle (>= 0.20s further), without interrupting Solver mid-sequence!
         if (wasLiveAttempt || (prevBest > top.tick && deathProgress >= prevBest + 96)) {
@@ -358,6 +400,7 @@ SolverAction PracticeSolver::onPlayerDeath(
         // Lock onto genuine +2..+10 tick 240Hz frame-perfect convergence without discarding progress!
         top.bestTickReached = std::max(top.bestTickReached, deathProgress);
         top.bestXReached = std::max(top.bestXReached, deathX);
+        top.bestDeathMode = modeAtDeath;
         top.bestGenome = std::move(normalizedAttempt);
         ++top.microProgressStreak;
         if (top.stagnantAttempts > 0) {
@@ -385,10 +428,13 @@ SolverAction PracticeSolver::onPlayerDeath(
         }
 
         // Capture full doomed-corridor breadcrumbs from parent fork -> doomed checkpoint -> death
-        // so LevelMemory can backpropagate the dead-end all the way back to the fork!
+        // so LevelMemory can backpropagate genuine dead-end forks (while flagging cross-mode or
+        // distant deaths so earlier Ship/Wave corridors are never falsely poisoned!).
         m_lastBacktrackInfo.doomedX = top.x;
         m_lastBacktrackInfo.doomedY = top.y;
         m_lastBacktrackInfo.forkX = (m_stack.size() >= 2) ? m_stack[m_stack.size() - 2].x : 0.f;
+        m_lastBacktrackInfo.crossModeOrDistant = (modeAtDeath != top.checkpointMode)
+            || (std::abs(deathX - top.x) > 360.f);
         m_lastBacktrackInfo.doomedPath = top.entryBreadcrumbs;
         m_lastBacktrackInfo.doomedPath.push_back({ top.x, top.y });
         if (deathX > top.x + 20.f) {
@@ -410,7 +456,8 @@ SolverAction PracticeSolver::onPlayerDeath(
             parent.pendingBisectDelta = 0;
             parent.lastImproved = false;
             parent.microProgressStreak = 0;
-            if (config.mode == BotMode::Hybrid) {
+            parent.earlyPrefixFails = 0;
+            if (isHybrid) {
                 // Hand control straight back to LivePlanner + newly updated LevelMemory on respawn
                 // so the AI immediately takes the alternate fork instead of replaying the doomed genome!
                 if (parent.bestXReached >= doomedX - 30.f) {
@@ -419,23 +466,38 @@ SolverAction PracticeSolver::onPlayerDeath(
                 }
                 parent.liveRecoveryUsed = 0;
                 parent.activeTrial.clear();
+                parent.trialStartTick = -1;
                 parent.trialEndTick = -1;
                 parent.strategyName = "AI fork retry";
             } else {
-                buildNextTrial(parent, deathProgress);
+                buildNextTrial(parent, deathProgress, false, false);
             }
         }
         return SolverAction::BacktrackPopCheckpoint;
     }
 
+    // If Live AI tripped early before reaching a surgical Solver window, give Live AI an immediate
+    // retry (with its newly learned prefix DeathLesson) before escalating Solver onto the prefix.
+    if (diedBeforeSurgicalWindow) {
+        if (top.earlyPrefixFails <= 2) {
+            top.activeTrial.clear();
+            top.trialStartTick = -1;
+            top.trialEndTick = -1;
+            top.strategyName = "AI prefix retry";
+            return SolverAction::None;
+        }
+        buildNextTrial(top, deathProgress, isHybrid, true);
+        return SolverAction::None;
+    }
+
     // Smart Hybrid Handoff:
     // Let Live AI self-correct first (up to 2 retries armed with the new DeathZone + LevelMemory
     // / trap-orb memory) before engaging PracticeSolver, AND periodically give Live AI a fresh
-    // global retry once DeathZone pressure escalates!
-    bool const allowLiveRetry = (config.mode == BotMode::Hybrid)
+    // global retry once DeathZone / DeathLesson pressure escalates!
+    bool const allowLiveRetry = isHybrid
         && (deathProgress - top.tick >= 48)
         && (top.liveRecoveryUsed < 2
-            || (top.stagnantAttempts >= 6 && (top.stagnantAttempts % 5 == 1)));
+            || (top.stagnantAttempts >= 4 && (top.stagnantAttempts % 3 == 0)));
 
     if (allowLiveRetry) {
         if (top.liveRecoveryUsed < 2) {
@@ -443,12 +505,13 @@ SolverAction PracticeSolver::onPlayerDeath(
         }
         top.lastShiftDelta = 0;
         top.activeTrial.clear();
+        top.trialStartTick = -1;
         top.trialEndTick = -1;
         top.strategyName = "AI self-correct";
         return SolverAction::None;
     }
 
-    buildNextTrial(top, deathProgress);
+    buildNextTrial(top, deathProgress, isHybrid, false);
     return SolverAction::None;
 }
 
@@ -521,29 +584,75 @@ void PracticeSolver::recordElite(
     );
 }
 
-void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
-    int anchorTick = std::max(node.bestTickReached, lastDeathTick);
+int PracticeSolver::firstDiffTick(
+    std::vector<HoldInterval> const& a,
+    std::vector<HoldInterval> const& b,
+    int fallbackTick
+) noexcept {
+    size_t const n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i].startTick != b[i].startTick) {
+            return std::min(a[i].startTick, b[i].startTick);
+        }
+        if (a[i].endTick != b[i].endTick) {
+            return std::min(a[i].endTick, b[i].endTick);
+        }
+    }
+    if (a.size() > n) return a[n].startTick;
+    if (b.size() > n) return b[n].startTick;
+    return fallbackTick;
+}
+
+void PracticeSolver::buildNextTrial(
+    CheckpointNode& node,
+    int lastDeathTick,
+    bool hybridMode,
+    bool forceEarlyAnchor
+) {
+    int anchorTick = forceEarlyAnchor
+        ? lastDeathTick
+        : std::max(node.bestTickReached, lastDeathTick);
     if (anchorTick <= node.tick) {
         anchorTick = node.tick + 120;
     }
 
     std::vector<HoldInterval> trial = node.bestGenome;
     int k = node.stagnantAttempts;
-    PlayerMode const mode = node.lastDeathMode;
+    PlayerMode const mode = (!forceEarlyAnchor && node.bestTickReached > node.tick && lastDeathTick < node.bestTickReached - 24)
+        ? node.bestDeathMode
+        : node.lastDeathMode;
+    bool const isCubeMode = (mode == PlayerMode::Cube);
     bool const isWaveMode = (mode == PlayerMode::Wave);
     bool const isShipMode = (mode == PlayerMode::Ship);
     bool const isSwingMode = (mode == PlayerMode::Swing);
     bool const isUfoMode = (mode == PlayerMode::UFO);
     bool const isFlipMode = (mode == PlayerMode::Ball || mode == PlayerMode::Spider);
     bool const isRobotMode = (mode == PlayerMode::Robot);
+    bool const isCrossModeOrDistant = !forceEarlyAnchor
+        && ((mode != node.checkpointMode) || (anchorTick - node.tick > 420));
     int const prevShiftDelta = node.lastShiftDelta;
     int const prevShiftTarget = node.lastShiftTarget;
     node.lastShiftDelta = 0;
     node.lastShiftTarget = 0;
     int customTrialEnd = -1;
+    bool allowSurgicalWindow = true;
 
     int const qStep = std::max(2, m_minStepUnits);
     bool const is240Step = (qStep == 2);
+    auto finalizeTrial = [&](std::vector<HoldInterval>& outTrial, int endTick, bool surgicalAllowed) {
+        normalizeIntervals(outTrial, node.tick);
+        int startTick = node.tick;
+        if (hybridMode && surgicalAllowed && isCrossModeOrDistant) {
+            int const diffTick = firstDiffTick(node.bestGenome, outTrial, anchorTick);
+            if (diffTick > node.tick + 120) {
+                startTick = std::max(node.tick, diffTick - 36);
+            }
+        }
+        node.activeTrial = std::move(outTrial);
+        node.trialStartTick = startTick;
+        node.trialEndTick = std::max(startTick, endTick);
+    };
+
     auto applyDeltaToTarget = [qStep](HoldInterval& iv, int delta, int target) {
         if (target == 1) {
             iv.endTick = std::max(iv.startTick + qStep, iv.endTick + delta);
@@ -571,10 +680,18 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         ivs = std::move(out);
     };
 
-    // Find last hold interval near the death window (~0.95s = 456 progress units).
+    // Find last hold interval near the death window (~0.95s = 456 progress units, tighter when
+    // cross-mode/distant so Ball/Spider never mutates an earlier Ship/Wave hold before the portal!).
+    int const lastIdxLookback = (hybridMode && isCrossModeOrDistant) ? 300 : 456;
     int lastIdx = -1;
     for (int i = static_cast<int>(trial.size()) - 1; i >= 0; --i) {
-        if (trial[i].startTick <= anchorTick && anchorTick - trial[i].endTick <= 456) {
+        if (trial[i].startTick <= anchorTick && anchorTick - trial[i].endTick <= lastIdxLookback) {
+            if (isFlipMode && isCrossModeOrDistant) {
+                int const dur = trial[i].endTick - trial[i].startTick;
+                if (dur > 60 || (anchorTick - trial[i].endTick > 150)) {
+                    break; // Earlier Ship/Wave hold before portal — insert clean Ball/Spider flips instead!
+                }
+            }
             lastIdx = i;
             break;
         }
@@ -589,9 +706,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         node.lastShiftDelta = step;
         node.lastShiftTarget = prevShiftTarget;
         node.strategyName = is240Step ? "FP 240Hz bisect" : "FP bisect";
-        normalizeIntervals(trial, node.tick);
-        node.activeTrial = std::move(trial);
-        node.trialEndTick = anchorTick + 48;
+        finalizeTrial(trial, anchorTick + 48, true);
         return;
     }
 
@@ -604,9 +719,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         node.lastShiftDelta = step;
         node.lastShiftTarget = prevShiftTarget;
         node.strategyName = is240Step ? "FP 240Hz grad" : "FP grad";
-        normalizeIntervals(trial, node.tick);
-        node.activeTrial = std::move(trial);
-        node.trialEndTick = anchorTick + 48;
+        finalizeTrial(trial, anchorTick + 48, true);
         return;
     }
 
@@ -889,7 +1002,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
                 node.strategyName = "Robot orb tap";
             }
         }
-    } else if (lastIdx >= 0 && sk <= 19) {
+    } else if (isCubeMode && lastIdx >= 0 && sk <= 19) {
         node.strategyName = (sk <= 7) ? (is240Step ? "Cube 240Hz" : "Cube fine") : "Cube sweep";
         auto& iv = trial[lastIdx];
         auto addOrbTapAfterJump = [&](int orbLead, int shiftJump = 0) {
@@ -949,7 +1062,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             }
             default: break;
         }
-    } else if (sk <= 15) {
+    } else if (isCubeMode && sk <= 15) {
         node.strategyName = "Jump probe";
         if (sk >= 9 && sk <= 13) {
             // Jump + Orb-Tap pairs when previous attempt walked off without jumping at all!
@@ -1009,6 +1122,7 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
             windowStart = node.tick;
             windowEnd = std::max(node.tick + 120, anchorTick - 240);
             node.strategyName = "Early-fork evo";
+            allowSurgicalWindow = false;
         }
 
         // Pick parent from Elite Archive (or single-point crossover between top-2 elites!).
@@ -1123,11 +1237,10 @@ void PracticeSolver::buildNextTrial(CheckpointNode& node, int lastDeathTick) {
         }
     }
 
-    normalizeIntervals(trial, node.tick);
-    node.activeTrial = std::move(trial);
-    node.trialEndTick = (customTrialEnd >= node.tick)
+    int const finalEnd = (customTrialEnd >= node.tick)
         ? customTrialEnd
         : (anchorTick + 48); // Hand back to Live AI promptly after orb clicks or 0.10s past obstacle.
+    finalizeTrial(trial, finalEnd, allowSurgicalWindow);
 }
 
 int PracticeSolver::activeCheckpointTick() const noexcept {
@@ -1147,7 +1260,8 @@ SolverStats PracticeSolver::stats() const noexcept {
     s.currentCheckpointAttempts = m_stack.empty() ? 0 : m_stack.back().attempts;
     s.bestTickOverall = m_bestTickOverall;
     s.bestXOverall = m_bestXOverall;
-    s.usingMutatedTrial = !m_stack.empty() && m_stack.back().trialEndTick >= m_stack.back().tick;
+    s.usingMutatedTrial = !m_stack.empty()
+        && m_stack.back().trialEndTick >= std::max(m_stack.back().tick, m_stack.back().trialStartTick);
     return s;
 }
 

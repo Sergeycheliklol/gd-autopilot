@@ -5119,6 +5119,321 @@ void testBloodbathAndCataclysmBallV217() {
     std::cout << "[PASS] testBloodbathAndCataclysmBallV217\n";
 }
 
+void testBloodbathTransitionAndSolverV218() {
+    auto addBox = [](std::vector<WorldObject>& objs, int& id, ObjectKind k,
+                     float x0, float y0, float x1, float y1, bool facingDown = false) {
+        WorldObject o{};
+        o.uniqueId = id++;
+        o.kind = k;
+        o.hitbox = Rect{ x0, y0, x1, y1 };
+        o.facingDown = facingDown;
+        objs.push_back(o);
+    };
+
+    // 1. Exact Bloodbath 6.5%-8.1% (x=2560..3300):
+    //    3x Mini Ship -> 3 rotated Blue Gravity Pads -> PortalRegular + SpeedSlow (2745)
+    //    -> tight Slow Ship funnel -> PortalBall + PortalMini + GravNorm + Speed3x (2835..2851)
+    //    -> floor flip (2882) -> upside-down Blue Gravity Pad (2955) -> ceiling spike (2989)
+    //    -> floor flip (3007) -> dual spikes (3075) -> ceiling/floor flips -> x=3300!
+    std::vector<WorldObject> bb;
+    int id = 34000;
+    // 3x Mini Ship corridor + 3 rotated Gravity Pads (x=2550..2700)
+    for (float x = 2550.f; x <= 2640.f; x += 30.f) {
+        addBox(bb, id, ObjectKind::Solid, x, 90.f, x + 30.f, 166.f);
+        addBox(bb, id, ObjectKind::Solid, x, 284.f, x + 30.f, 390.f);
+    }
+    addBox(bb, id, ObjectKind::GravityPad, 2583.f, 189.f, 2607.f, 213.f, false);
+    addBox(bb, id, ObjectKind::GravityPad, 2613.f, 237.f, 2637.f, 261.f, true);
+    addBox(bb, id, ObjectKind::GravityPad, 2643.f, 189.f, 2667.f, 213.f, false);
+    addBox(bb, id, ObjectKind::Solid, 2670.f, 90.f, 2700.f, 180.f);
+    addBox(bb, id, ObjectKind::Solid, 2670.f, 330.f, 2700.f, 390.f);
+    addBox(bb, id, ObjectKind::Hazard, 2682.f, 291.75f, 2688.f, 296.25f);
+
+    // Slow Regular Ship transition & funnel (x=2700..2835)
+    addBox(bb, id, ObjectKind::Solid, 2700.f, 90.f, 2730.f, 150.f);
+    addBox(bb, id, ObjectKind::Solid, 2745.f, 90.f, 2775.f, 150.f);
+    addBox(bb, id, ObjectKind::Solid, 2745.f, 330.f, 2775.f, 390.f);
+    addBox(bb, id, ObjectKind::Hazard, 2712.f, 183.75f, 2718.f, 188.25f);
+    addBox(bb, id, ObjectKind::Hazard, 2712.f, 312.f, 2718.f, 324.f);
+    addBox(bb, id, ObjectKind::PortalSpeedSlow, 2721.f, 210.f, 2769.f, 300.f);
+    addBox(bb, id, ObjectKind::PortalRegular, 2732.f, 210.f, 2758.f, 300.f);
+    addBox(bb, id, ObjectKind::Hazard, 2742.f, 216.f, 2748.f, 228.f);
+    addBox(bb, id, ObjectKind::Hazard, 2742.f, 291.75f, 2748.f, 296.25f);
+    addBox(bb, id, ObjectKind::Hazard, 2772.f, 186.f, 2778.f, 198.f);
+    addBox(bb, id, ObjectKind::Hazard, 2772.f, 282.f, 2778.f, 294.f);
+    addBox(bb, id, ObjectKind::Hazard, 2802.f, 183.75f, 2808.f, 188.25f);
+    addBox(bb, id, ObjectKind::Hazard, 2802.f, 261.75f, 2808.f, 266.25f);
+
+    // Stacked PortalBall + PortalMini + PortalGravityNormal + Speed3x (x=2835..2851)
+    addBox(bb, id, ObjectKind::PortalBall, 2822.f, 180.f, 2848.f, 270.f);
+    addBox(bb, id, ObjectKind::PortalMini, 2822.f, 180.f, 2848.f, 270.f);
+    addBox(bb, id, ObjectKind::PortalGravityNormal, 2822.f, 180.f, 2848.f, 270.f);
+    addBox(bb, id, ObjectKind::PortalSpeedFaster, 2827.f, 180.f, 2875.f, 270.f);
+    addBox(bb, id, ObjectKind::Solid, 2835.f, 90.f, 2865.f, 150.f);
+    addBox(bb, id, ObjectKind::Solid, 2835.f, 300.f, 2865.f, 360.f);
+    addBox(bb, id, ObjectKind::Hazard, 2832.f, 157.75f, 2838.f, 162.25f);
+    addBox(bb, id, ObjectKind::Hazard, 2854.f, 267.25f, 2860.f, 271.75f);
+
+    // 3x Mini Ball corridor: floor 2880..3090 (top=180), ceiling 2910..3000 (bot=240) + Blue Pad (2955)
+    for (float x = 2880.f; x <= 3060.f; x += 30.f) {
+        addBox(bb, id, ObjectKind::Solid, x, 90.f, x + 30.f, 180.f);
+    }
+    addBox(bb, id, ObjectKind::Solid, 2880.f, 270.f, 2910.f, 360.f);
+    for (float x = 2910.f; x <= 2970.f; x += 30.f) {
+        addBox(bb, id, ObjectKind::Solid, x, 240.f, x + 30.f, 360.f);
+    }
+    addBox(bb, id, ObjectKind::Hazard, 2916.f, 231.75f, 2922.f, 236.25f);
+    addBox(bb, id, ObjectKind::Hazard, 2952.f, 183.75f, 2958.f, 188.25f);
+    addBox(bb, id, ObjectKind::GravityPad, 2941.f, 233.f, 2969.f, 241.f, true);
+    addBox(bb, id, ObjectKind::Hazard, 2986.f, 231.75f, 2992.f, 236.25f);
+
+    // Dual spikes at 3075 + ceiling landing 3090..3300 + elevated island 3120..3210
+    addBox(bb, id, ObjectKind::Hazard, 3072.f, 252.f, 3078.f, 264.f);
+    addBox(bb, id, ObjectKind::Hazard, 3073.f, 186.f, 3079.f, 198.f);
+    addBox(bb, id, ObjectKind::Solid, 3060.f, 270.f, 3330.f, 360.f);
+    addBox(bb, id, ObjectKind::Solid, 3120.f, 90.f, 3210.f, 210.f);
+    addBox(bb, id, ObjectKind::Hazard, 3128.f, 213.75f, 3134.f, 218.25f);
+    addBox(bb, id, ObjectKind::Hazard, 3196.f, 261.75f, 3202.f, 266.25f);
+    addBox(bb, id, ObjectKind::Solid, 3330.f, 90.f, 3390.f, 180.f);
+
+    std::sort(bb.begin(), bb.end(), [](WorldObject const& a, WorldObject const& b) {
+        return a.hitbox.minX < b.hitbox.minX;
+    });
+
+    auto runBloodbathTransition = [&](char const* label, float configuredHz, LevelMemory* mem) {
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.mode = BotMode::LiveAI;
+        cfg.matchGameFps = true;
+        cfg.detectedGameFps = configuredHz;
+        cfg.lookaheadSeconds = 1.55f;
+        cfg.beamWidth = 32;
+        cfg.replanIntervalTicks = 2;
+
+        SimState s{};
+        s.x = 2560.f;
+        s.y = 215.f;
+        s.vy = 0.f;
+        s.mode = PlayerMode::Ship;
+        s.mini = true;
+        s.upsideDown = false;
+        s.playerSpeed = 1.3f;
+        s.speedMultiplier = kDefaultSpeedMultiplier;
+        s.hasCeiling = true;
+        s.floorY = 90.f;
+        s.ceilingY = 390.f;
+        s.alive = true;
+
+        ActivatedSet act{};
+        PlanResult lp{};
+        int tsr = 0;
+        float planStartProg = 0.f;
+        bool hold = false;
+        bool prevGround = s.onGround;
+        bool prevUp = s.upsideDown;
+        bool prevMini = s.mini;
+        PlayerMode prevMode = s.mode;
+        float const dt = 1.f / configuredHz;
+        float const progStepF = 480.f * dt;
+        int const maxTicks = static_cast<int>(std::ceil(5.5f * configuredHz));
+        std::vector<TraceSample> trace;
+        int lastConquerProg = -999;
+
+        for (int t = 0; t < maxTicks && s.alive && s.x < 3280.f; ++t) {
+            float const prog = static_cast<float>(t) * progStepF;
+            int const progI = static_cast<int>(std::lround(prog));
+            if (trace.empty() || progI - trace.back().progress >= 12) {
+                if (trace.size() >= 64) trace.erase(trace.begin());
+                trace.push_back(TraceSample{ s.x, s.y, progI, hold, s.mode, s.upsideDown });
+            }
+            if (mem && (mem->deathLessonCount() > 0 || mem->dangerZoneCount() > 0) && progI - lastConquerProg >= 48) {
+                mem->recordConqueredRegion(trace, s.x, s.goingLeft);
+                lastConquerProg = progI;
+            }
+
+            bool const stateTrans = (s.onGround != prevGround) || (s.mode != prevMode)
+                || (s.upsideDown != prevUp) || (s.mini != prevMini);
+            float const curStepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const curIdx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / curStepF));
+            bool const hasValid = lp.survivedHorizon && !lp.fallDoomed
+                && !lp.actionSchedule.empty() && (curIdx < lp.actionSchedule.size());
+            bool const schedLow = lp.actionSchedule.empty() || (curIdx + 4 >= lp.actionSchedule.size());
+
+            int const ultraTicks = std::max(1, static_cast<int>(std::lround(0.016f * configuredHz)));
+            int const crispTicks = std::max(1, static_cast<int>(std::lround(0.025f * configuredHz)));
+            int const normTicks  = std::max(1, static_cast<int>(std::lround(0.040f * configuredHz)));
+            int const effInt = (!hasValid || lp.minClearance < 4.5f)
+                ? ultraTicks
+                : ((lp.precision240Hz || lp.minClearance < 14.f) ? crispTicks : normTicks);
+
+            if (tsr == 0 || stateTrans || schedLow || tsr >= effInt) {
+                float const scanSpeed = std::max(PhysicsSim::horizontalSpeed(s), 420.f);
+                float const lookDist = std::max(420.f, scanSpeed * (cfg.lookaheadSeconds + 0.18f));
+                std::vector<WorldObject> win;
+                for (auto const& o : bb) {
+                    if (o.hitbox.maxX < s.x - 120.f || o.hitbox.minX > s.x + lookDist) continue;
+                    WorldObject wo = o;
+                    if (act.contains(wo.uniqueId)) wo.alreadyActivated = true;
+                    win.push_back(wo);
+                }
+                MemorySlice slice{};
+                MemorySlice const* mp = nullptr;
+                if (mem) {
+                    mem->queryWindow(s.x - 120.f, s.x + lookDist + 120.f, slice);
+                    if (!slice.empty()) mp = &slice;
+                }
+                lp = planner.plan(s, win, {}, cfg, nullptr, mp);
+                planStartProg = prog;
+                tsr = 0;
+            }
+
+            float const stepF = std::max(1.f, lp.stepProgressUnitsF);
+            size_t const idx = static_cast<size_t>(std::max(0.f, (prog - planStartProg) / stepF));
+            hold = (idx < lp.actionSchedule.size()) ? lp.actionSchedule[idx] : lp.holdButton;
+            if (s.mode != PlayerMode::Ship) {
+                int const minEdge = std::max(1, static_cast<int>(std::lround(0.020f * configuredHz)));
+                if (tsr >= minEdge && idx + 1 < lp.actionSchedule.size()
+                    && lp.actionSchedule[idx + 1] != hold) {
+                    tsr = std::max(tsr, effInt - 1);
+                }
+            }
+            ++tsr;
+
+            prevGround = s.onGround;
+            prevUp = s.upsideDown;
+            prevMini = s.mini;
+            prevMode = s.mode;
+
+            int const sub = std::max(1, static_cast<int>(std::lround(240.0f / configuredHz)));
+            float const subDt = 1.0f / (configuredHz * sub);
+            for (int k = 0; k < sub && s.alive; ++k) {
+                PhysicsSim::step(s, hold, subDt, bb, act, 0.f);
+            }
+        }
+
+        std::cout << "  [BB218] " << std::left << std::setw(34) << label << std::right
+                  << " | " << std::setw(3) << static_cast<int>(configuredHz) << "Hz"
+                  << " | X=" << static_cast<int>(s.x) << "/3280"
+                  << " | " << (s.alive && s.x >= 3280.f ? "PASS" : "FAIL") << "\n";
+        assert(s.alive && s.x >= 3280.f
+            && "AI must clear Bloodbath 6.5%-8.1% Ship->Slow->3x Mini Ball+BluePad cleanly!");
+    };
+
+    runBloodbathTransition("Bloodbath 7% Ship->Ball (240Hz)", 240.f, nullptr);
+    runBloodbathTransition("Bloodbath 7% Ship->Ball (144Hz)", 144.f, nullptr);
+    runBloodbathTransition("Bloodbath 7% Ship->Ball (60Hz)",  60.f,  nullptr);
+
+    // 2. Poisoned fromBacktrack memory self-healing vs genuine dead-end fork preservation!
+    {
+        LevelMemory mem;
+        // Exact poisoned corridor wall captured from user's real Bloodbath save!
+        std::string const poisonedJson =
+            "{\"format\":\"gd-autopilot-mem-v5\","
+            "\"danger\":[[2776.05,247.171,30,12,1],[2950,360,30,8,1]],"
+            "\"safe\":[],\"traps\":[],\"lessons\":[]}";
+        assert(mem.deserializeJson(poisonedJson) && mem.dangerZoneCount() == 2);
+
+        runBloodbathTransition("Bloodbath 7% w/ Poisoned Mem", 240.f, &mem);
+
+        // False corridor wall at (2776.05, 247.171) MUST self-heal (erased once traversed + >=200u past!),
+        // while the untouched upper dead-end fork at (2950, 360) MUST remain intact!
+        MemorySlice sTunnel{}, sUpperFork{};
+        mem.queryWindow(2750.f, 2810.f, sTunnel);
+        mem.queryWindow(2920.f, 2980.f, sUpperFork);
+        assert(sTunnel.dangerZones.empty()
+            && "Traversed false fromBacktrack tunnel poison must self-heal completely!");
+        assert(sUpperFork.dangerZones.size() == 1 && sUpperFork.dangerZones[0].fromBacktrack
+            && "Untouched genuine dead-end fork must NOT be erased by self-healing!");
+    }
+
+    // 3. PracticeSolver: ZERO non-Cube fall-through into Cube sweep/Ledge+orb tap,
+    //    surgical trialStartTick in Hybrid mode, prefix retry, and crossModeOrDistant tagging!
+    {
+        auto isCubeOnlyStrategy = [](std::string_view name) {
+            return name == "Cube 240Hz" || name == "Cube fine" || name == "Cube sweep"
+                || name == "Orb tap" || name == "Double-orb chain" || name == "Ledge+orb tap"
+                || name == "Jump probe" || name == "Jump+orb probe";
+        };
+
+        PlayerMode const nonCubeModes[] = {
+            PlayerMode::Ship, PlayerMode::Ball, PlayerMode::UFO,
+            PlayerMode::Wave, PlayerMode::Robot, PlayerMode::Spider, PlayerMode::Swing
+        };
+        for (PlayerMode m : nonCubeModes) {
+            PracticeSolver solver;
+            BotConfig cfg{};
+            cfg.mode = BotMode::Hybrid;
+            cfg.maxAttemptsPerCheckpoint = 40;
+            solver.onCheckpointPlaced(1000, 2150.f, 225.f, false, PlayerMode::Ship);
+
+            for (int att = 0; att < 30; ++att) {
+                solver.onRespawnAtCheckpoint(1000);
+                // Simulate Ship prefix holds (1080..1760) + optional short tap near death.
+                solver.observeAppliedInput(1080, true);
+                solver.observeAppliedInput(1240, false);
+                solver.observeAppliedInput(1400, true);
+                solver.observeAppliedInput(1740, false);
+                solver.onPlayerDeath(1950, 2979.f, 222.f, m, cfg);
+                std::string_view strat = solver.activeStrategyName();
+                assert(!isCubeOnlyStrategy(strat)
+                    && "Non-Cube modes must NEVER fall through into Cube sweep / Ledge+orb tap!");
+            }
+        }
+
+        // Verify surgical trialStartTick & prefix-trip recovery & crossModeOrDistant backtrack flag!
+        PracticeSolver solver;
+        BotConfig cfg{};
+        cfg.mode = BotMode::Hybrid;
+        cfg.maxAttemptsPerCheckpoint = 8;
+        solver.onCheckpointPlaced(1000, 2150.f, 225.f, false, PlayerMode::Ship);
+
+        // First 2 Hybrid deaths let Live AI self-correct; 3rd engages surgical Ball trial!
+        for (int i = 0; i < 3; ++i) {
+            solver.onRespawnAtCheckpoint(1000);
+            solver.observeAppliedInput(1080, true);
+            solver.observeAppliedInput(1700, false);
+            solver.onPlayerDeath(1950, 2979.f, 222.f, PlayerMode::Ball, cfg);
+        }
+        assert(solver.stats().usingMutatedTrial);
+        assert(!solver.decideInput(1150).has_value()
+            && "Surgical Hybrid trial must leave earlier Ship prefix to Live AI (std::nullopt)!");
+        assert(solver.decideInput(1920).has_value()
+            && "Surgical Hybrid trial must override inputs inside the Ball death window!");
+
+        // Simulate Live AI tripping early in Ship before reaching trialStartTick -> AI prefix retry!
+        solver.onRespawnAtCheckpoint(1000);
+        solver.observeAppliedInput(1080, true);
+        solver.observeAppliedInput(1300, false);
+        solver.onPlayerDeath(1350, 2500.f, 210.f, PlayerMode::Ship, cfg);
+        assert(std::string_view(solver.activeStrategyName()) == "AI prefix retry"
+            && "Early prefix death before surgical trial must grant Live AI a clean prefix retry!");
+
+        // Force backtrack on Ship CP -> Ball death 829u ahead: MUST flag crossModeOrDistant = true!
+        SolverAction btAct = SolverAction::None;
+        for (int i = 0; i < 30 && btAct != SolverAction::BacktrackPopCheckpoint; ++i) {
+            solver.onRespawnAtCheckpoint(1000);
+            btAct = solver.onPlayerDeath(1950, 2979.f, 222.f, PlayerMode::Ball, cfg);
+        }
+        assert(btAct == SolverAction::BacktrackPopCheckpoint);
+        assert(solver.lastBacktrackInfo().crossModeOrDistant
+            && "Cross-mode/distant Ship->Ball backtrack must set crossModeOrDistant = true!");
+
+        // Contrast: same-mode nearby dead-end fork (Cube CP -> Cube death 140u ahead) MUST be false!
+        PracticeSolver forkSolver;
+        forkSolver.onCheckpointPlaced(500, 1000.f, 300.f, false, PlayerMode::Cube);
+        SolverAction forkBt = SolverAction::None;
+        for (int i = 0; i < 20 && forkBt != SolverAction::BacktrackPopCheckpoint; ++i) {
+            forkSolver.onRespawnAtCheckpoint(500);
+            forkBt = forkSolver.onPlayerDeath(620, 1140.f, 300.f, PlayerMode::Cube, cfg);
+        }
+        assert(forkBt == SolverAction::BacktrackPopCheckpoint);
+        assert(!forkSolver.lastBacktrackInfo().crossModeOrDistant
+            && "Same-mode nearby dead-end backtrack must keep crossModeOrDistant = false!");
+    }
+
+    std::cout << "[PASS] testBloodbathTransitionAndSolverV218\n";
+}
+
 } // namespace
 
 int main() {
@@ -5152,6 +5467,7 @@ int main() {
     testTriggerTouchDoorAndGeometricalDominatorV215();
     testAll22MainLevelsGauntletV216();
     testBloodbathAndCataclysmBallV217();
-    std::cout << "All GD AutoPilot v2.17.0 core tests passed!\n";
+    testBloodbathTransitionAndSolverV218();
+    std::cout << "All GD AutoPilot v2.18.0 core tests passed!\n";
     return 0;
 }

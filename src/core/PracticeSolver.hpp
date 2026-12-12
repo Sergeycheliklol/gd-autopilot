@@ -34,6 +34,7 @@ struct BacktrackMemoryInfo {
     float forkX = 0.f;
     float doomedX = 0.f;
     float doomedY = 0.f;
+    bool crossModeOrDistant = false;
     std::vector<Vec2> doomedPath;
 };
 
@@ -60,7 +61,13 @@ public:
         BotConfig const& config
     ) const noexcept;
 
-    void onCheckpointPlaced(int progress, float playerX, float playerY, bool isHolding);
+    void onCheckpointPlaced(
+        int progress,
+        float playerX,
+        float playerY,
+        bool isHolding,
+        PlayerMode mode = PlayerMode::Cube
+    );
 
     SolverAction onPlayerDeath(
         int deathProgress,
@@ -91,15 +98,18 @@ private:
         float y = kGroundFloorY + 15.f;
         bool initialHolding = false;
         bool isRoot = false;
+        PlayerMode checkpointMode = PlayerMode::Cube;
 
         int attempts = 0;
         int stagnantAttempts = 0;
         int microProgressStreak = 0;
         int liveRecoveryUsed = 0;
+        int earlyPrefixFails = 0;
         int bestTickReached = 0;
         int prevAttemptDeathTick = 0;
         float bestXReached = 0.f;
         PlayerMode lastDeathMode = PlayerMode::Cube;
+        PlayerMode bestDeathMode = PlayerMode::Cube;
         bool lastWasHoldingAtDeath = false;
         float lastDeathY = 0.f;
 
@@ -117,12 +127,23 @@ private:
         std::vector<EliteGenome> elites;
         std::vector<HoldInterval> activeTrial;
         std::vector<Vec2> entryBreadcrumbs;
+        int trialStartTick = -1;
         int trialEndTick = -1;
     };
 
     void beginAttemptFromTop();
     void finalizeCurrentAttemptIntervals(int endTick);
-    void buildNextTrial(CheckpointNode& node, int lastDeathTick);
+    void buildNextTrial(
+        CheckpointNode& node,
+        int lastDeathTick,
+        bool hybridMode = false,
+        bool forceEarlyAnchor = false
+    );
+    static int firstDiffTick(
+        std::vector<HoldInterval> const& a,
+        std::vector<HoldInterval> const& b,
+        int fallbackTick
+    ) noexcept;
     static void recordElite(CheckpointNode& node, int deathTick, std::vector<HoldInterval> const& genome);
     static int genomeDistance(std::vector<HoldInterval> const& a, std::vector<HoldInterval> const& b) noexcept;
     static void normalizeIntervals(std::vector<HoldInterval>& intervals, int minTick);

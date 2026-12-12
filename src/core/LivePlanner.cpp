@@ -1205,9 +1205,10 @@ PlanResult LivePlanner::runBeamPass(
                         child.stepActionPenalty += jumpCost;
                     }
                     if (m.hitGamemodePortal) {
-                        // Strongly reward flying dead-center through gamemode portals so Mini Wave /
-                        // Ship NEVER skips a Cube/Robot/etc. portal just to dodge floor spikes!
-                        child.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 10.0f;
+                        // Strongly reward flying through gamemode portals so Mini Wave / Ship NEVER
+                        // skips a Cube/Ball/Robot portal, while keeping center-bias gentle (*3.0) so
+                        // required low/high portal dives (e.g. Bloodbath 7.3% Ball entry) aren't fought!
+                        child.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 3.0f;
                     } else if (m.hitSizeOrSpeedPortal) {
                         child.portalBonus += 320.f;
                     }
@@ -1752,7 +1753,7 @@ bool LivePlanner::tryCachedPlanRescue(
                 node.stepActionPenalty += jumpCost;
             }
             if (m.hitGamemodePortal) {
-                node.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 10.0f;
+                node.portalBonus += 2200.f - std::min(m.portalCenterError, 45.f) * 3.0f;
             } else if (m.hitSizeOrSpeedPortal) {
                 node.portalBonus += 320.f;
             }
@@ -2045,23 +2046,33 @@ PlanResult LivePlanner::plan(
         } else if ((p2Clean && p1Clean) || (pass2.survivedHorizon && pass1.survivedHorizon && pass2.fallDoomed == pass1.fallDoomed)) {
             if (isShipOrWave) {
                 // For Ship & Wave, Pass 1 already has wider beamWidth (32 vs 24) and capped steps<=2;
-                // only replace a clean Pass 1 with Pass 2 when Pass 2 actually opens cleaner clearance
-                // WITHOUT degrading into a penalized DeathLesson/Backtrack zone, or clearly outscores Pass 1!
+                // prefer native-Hz Pass 2 whenever it opens cleaner clearance, outscores Pass 1, OR
+                // when Pass 1 is scraping a tight (< 3.0u) funnel at >65Hz (stops 60Hz <-> 240Hz flicker!).
                 bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f);
-                if ((pass2.minClearance > pass1.minClearance + 0.8f && pass2NotDegraded)
+                bool const tightHighHzShip = (effFps > 65.f)
+                    && (pass1.minClearance < 3.0f)
+                    && pass2NotDegraded
+                    && (pass2.minClearance >= std::min(pass1.minClearance - 0.35f, 1.5f));
+                if (tightHighHzShip
+                    || (pass2.minClearance > pass1.minClearance + 0.8f && pass2NotDegraded)
                     || (pass2.minClearance >= pass1.minClearance - 0.1f && pass2.score > pass1.score + 25.f)
                     || (tightOrbImminent && pass2.minClearance >= 1.5f && pass2NotDegraded)) {
                     pickPass2 = true;
                 }
             } else {
                 // For Cube/Robot/Ball/UFO/Spider, Pass 1 (60Hz) can jump 3 ticks early on tight
-                // 4-spike jumps or fire high-velocity orbs 7-10u off altitude — trust clean native-FPS
-                // Pass 2 on imminent orbs, tight scrapes (< 2.2u), or better clearance/score,
-                // EXCEPT never discard a clean, higher-scoring Pass 1 route when Pass 2 degraded
-                // into a penalized DeathLesson/Backtrack route or lost a clean corridor!
+                // 4-spike jumps, quantize fast/mini Ball flips by +-7.8u, or fire high-velocity
+                // orbs 7-10u off altitude — trust clean native-Hz Pass 2 on imminent orbs, tight
+                // scrapes, fast/mini Ball (< 5.5u), or better clearance/score!
                 bool const pass2NotDegraded = (pass2.score >= pass1.score - 150.f)
                     || (pass2.minClearance >= pass1.minClearance - 0.15f && pass2.score >= pass1.score - 250.f);
+                bool const tightHighHzBall = isFastOrMiniBall
+                    && (effFps > 65.f)
+                    && (pass1.minClearance < 5.5f)
+                    && pass2NotDegraded
+                    && (pass2.minClearance >= pass1.minClearance - 0.35f);
                 if ((tightOrbImminent && pass2.minClearance >= 0.5f && pass2.score >= pass1.score - 400.f)
+                    || tightHighHzBall
                     || (pass1.minClearance < 2.2f && pass2NotDegraded)
                     || (pass2.minClearance > pass1.minClearance + 0.25f && pass2.score >= pass1.score - 150.f)
                     || pass2.score > pass1.score + 15.f) {
