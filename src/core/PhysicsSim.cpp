@@ -520,11 +520,13 @@ StepMetrics PhysicsSim::step(
             TriggerAction const& act = trig.triggerActions[ai];
             if (act.groupId <= 0) continue;
             auto pushEffect = [&](ActiveGroupEffect const& eff) noexcept {
-                if (st.groupEffectCount < 4) {
+                if (st.groupEffectCount < SimState::kMaxGroupEffects) {
                     st.groupEffects[st.groupEffectCount++] = eff;
                 } else {
-                    for (uint8_t k = 1; k < 4; ++k) st.groupEffects[k - 1] = st.groupEffects[k];
-                    st.groupEffects[3] = eff;
+                    for (uint8_t k = 1; k < SimState::kMaxGroupEffects; ++k) {
+                        st.groupEffects[k - 1] = st.groupEffects[k];
+                    }
+                    st.groupEffects[SimState::kMaxGroupEffects - 1] = eff;
                 }
             };
             if (act.isToggle) {
@@ -1450,7 +1452,16 @@ StepMetrics PhysicsSim::step(
                     std::max(prevX, state.x) + half,
                     std::max(prevY, state.y) + half
                 };
-                if (!touchSweep.intersects(obj.hitbox)) break;
+                // Aim solidly inside real collectible keys / small touch switches during Pass 1
+                // (hazardPadding > 0) instead of grazing the outer 0.1u corner where 1-tick jitter misses!
+                // Projected partner switches (height > 120u) and Pass 2 (hazardPadding == 0) stay exact.
+                Rect trigBox = obj.hitbox;
+                if (hazardPadding > 0.f && trigBox.width() > 14.f && trigBox.width() <= 80.f
+                    && trigBox.height() > 14.f && trigBox.height() <= 80.f) {
+                    float const inset = std::min(hazardPadding * 6.0f, 3.5f);
+                    trigBox = trigBox.expanded(-inset);
+                }
+                if (!touchSweep.intersects(trigBox)) break;
                 if (!obj.isMultiActivate) {
                     activated.insert(obj.uniqueId);
                 }
@@ -2136,72 +2147,6 @@ StepMetrics PhysicsSim::step(
     }
 
     return metrics;
-}
-
-inline float computeDashAngleRad(float rotationDeg, bool goingLeft) noexcept {
-    // Exact GD 2.2091 PlayerObject::startDashing (0x4f3b20):
-    // negate rotation, shift into leftward frame if goingLeft, mirror into [-90, 90],
-    // clamp to [-70, 70], shift back, and store atan(sin(rad) / |cos(rad)|) so tan() == m_dashY!
-    float x9 = std::remainder(-rotationDeg, 360.f);
-    float const off = goingLeft ? 180.f : 0.f;
-    if (off != 0.f) {
-        x9 = std::remainder(x9 + off, 360.f);
-    }
-    if (std::abs(x9) > 90.f) {
-        x9 = std::remainder((x9 > 0.f ? 180.f : -180.f) - x9, 360.f);
-    }
-    x9 = std::clamp(x9, -70.f, 70.f);
-    if (off != 0.f) {
-        x9 = std::remainder(x9 - off, 360.f);
-    }
-    float const rad = x9 * kDegToRad;
-    float const slope = std::sin(rad) / std::max(std::abs(std::cos(rad)), 1e-4f);
-    return std::atan(slope);
-}
-
-inline bool resolveGroupEffectsImpl(
-    SimState const& st,
-    WorldObject const& orig,
-    WorldObject& copy,
-    WorldObject const*& outPtr
-) noexcept {
-    outPtr = &orig;
-    if (st.groupEffectCount == 0 || orig.groupCount == 0) {
-        return true;
-    }
-    float offX = 0.f;
-    float offY = 0.f;
-    bool affected = false;
-    for (uint8_t ei = 0; ei < st.groupEffectCount; ++ei) {
-        ActiveGroupEffect const& eff = st.groupEffects[ei];
-        bool matches = false;
-        for (uint8_t gi = 0; gi < orig.groupCount && gi < 4; ++gi) {
-            if (orig.targetGroups[gi] == eff.groupId) {
-                matches = true;
-                break;
-            }
-        }
-        if (!matches) continue;
-        if (eff.disabled) {
-            return false;
-        }
-        affected = true;
-        float const durSec = static_cast<float>(eff.durationMs) * 0.001f;
-        float const prog = (durSec > 0.01f)
-            ? std::min(1.0f, eff.elapsed / durSec)
-            : 1.0f;
-        offX += static_cast<float>(eff.moveX) * prog;
-        offY += static_cast<float>(eff.moveY) * prog;
-    }
-    if (affected && (offX != 0.f || offY != 0.f)) {
-        copy = orig;
-        copy.hitbox.minX += offX;
-        copy.hitbox.maxX += offX;
-        copy.hitbox.minY += offY;
-        copy.hitbox.maxY += offY;
-        outPtr = &copy;
-    }
-    return true;
 }
 
 } // namespace autopilot

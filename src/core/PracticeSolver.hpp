@@ -79,6 +79,20 @@ public:
 
     void onRespawnAtCheckpoint(int restoredProgress);
 
+    // Synchronized 2-Player Dual backtracking (Duelo Maestro!):
+    // Lets AutoPilotEngine trigger backtrack when P1 + P2 combined attempts hit maxAttemptsPerCheckpoint
+    // and pop the partner solver's checkpoint stack in 1-to-1 lockstep with GD's m_checkpointArray!
+    SolverAction forceBacktrackPop(
+        int deathProgress,
+        float deathX,
+        float deathY,
+        PlayerMode modeAtDeath,
+        BotConfig const& config
+    );
+    void popCheckpointForSync(bool isHybrid);
+
+    [[nodiscard]] int currentStagnantAttempts() const noexcept;
+    [[nodiscard]] bool canBacktrack() const noexcept { return m_stack.size() > 1 && !m_stack.back().isRoot; }
     [[nodiscard]] int activeCheckpointTick() const noexcept;
     [[nodiscard]] std::vector<DeathZone> const& deathZones() const noexcept { return m_deathZones; }
     [[nodiscard]] BacktrackMemoryInfo const& lastBacktrackInfo() const noexcept { return m_lastBacktrackInfo; }

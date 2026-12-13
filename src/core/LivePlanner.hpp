@@ -29,6 +29,22 @@ public:
         MemorySlice const* memory = nullptr
     );
 
+    // Projects 2-Player Asymmetric Dual (Duelo Maestro!) partner interactions into `objects`
+    // before planning `selfState`:
+    //   1) Speed Portals hit by `partnerPlan.bestPath` (globally change both players' speed).
+    //   2) Co-op Dual Keys / TriggerSwitches (paired same-X or shared-gate walls like Duelo Maestro's
+    //      61%-83% key barriers!): deterministically assigns one key to P1 and the other to P2 using
+    //      canonical vertical lanes, projecting the partner's assigned key vertically so each player
+    //      sees a genuinely solvable horizon IF AND ONLY IF it collects its own key!
+    //   3) Any unpaired TriggerTouch switch intersected by `partnerPlan.bestPath`.
+    static void projectTwoPlayerCoopObjects(
+        SimState const& selfState,
+        SimState const& partnerState,
+        PlanResult const& partnerPlan,
+        bool isSelfP2,
+        std::vector<WorldObject>& objects
+    ) noexcept;
+
     [[nodiscard]] bool lastDecision() const noexcept { return m_lastDecision; }
 
 private:

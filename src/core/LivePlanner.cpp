@@ -198,6 +198,47 @@ inline float distPointToSeg2(float px, float py, Vec2 a, Vec2 b) noexcept {
     return dx * dx + dy * dy;
 }
 
+inline void mergeDualGroupEffects(SimState& a, SimState& b) noexcept {
+    auto mergeOne = [](SimState& dst, SimState const& src) noexcept {
+        for (uint8_t si = 0; si < src.groupEffectCount; ++si) {
+            ActiveGroupEffect const& se = src.groupEffects[si];
+            bool found = false;
+            for (uint8_t di = 0; di < dst.groupEffectCount; ++di) {
+                ActiveGroupEffect& de = dst.groupEffects[di];
+                if (de.groupId == se.groupId && de.moveX == se.moveX && de.moveY == se.moveY) {
+                    if (se.moveX == 0 && se.moveY == 0) {
+                        de.disabled = se.disabled;
+                    } else if (se.elapsed > de.elapsed) {
+                        de.elapsed = se.elapsed;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (dst.groupEffectCount < SimState::kMaxGroupEffects) {
+                    dst.groupEffects[dst.groupEffectCount++] = se;
+                } else {
+                    for (uint8_t k = 1; k < SimState::kMaxGroupEffects; ++k) {
+                        dst.groupEffects[k - 1] = dst.groupEffects[k];
+                    }
+                    dst.groupEffects[SimState::kMaxGroupEffects - 1] = se;
+                }
+            }
+        }
+    };
+    mergeOne(a, b);
+    mergeOne(b, a);
+}
+
+inline bool isBarrierKindForSwitch(ObjectKind k) noexcept {
+    return k == ObjectKind::Solid
+        || k == ObjectKind::Breakable
+        || k == ObjectKind::Hazard
+        || k == ObjectKind::Slope
+        || k == ObjectKind::HazardSlope;
+}
+
 } // namespace
 
 void LivePlanner::reset() noexcept {
@@ -1227,7 +1268,10 @@ PlanResult LivePlanner::runBeamPass(
                         }
                         if (!child.dualState.alive) {
                             child.state.alive = false;
-                        } else if (child.state.alive && child.state.mode == child.dualState.mode) {
+                        } else if (m.hitTriggerSwitch || m2.hitTriggerSwitch) {
+                            mergeDualGroupEffects(child.state, child.dualState);
+                        }
+                        if (child.state.alive && child.dualState.alive && child.state.mode == child.dualState.mode) {
                             // Exact GD 2.2 GJBaseGameLayer::flipGravity symmetric-dual coupling:
                             // when both Dual players share the same gamemode (Cataclysm Dual Ship,
                             // Bloodbath, Zodiac, LIMBO), flipping one mirrors the partner to !flip!
@@ -1396,7 +1440,11 @@ PlanResult LivePlanner::runBeamPass(
                     | (n.state.upsideDown ? 8 : 0)
                     | (static_cast<int>(n.state.mode) & 7);
                 if (n.state.groupEffectCount > 0) {
-                    key ^= (static_cast<int>(n.state.groupEffectCount) << 17) ^ 0x10000;
+                    uint32_t th = static_cast<uint32_t>(n.state.groupEffectCount) * 0x9e3779b1u;
+                    for (uint8_t gi = 0; gi < n.state.groupEffectCount; ++gi) {
+                        th ^= static_cast<uint32_t>(n.state.groupEffects[gi].groupId) * 2246822519u;
+                    }
+                    key ^= static_cast<int>((th & 0x7FFFu) << 16) ^ 0x10000;
                 }
                 if (n.hasDual) {
                     int yBand2 = static_cast<int>(std::floor(n.dualState.y / 56.f));
@@ -1442,21 +1490,29 @@ PlanResult LivePlanner::runBeamPass(
                 }
             }
 
-            // Protect branches that activated an interactive door/wall trigger switch so a temporary
-            // dip near floor spikes (e.g. Geometrical Dominator 84% green switch) NEVER gets pruned
-            // before reaching the opened barrier!
+            // Protect branches that activated the MOST interactive door/wall trigger switches
+            // (including Duelo Maestro co-op key gates where partner's projected key already gives
+            // every branch 1 effect, while grabbing our own key gives 2 effects!) so a temporary
+            // dive/climb toward a key NEVER gets pruned before reaching the opened barrier!
             if (band.hasTriggerSwitch) {
-                int savedTrig = 0;
-                for (size_t i = static_cast<size_t>(coreCount);
-                     i < m_dedupedIdx.size() && savedTrig < 2 && static_cast<int>(m_pruned.size()) < beamWidth;
-                     ++i) {
-                    if (m_pickedScratch[i]) continue;
-                    BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
-                    if (n.state.groupEffectCount > 0) {
-                        m_pickedScratch[i] = 1;
-                        m_pruned.push_back(n);
-                        addSeenBand(corridorBandKey(n));
-                        ++savedTrig;
+                uint8_t maxTrigEffects = 0;
+                for (uint32_t idx : m_dedupedIdx) {
+                    uint8_t const cnt = m_nextFrontier[idx].state.groupEffectCount;
+                    if (cnt > maxTrigEffects) maxTrigEffects = cnt;
+                }
+                if (maxTrigEffects > 0) {
+                    int savedTrig = 0;
+                    for (size_t i = static_cast<size_t>(coreCount);
+                         i < m_dedupedIdx.size() && savedTrig < 4 && static_cast<int>(m_pruned.size()) < beamWidth;
+                         ++i) {
+                        if (m_pickedScratch[i]) continue;
+                        BeamNode const& n = m_nextFrontier[m_dedupedIdx[i]];
+                        if (n.state.groupEffectCount >= maxTrigEffects) {
+                            m_pickedScratch[i] = 1;
+                            m_pruned.push_back(n);
+                            addSeenBand(corridorBandKey(n));
+                            ++savedTrig;
+                        }
                     }
                 }
             }
@@ -1809,6 +1865,9 @@ bool LivePlanner::tryCachedPlanRescue(
                 if (!node.dualState.alive) {
                     node.state.alive = false;
                     break;
+                }
+                if (m.hitTriggerSwitch || m2.hitTriggerSwitch) {
+                    mergeDualGroupEffects(node.state, node.dualState);
                 }
                 if (node.state.mode == node.dualState.mode) {
                     if (m.flippedGravity && !m2.flippedGravity
@@ -2247,6 +2306,189 @@ PlanResult LivePlanner::plan(
     m_lastDecision = result.holdButton;
     m_hasCommittedAction = true;
     return result;
+}
+
+void LivePlanner::projectTwoPlayerCoopObjects(
+    SimState const& selfState,
+    SimState const& partnerState,
+    PlanResult const& partnerPlan,
+    bool isSelfP2,
+    std::vector<WorldObject>& objects
+) noexcept {
+    if (objects.empty()) return;
+
+    bool const goingLeft = selfState.goingLeft;
+    float const minPlayerX = std::min(selfState.x, partnerState.x);
+    float const maxPlayerX = std::max(selfState.x, partnerState.x);
+    float const expandMinY = std::min(selfState.floorY, selfState.y) - 380.f;
+    float const expandMaxY = std::max(selfState.ceilingY, selfState.y) + 380.f;
+
+    auto isObjAlreadyAct = [isSelfP2](WorldObject const& o) noexcept {
+        return isSelfP2 ? o.alreadyActivatedP2 : o.alreadyActivated;
+    };
+
+    // 1. Partner Speed-Portal Projection: any Speed Portal intersected by partnerPlan.bestPath
+    //    globally changes both players' horizontal speed when partner hits it!
+    if (!partnerPlan.bestPath.empty()) {
+        for (auto& obj : objects) {
+            if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
+                && !isObjAlreadyAct(obj)) {
+                for (auto const& pt : partnerPlan.bestPath) {
+                    if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
+                        && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
+                        obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
+                        obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Co-op Dual Key / TriggerSwitch Pairing & Projection (e.g. Duelo Maestro 61%-83%
+    //    where P1 & P2 must collect separate keys to disable two stacked full-screen walls!).
+    struct SwitchCand {
+        size_t objIdx = 0;
+        float cx = 0.f;
+        float cy = 0.f;
+        int16_t primaryGroup = 0;
+        float wallX = 0.f;
+        bool hasWall = false;
+        bool paired = false;
+        bool ownedBySelf = false;
+        bool projected = false;
+    };
+    constexpr size_t kMaxCands = 24;
+    std::array<SwitchCand, kMaxCands> cands{};
+    size_t candCount = 0;
+
+    for (size_t i = 0; i < objects.size() && candCount < kMaxCands; ++i) {
+        WorldObject const& obj = objects[i];
+        if (obj.kind != ObjectKind::TriggerTouch && obj.kind != ObjectKind::TriggerOrb) continue;
+        if (isObjAlreadyAct(obj) || obj.triggerActionCount == 0) continue;
+        int16_t const primaryGrp = obj.triggerActions[0].groupId;
+        if (primaryGrp <= 0) continue;
+        bool const ahead = goingLeft
+            ? (obj.hitbox.minX <= maxPlayerX + 12.f)
+            : (obj.hitbox.maxX >= minPlayerX - 12.f);
+        if (!ahead) continue;
+
+        SwitchCand& c = cands[candCount++];
+        c.objIdx = i;
+        c.cx = obj.hitbox.centerX();
+        c.cy = obj.hitbox.centerY();
+        c.primaryGroup = primaryGrp;
+    }
+
+    if (candCount == 0) return;
+
+    // Locate the earliest ahead barrier X controlled by each switch's primary target group
+    // so co-op key pairs that open two stacked walls at the same gate X (even when keys are
+    // staggered up to 450u apart, like Duelo Maestro 76.4%!) are paired automatically!
+    for (auto const& obj : objects) {
+        if (obj.groupCount == 0 || !isBarrierKindForSwitch(obj.kind)) continue;
+        float const ox = obj.hitbox.centerX();
+        for (size_t ci = 0; ci < candCount; ++ci) {
+            SwitchCand& c = cands[ci];
+            bool const aheadOfSwitch = goingLeft ? (ox <= c.cx + 30.f) : (ox >= c.cx - 30.f);
+            if (!aheadOfSwitch) continue;
+            bool matchesGrp = false;
+            for (uint8_t gi = 0; gi < obj.groupCount && gi < 4; ++gi) {
+                if (obj.targetGroups[gi] == c.primaryGroup) {
+                    matchesGrp = true;
+                    break;
+                }
+            }
+            if (!matchesGrp) continue;
+            if (!c.hasWall || (goingLeft ? (ox > c.wallX) : (ox < c.wallX))) {
+                c.hasWall = true;
+                c.wallX = ox;
+            }
+        }
+    }
+
+    // Greedily pair complementary co-op switches using canonical (P1, P2) vertical assignment
+    // so P1's call and P2's call ALWAYS agree 100% on who collects the lower vs upper key!
+    SimState const& p1 = isSelfP2 ? partnerState : selfState;
+    SimState const& p2 = isSelfP2 ? selfState : partnerState;
+
+    for (size_t a = 0; a < candCount; ++a) {
+        if (cands[a].paired) continue;
+        size_t bestB = candCount;
+        float bestScore = 1e9f;
+        for (size_t b = a + 1; b < candCount; ++b) {
+            if (cands[b].paired) continue;
+            if (cands[a].primaryGroup == cands[b].primaryGroup) continue;
+            float const dx = std::abs(cands[a].cx - cands[b].cx);
+            float const dy = std::abs(cands[a].cy - cands[b].cy);
+            bool const sameXPair = (dx <= 180.f && dy >= 40.f);
+            bool const sharedGatePair = cands[a].hasWall && cands[b].hasWall
+                && (std::abs(cands[a].wallX - cands[b].wallX) <= 60.f)
+                && (dx <= 450.f);
+            if (!sameXPair && !sharedGatePair) continue;
+            float const pairCost = sharedGatePair
+                ? (std::abs(cands[a].wallX - cands[b].wallX) + dx * 0.25f)
+                : (100.f + dx);
+            if (pairCost < bestScore) {
+                bestScore = pairCost;
+                bestB = b;
+            }
+        }
+        if (bestB >= candCount) continue;
+
+        cands[a].paired = true;
+        cands[bestB].paired = true;
+
+        size_t const lo = (cands[a].cy <= cands[bestB].cy) ? a : bestB;
+        size_t const hi = (lo == a) ? bestB : a;
+
+        float const yDiff = p2.y - p1.y;
+        bool p1TakesLo = true;
+        if (std::abs(yDiff) >= 24.f) {
+            p1TakesLo = (yDiff > 0.f);
+        } else if (p1.upsideDown != p2.upsideDown) {
+            p1TakesLo = !p1.upsideDown;
+        } else {
+            p1TakesLo = true;
+        }
+
+        size_t const selfCand = isSelfP2 ? (p1TakesLo ? hi : lo) : (p1TakesLo ? lo : hi);
+        size_t const partnerCand = (selfCand == lo) ? hi : lo;
+        cands[selfCand].ownedBySelf = true;
+
+        WorldObject& partnerObj = objects[cands[partnerCand].objIdx];
+        bool const partnerCanReach = goingLeft
+            ? (partnerState.x >= partnerObj.hitbox.minX - 12.f)
+            : (partnerState.x <= partnerObj.hitbox.maxX + 12.f);
+        if (partnerCanReach) {
+            if (partnerObj.kind == ObjectKind::TriggerOrb) {
+                partnerObj.kind = ObjectKind::TriggerTouch;
+            }
+            partnerObj.hitbox.minY = std::min(partnerObj.hitbox.minY, expandMinY);
+            partnerObj.hitbox.maxY = std::max(partnerObj.hitbox.maxY, expandMaxY);
+            cands[partnerCand].projected = true;
+        }
+    }
+
+    // 3. Unpaired TriggerTouch switches intersected by partnerPlan.bestPath (e.g. single-lane
+    //    partner door switch): project vertically so self sees partner opening the shared door!
+    if (!partnerPlan.bestPath.empty()) {
+        for (size_t ci = 0; ci < candCount; ++ci) {
+            SwitchCand& c = cands[ci];
+            if (c.ownedBySelf || c.projected) continue;
+            WorldObject& obj = objects[c.objIdx];
+            if (obj.kind != ObjectKind::TriggerTouch) continue;
+            for (auto const& pt : partnerPlan.bestPath) {
+                if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
+                    && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
+                    obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
+                    obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
+                    c.projected = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 } // namespace autopilot

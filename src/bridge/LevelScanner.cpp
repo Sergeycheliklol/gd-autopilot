@@ -739,8 +739,16 @@ void LevelScanner::appendStaticIfLive(
     if (entry.needsActivationCheck && entry.enhancedPtr) {
         bool const actP1 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer1;
         bool const actP2 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer2;
-        wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
-        wo.alreadyActivatedP2 = actP2;
+        if (wo.kind == ObjectKind::TriggerTouch) {
+            // Collectible keys / touch triggers are shared globally: once EITHER player collects it,
+            // both players immediately see it as already activated!
+            bool const sharedAct = actP1 || actP2;
+            wo.alreadyActivated = sharedAct;
+            wo.alreadyActivatedP2 = sharedAct;
+        } else {
+            wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
+            wo.alreadyActivatedP2 = actP2;
+        }
     }
 
     // Refresh target position if orange teleport portal moved dynamically via a group.
@@ -882,8 +890,16 @@ void LevelScanner::appendDynamicIfLive(
     if (entry.needsActivationCheck && entry.enhancedPtr) {
         bool const actP1 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer1;
         bool const actP2 = !wo.isMultiActivate && entry.enhancedPtr->m_activatedByPlayer2;
-        wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
-        wo.alreadyActivatedP2 = actP2;
+        if (wo.kind == ObjectKind::TriggerTouch) {
+            // Collectible keys / touch triggers are shared globally: once EITHER player collects it,
+            // both players immediately see it as already activated!
+            bool const sharedAct = actP1 || actP2;
+            wo.alreadyActivated = sharedAct;
+            wo.alreadyActivatedP2 = sharedAct;
+        } else {
+            wo.alreadyActivated = isPlayer2 ? actP2 : actP1;
+            wo.alreadyActivatedP2 = actP2;
+        }
     }
 
     if (entry.teleportPtr && entry.teleportPtr->m_orangePortal) {

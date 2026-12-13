@@ -227,8 +227,9 @@ struct SimState {
     float ceilingY = 3000.f;
     bool hasCeiling = false;
 
-    // Active Move/Toggle group effects triggered inside this simulated branch (compact 64-byte POD!).
-    std::array<ActiveGroupEffect, 4> groupEffects{};
+    // Active Move/Toggle group effects triggered inside this simulated branch (supports up to 4 co-op key pairs!).
+    static constexpr uint8_t kMaxGroupEffects = 8;
+    std::array<ActiveGroupEffect, kMaxGroupEffects> groupEffects{};
     uint8_t groupEffectCount = 0;
 
     // Outcome

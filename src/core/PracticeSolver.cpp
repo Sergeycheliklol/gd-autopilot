@@ -422,58 +422,7 @@ SolverAction PracticeSolver::onPlayerDeath(
     bool diedImmediately = (deathProgress - top.tick < 36) && (top.stagnantAttempts >= 2);
 
     if (!top.isRoot && (top.stagnantAttempts >= maxBeforeBacktrack || diedImmediately)) {
-        m_blacklistedCheckpointX.push_back(top.x);
-        if (m_blacklistedCheckpointX.size() > 32) {
-            m_blacklistedCheckpointX.erase(m_blacklistedCheckpointX.begin());
-        }
-
-        // Capture full doomed-corridor breadcrumbs from parent fork -> doomed checkpoint -> death
-        // so LevelMemory can backpropagate genuine dead-end forks (while flagging cross-mode or
-        // distant deaths so earlier Ship/Wave corridors are never falsely poisoned!).
-        m_lastBacktrackInfo.doomedX = top.x;
-        m_lastBacktrackInfo.doomedY = top.y;
-        m_lastBacktrackInfo.forkX = (m_stack.size() >= 2) ? m_stack[m_stack.size() - 2].x : 0.f;
-        m_lastBacktrackInfo.crossModeOrDistant = (modeAtDeath != top.checkpointMode)
-            || (std::abs(deathX - top.x) > 360.f);
-        m_lastBacktrackInfo.doomedPath = top.entryBreadcrumbs;
-        m_lastBacktrackInfo.doomedPath.push_back({ top.x, top.y });
-        if (deathX > top.x + 20.f) {
-            m_lastBacktrackInfo.doomedPath.push_back({ deathX, deathY });
-        }
-
-        float const doomedX = top.x;
-        m_stack.pop_back();
-        ++m_backtracks;
-
-        if (!m_stack.empty()) {
-            auto& parent = m_stack.back();
-            ++parent.stagnantAttempts;
-            parent.lastDeathMode = modeAtDeath;
-            parent.gradientDir = 0;
-            parent.gradientStep = 0;
-            parent.lastShiftDelta = 0;
-            parent.lastShiftTarget = 0;
-            parent.pendingBisectDelta = 0;
-            parent.lastImproved = false;
-            parent.microProgressStreak = 0;
-            parent.earlyPrefixFails = 0;
-            if (isHybrid) {
-                // Hand control straight back to LivePlanner + newly updated LevelMemory on respawn
-                // so the AI immediately takes the alternate fork instead of replaying the doomed genome!
-                if (parent.bestXReached >= doomedX - 30.f) {
-                    parent.bestGenome.clear();
-                    parent.elites.clear();
-                }
-                parent.liveRecoveryUsed = 0;
-                parent.activeTrial.clear();
-                parent.trialStartTick = -1;
-                parent.trialEndTick = -1;
-                parent.strategyName = "AI fork retry";
-            } else {
-                buildNextTrial(parent, deathProgress, false, false);
-            }
-        }
-        return SolverAction::BacktrackPopCheckpoint;
+        return forceBacktrackPop(deathProgress, deathX, deathY, modeAtDeath, config);
     }
 
     // If Live AI tripped early before reaching a surgical Solver window, give Live AI an immediate
@@ -518,6 +467,101 @@ SolverAction PracticeSolver::onPlayerDeath(
 void PracticeSolver::onRespawnAtCheckpoint(int restoredProgress) {
     while (m_stack.size() > 1 && m_stack.back().tick > restoredProgress + 8) {
         m_stack.pop_back();
+    }
+    beginAttemptFromTop();
+}
+
+int PracticeSolver::currentStagnantAttempts() const noexcept {
+    return m_stack.empty() ? 0 : m_stack.back().stagnantAttempts;
+}
+
+SolverAction PracticeSolver::forceBacktrackPop(
+    int deathProgress,
+    float deathX,
+    float deathY,
+    PlayerMode modeAtDeath,
+    BotConfig const& config
+) {
+    if (m_stack.size() <= 1 || m_stack.back().isRoot) {
+        return SolverAction::None;
+    }
+    bool const isHybrid = (config.mode == BotMode::Hybrid);
+    auto& top = m_stack.back();
+
+    m_blacklistedCheckpointX.push_back(top.x);
+    if (m_blacklistedCheckpointX.size() > 32) {
+        m_blacklistedCheckpointX.erase(m_blacklistedCheckpointX.begin());
+    }
+
+    m_lastBacktrackInfo.doomedX = top.x;
+    m_lastBacktrackInfo.doomedY = top.y;
+    m_lastBacktrackInfo.forkX = (m_stack.size() >= 2) ? m_stack[m_stack.size() - 2].x : 0.f;
+    m_lastBacktrackInfo.crossModeOrDistant = (modeAtDeath != top.checkpointMode)
+        || (std::abs(deathX - top.x) > 360.f);
+    m_lastBacktrackInfo.doomedPath = top.entryBreadcrumbs;
+    m_lastBacktrackInfo.doomedPath.push_back({ top.x, top.y });
+    if (deathX > top.x + 20.f) {
+        m_lastBacktrackInfo.doomedPath.push_back({ deathX, deathY });
+    }
+
+    float const doomedX = top.x;
+    m_stack.pop_back();
+    ++m_backtracks;
+
+    if (!m_stack.empty()) {
+        auto& parent = m_stack.back();
+        ++parent.stagnantAttempts;
+        parent.lastDeathMode = modeAtDeath;
+        parent.gradientDir = 0;
+        parent.gradientStep = 0;
+        parent.lastShiftDelta = 0;
+        parent.lastShiftTarget = 0;
+        parent.pendingBisectDelta = 0;
+        parent.lastImproved = false;
+        parent.microProgressStreak = 0;
+        parent.earlyPrefixFails = 0;
+        if (isHybrid) {
+            if (parent.bestXReached >= doomedX - 30.f) {
+                parent.bestGenome.clear();
+                parent.elites.clear();
+            }
+            parent.liveRecoveryUsed = 0;
+            parent.activeTrial.clear();
+            parent.trialStartTick = -1;
+            parent.trialEndTick = -1;
+            parent.strategyName = "AI fork retry";
+        } else {
+            buildNextTrial(parent, deathProgress, false, false);
+        }
+    }
+    return SolverAction::BacktrackPopCheckpoint;
+}
+
+void PracticeSolver::popCheckpointForSync(bool isHybrid) {
+    if (m_stack.size() <= 1 || m_stack.back().isRoot) return;
+    float const doomedX = m_stack.back().x;
+    m_stack.pop_back();
+    if (!m_stack.empty()) {
+        auto& parent = m_stack.back();
+        parent.gradientDir = 0;
+        parent.gradientStep = 0;
+        parent.lastShiftDelta = 0;
+        parent.lastShiftTarget = 0;
+        parent.pendingBisectDelta = 0;
+        parent.lastImproved = false;
+        parent.microProgressStreak = 0;
+        parent.earlyPrefixFails = 0;
+        if (isHybrid) {
+            if (parent.bestXReached >= doomedX - 30.f) {
+                parent.bestGenome.clear();
+                parent.elites.clear();
+            }
+            parent.liveRecoveryUsed = 0;
+            parent.activeTrial.clear();
+            parent.trialStartTick = -1;
+            parent.trialEndTick = -1;
+            parent.strategyName = "AI fork retry";
+        }
     }
     beginAttemptFromTop();
 }

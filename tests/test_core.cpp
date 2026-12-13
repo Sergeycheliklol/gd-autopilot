@@ -5799,6 +5799,283 @@ void testDeathLearningSpiderDashAndDueloMaestroV219() {
     std::cout << "[PASS] testDeathLearningSpiderDashAndDueloMaestroV219\n";
 }
 
+void testDueloMaestroCoopKeysAndDualSyncV220() {
+    auto mkBox = [](int& id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id++;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+    auto mkKey = [&](int& id, float cx, float cy, int16_t targetGroup, float sz = 34.5f) {
+        WorldObject k = mkBox(id, ObjectKind::TriggerTouch, cx, cy, sz, sz);
+        k.triggerActions[0] = TriggerAction{ targetGroup, 0, 0, 0, 1, 0 }; // Toggle OFF targetGroup!
+        k.triggerActionCount = 1;
+        return k;
+    };
+    auto addFullWall = [&](std::vector<WorldObject>& vec, int& id, float x, int16_t grp) {
+        // Exact Duelo Maestro stacked 60x60 barriers spanning the entire Ship corridor Y=90..390!
+        for (float cy = 120.f; cy <= 360.f; cy += 60.f) {
+            WorldObject b = mkBox(id, ObjectKind::Solid, x, cy, 34.f, 60.f);
+            b.targetGroups[0] = grp;
+            b.groupCount = 1;
+            vec.push_back(b);
+        }
+    };
+
+    // 1. EXACT Duelo Maestro 61.3%-62.8% "Drop asimétrico" (X=44380..45760) with 3 consecutive
+    //    co-op key pairs (149/150 -> 156/155 -> 149/150 re-enabled at X=45225), Mini/Gravity/3x
+    //    split portals at X=44595, AND poisoned DeathLessons at X=44817.1!
+    for (bool withPoisonedMem : { false, true }) {
+        for (float hz : { 60.f, 144.f, 240.f }) {
+            int id = 36000;
+            std::vector<WorldObject> world;
+            // X=44595: Mini + Normal Gravity + 3x bottom; Regular + Inverse Gravity + 3x top!
+            world.push_back(mkBox(id, ObjectKind::PortalMini, 44595.f, 135.f, 36.f, 90.f));
+            world.push_back(mkBox(id, ObjectKind::PortalGravityNormal, 44595.f, 135.f, 36.f, 90.f));
+            world.push_back(mkBox(id, ObjectKind::PortalSpeedFaster, 44595.f, 135.f, 36.f, 90.f));
+            world.push_back(mkBox(id, ObjectKind::PortalRegular, 44595.f, 345.f, 36.f, 90.f));
+            world.push_back(mkBox(id, ObjectKind::PortalGravityInverse, 44595.f, 345.f, 36.f, 90.f));
+            world.push_back(mkBox(id, ObjectKind::PortalSpeedFaster, 44595.f, 345.f, 36.f, 90.f));
+
+            // Gate 1 (X=44834.5): Key 149 (44715, 135) + Key 150 (44715, 352.5)
+            world.push_back(mkKey(id, 44715.f, 135.f, 149));
+            world.push_back(mkKey(id, 44715.f, 352.5f, 150));
+            addFullWall(world, id, 44834.5f, 149);
+            addFullWall(world, id, 44834.5f, 150);
+
+            // Gate 2 (X=45404.5): Key 156 (45277.5, 180) + Key 155 (45285, 322.5)
+            world.push_back(mkKey(id, 45277.5f, 180.f, 156, 36.f));
+            world.push_back(mkKey(id, 45285.f, 322.5f, 155, 36.f));
+            addFullWall(world, id, 45404.5f, 156);
+            addFullWall(world, id, 45404.5f, 155);
+
+            // Gate 3 (X=45614.5): Key 149 (45487.5, 172.5) + Key 150 (45495, 345)
+            // (Groups 149 & 150 are re-enabled live at X=45225 just like Duelo Maestro's Toggle triggers!)
+            world.push_back(mkKey(id, 45487.5f, 172.5f, 149, 36.f));
+            world.push_back(mkKey(id, 45495.f, 345.f, 150, 36.f));
+            addFullWall(world, id, 45614.5f, 149);
+            addFullWall(world, id, 45614.5f, 150);
+
+            std::sort(world.begin(), world.end(), [](WorldObject const& a, WorldObject const& b) {
+                return a.hitbox.minX < b.hitbox.minX;
+            });
+
+            LevelMemory mem;
+            if (withPoisonedMem) {
+                std::vector<TraceSample> t;
+                t.push_back(TraceSample{ 44740.f, 200.f, 100, false, PlayerMode::Ship, false });
+                mem.recordDeathWithTrace(44817.1f, 197.5f, PlayerMode::Ship, false, false, t);
+                mem.recordDeathWithTrace(44817.1f, 305.8f, PlayerMode::Ship, true, false, t);
+            }
+
+            LivePlanner planner1, planner2;
+            BotConfig cfg{};
+            cfg.mode = BotMode::LiveAI;
+            cfg.matchGameFps = true;
+            cfg.detectedGameFps = hz;
+            cfg.lookaheadSeconds = 1.55f;
+            cfg.beamWidth = 32;
+
+            SimState p1{}, p2{};
+            p1.x = 44380.f; p1.y = 200.f; p1.mode = PlayerMode::Ship; p1.onGround = false;
+            p1.hasCeiling = true; p1.floorY = 90.f; p1.ceilingY = 390.f;
+            p1.playerSpeed = 0.7f; p1.speedMultiplier = 5.980002f; // Slow speed into 3x Drop!
+            p2 = p1; p2.y = 290.f; p2.upsideDown = true;
+
+            // Live world disabled-group state (mirrors PlayLayer live m_isGroupDisabled!)
+            std::array<bool, 200> disabledGrp{};
+            bool reenabled149150 = false;
+            ActivatedSet act1{}, act2{};
+            PlanResult lastP1{}, lastP2{};
+            int planStart1 = 0, planStart2 = 0;
+            bool sawBothSurvivingBeforeGate1 = false;
+            int keysCollected = 0;
+
+            float const dt = 1.f / hz;
+            int const maxSteps = static_cast<int>(6.0f * hz);
+            int const replanStride = std::max(1, static_cast<int>(std::lround(hz / 30.f)));
+            for (int step = 0; step < maxSteps && p1.alive && p2.alive && p1.x < 45720.f; ++step) {
+                int const prog = static_cast<int>(std::lround(static_cast<float>(step) * (480.f / hz)));
+                if (!reenabled149150 && p1.x >= 45225.f) {
+                    disabledGrp[149] = false;
+                    disabledGrp[150] = false;
+                    reenabled149150 = true;
+                }
+
+                // Build live visible object view (excluding currently disabled groups & already-collected keys!)
+                auto buildLiveView = [&](bool isP2) {
+                    std::vector<WorldObject> view;
+                    view.reserve(world.size());
+                    for (auto o : world) {
+                        if (o.groupCount > 0 && disabledGrp[static_cast<size_t>(o.targetGroups[0])]) {
+                            continue;
+                        }
+                        if (o.kind == ObjectKind::TriggerTouch && (act1.contains(o.uniqueId) || act2.contains(o.uniqueId))) {
+                            continue;
+                        }
+                        if (act1.contains(o.uniqueId)) o.alreadyActivated = true;
+                        if (act2.contains(o.uniqueId)) o.alreadyActivatedP2 = true;
+                        if (isP2) o.alreadyActivated = o.alreadyActivatedP2;
+                        view.push_back(o);
+                    }
+                    return view;
+                };
+
+                if (step == 0 || (step % replanStride) == 0 || !lastP1.survivedHorizon || !lastP2.survivedHorizon) {
+                    MemorySlice ms{};
+                    if (withPoisonedMem) mem.queryWindow(p1.x - 120.f, p1.x + 800.f, ms);
+                    MemorySlice const* mp = ms.empty() ? nullptr : &ms;
+
+                    auto view1 = buildLiveView(false);
+                    LivePlanner::projectTwoPlayerCoopObjects(p1, p2, lastP2, false, view1);
+                    lastP1 = planner1.plan(p1, view1, {}, cfg, nullptr, mp);
+                    planStart1 = prog;
+
+                    auto view2 = buildLiveView(true);
+                    LivePlanner::projectTwoPlayerCoopObjects(p2, p1, lastP1, true, view2);
+                    lastP2 = planner2.plan(p2, view2, {}, cfg, nullptr, mp);
+                    planStart2 = prog;
+
+                    if (p1.x >= 44580.f && p1.x <= 44700.f && lastP1.survivedHorizon && lastP2.survivedHorizon) {
+                        sawBothSurvivingBeforeGate1 = true;
+                    }
+                }
+
+                auto readHold = [&](PlanResult const& pl, int startProg) {
+                    float const su = std::max(1.f, pl.stepProgressUnitsF);
+                    size_t const idx = static_cast<size_t>(std::max(0.f, static_cast<float>(prog - startProg) / su));
+                    return (idx < pl.actionSchedule.size()) ? pl.actionSchedule[idx] : pl.holdButton;
+                };
+                bool const h1 = readHold(lastP1, planStart1);
+                bool const h2 = readHold(lastP2, planStart2);
+
+                // Step BOTH players against the REAL live world (NO projected keys in physics!)
+                auto liveWorld1 = buildLiveView(false);
+                auto liveWorld2 = buildLiveView(true);
+                float const prevSp1 = p1.playerSpeed;
+                float const prevSp2 = p2.playerSpeed;
+
+                SimState prev1 = p1, prev2 = p2;
+                PhysicsSim::step(p1, h1, dt, liveWorld1, act1, 0.f, false);
+                PhysicsSim::step(p2, h2, dt, liveWorld2, act2, 0.f, true);
+
+                // Mirror global GD speed portal propagation + global Collectible Key group toggling!
+                if (std::abs(p1.playerSpeed - prevSp1) > 0.02f) {
+                    p2.playerSpeed = p1.playerSpeed;
+                    p2.speedMultiplier = p1.speedMultiplier;
+                } else if (std::abs(p2.playerSpeed - prevSp2) > 0.02f) {
+                    p1.playerSpeed = p2.playerSpeed;
+                    p1.speedMultiplier = p2.speedMultiplier;
+                }
+                for (auto const& o : world) {
+                    if (o.kind != ObjectKind::TriggerTouch || o.triggerActionCount == 0) continue;
+                    bool const p1Got = act1.contains(o.uniqueId) && !disabledGrp[static_cast<size_t>(o.triggerActions[0].groupId)];
+                    bool const p2Got = act2.contains(o.uniqueId) && !disabledGrp[static_cast<size_t>(o.triggerActions[0].groupId)];
+                    if ((p1Got || p2Got) && (prev1.x <= o.hitbox.maxX + 20.f || prev2.x <= o.hitbox.maxX + 20.f)) {
+                        disabledGrp[static_cast<size_t>(o.triggerActions[0].groupId)] = true;
+                        ++keysCollected;
+                    }
+                }
+                // Clear local SimState::groupEffects since live GD disabledGrp tracks them globally!
+                p1.groupEffectCount = 0;
+                p2.groupEffectCount = 0;
+            }
+            assert(p1.alive && p2.alive && p1.x >= 45720.f && p2.x >= 45720.f
+                && keysCollected >= 6 && sawBothSurvivingBeforeGate1
+                && "Duelo Maestro 61%-63% Drop Asimetrico (3 consecutive co-op key gates + poisoned mem) must clear 100%!");
+        }
+    }
+
+    // 2. Staggered Co-op Key Pair (Duelo Maestro 76.4% dx=330u!): shared-gate wall pairing!
+    {
+        int id = 36500;
+        std::vector<WorldObject> objs;
+        objs.push_back(mkKey(id, 1000.f, 165.f, 155));
+        objs.push_back(mkKey(id, 1330.f, 345.f, 156)); // 330u staggered X!
+        addFullWall(objs, id, 1480.f, 155);
+        addFullWall(objs, id, 1480.f, 156);
+        std::sort(objs.begin(), objs.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        SimState p1{}, p2{};
+        p1.x = 800.f; p1.y = 180.f; p1.mode = PlayerMode::Ship; p1.hasCeiling = true; p1.floorY = 90.f; p1.ceilingY = 390.f;
+        p2 = p1; p2.y = 320.f; p2.upsideDown = true;
+
+        std::vector<WorldObject> p1Objs = objs;
+        LivePlanner::projectTwoPlayerCoopObjects(p1, p2, PlanResult{}, false, p1Objs);
+        // Key 155 (lower, owned by P1) keeps exact hitbox; Key 156 (upper, owned by P2) is vertically expanded!
+        assert(p1Objs[0].hitbox.height() < 50.f && p1Objs[1].hitbox.height() > 500.f
+            && "Staggered dx=330u shared-gate co-op keys must still pair and project partner key!");
+    }
+
+    // 3. 1-Player Dual Shared Group Effects (P1 & P2 collect separate keys in 1P Dual!):
+    {
+        int id = 36600;
+        std::vector<WorldObject> objs;
+        objs.push_back(mkKey(id, 220.f, 140.f, 149, 44.f));
+        objs.push_back(mkKey(id, 220.f, 340.f, 150, 44.f));
+        addFullWall(objs, id, 360.f, 149);
+        addFullWall(objs, id, 360.f, 150);
+        std::sort(objs.begin(), objs.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        SimState p1{}, p2{};
+        p1.x = 120.f; p1.y = 140.f; p1.mode = PlayerMode::Ship; p1.hasCeiling = true; p1.floorY = 90.f; p1.ceilingY = 390.f;
+        p2 = p1; p2.y = 340.f; p2.upsideDown = true;
+
+        LivePlanner lp;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.4f;
+        cfg.beamWidth = 32;
+        auto pl = lp.plan(p1, objs, {}, cfg, &p2, nullptr);
+        assert(pl.survivedHorizon
+            && "1P Dual LivePlanner must merge groupEffects across P1 & P2 so dual keys disable stacked walls!");
+    }
+
+    // 4. 2-Player Dual Combined Backtrack Cap & 1-to-1 Checkpoint Stack Lockstep:
+    {
+        PracticeSolver s1, s2;
+        BotConfig cfg{};
+        cfg.mode = BotMode::Hybrid;
+        cfg.maxAttemptsPerCheckpoint = 10;
+        s1.onCheckpointPlaced(200, 400.f, 165.f, false, PlayerMode::Ship);
+        s2.onCheckpointPlaced(200, 400.f, 345.f, false, PlayerMode::Ship);
+        s1.onCheckpointPlaced(500, 900.f, 165.f, false, PlayerMode::Ship);
+        s2.onCheckpointPlaced(500, 900.f, 345.f, false, PlayerMode::Ship);
+        assert(s1.stats().activeCheckpoints == 2 && s2.stats().activeCheckpoints == 2);
+
+        // Alternate P1 & P2 deaths at exact same spot: 5 P1 + 5 P2 = 10 combined stagnant attempts!
+        bool backtracked = false;
+        for (int i = 0; i < 14; ++i) {
+            s1.onRespawnAtCheckpoint(500);
+            s2.onRespawnAtCheckpoint(500);
+            bool const p2Died = (i % 2 == 1);
+            PracticeSolver& tgt = p2Died ? s2 : s1;
+            PracticeSolver& oth = p2Died ? s1 : s2;
+            SolverAction act = tgt.onPlayerDeath(660, 1200.f, p2Died ? 345.f : 165.f, PlayerMode::Ship, cfg);
+            if (act != SolverAction::BacktrackPopCheckpoint && tgt.canBacktrack()) {
+                int const comb = s1.currentStagnantAttempts() + s2.currentStagnantAttempts();
+                if (comb >= cfg.maxAttemptsPerCheckpoint) {
+                    act = tgt.forceBacktrackPop(660, 1200.f, p2Died ? 345.f : 165.f, PlayerMode::Ship, cfg);
+                }
+            }
+            if (act == SolverAction::BacktrackPopCheckpoint) {
+                oth.popCheckpointForSync(true);
+                backtracked = true;
+                assert(i < 12 && "Alternating P1/P2 deaths must backtrack at combined cap (NOT 2x cap)!");
+                break;
+            }
+        }
+        assert(backtracked && s1.stats().activeCheckpoints == 1 && s2.stats().activeCheckpoints == 1
+            && "2P Dual backtrack must pop BOTH P1 & P2 checkpoint stacks in 1-to-1 lockstep!");
+    }
+
+    std::cout << "[PASS] testDueloMaestroCoopKeysAndDualSyncV220\n";
+}
+
 } // namespace
 
 int main() {
@@ -5834,6 +6111,7 @@ int main() {
     testBloodbathAndCataclysmBallV217();
     testBloodbathTransitionAndSolverV218();
     testDeathLearningSpiderDashAndDueloMaestroV219();
-    std::cout << "All GD AutoPilot v2.19.0 core tests passed!\n";
+    testDueloMaestroCoopKeysAndDualSyncV220();
+    std::cout << "All GD AutoPilot v2.20.0 core tests passed!\n";
     return 0;
 }

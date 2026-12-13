@@ -42,7 +42,8 @@ int computeReplanIntervalTicks(
     bool hasValidSchedule,
     float activeFps,
     int rawReplanSetting,
-    bool hasRecentRetry
+    bool hasRecentRetry,
+    bool isTwoPlayerDual = false
 ) noexcept {
     float const userScale = static_cast<float>(std::clamp(rawReplanSetting, 1, 12)) * 0.5f;
     auto msToTicks = [activeFps](float ms) noexcept -> int {
@@ -55,13 +56,19 @@ int computeReplanIntervalTicks(
     bool const isUfoOrSwing = (state.mode == PlayerMode::UFO || state.mode == PlayerMode::Swing);
     bool const isRobotBoost = (state.mode == PlayerMode::Robot) && state.robotBoosting;
 
-    // Ultra-crisp ~16ms (60 Hz) cadence for immediate emergencies or razor-thin (< 4.5u) Demon gaps.
+    // When the planner already failed to find a surviving path (e.g. unavoidable wall ahead),
+    // Pass 1 + Pass 2 both execute — throttle to ~32ms solo (~45ms in 2P Dual) so failing plans
+    // NEVER trigger a 18 FPS lag spiral! Genuine state transitions / new orbs still replan instantly.
+    if (!plan.survivedHorizon) {
+        return msToTicks((isTwoPlayerDual ? 45.f : 32.f) * userScale);
+    }
+
+    // Ultra-crisp ~16ms (60 Hz) cadence for immediate surviving emergencies or razor-thin (< 4.5u) Demon gaps.
     bool const needsUltraCrisp = !hasValidSchedule
-        || !plan.survivedHorizon
         || plan.fallDoomed
         || (plan.minClearance < 4.5f);
     if (needsUltraCrisp) {
-        return msToTicks(16.f * userScale);
+        return msToTicks((isTwoPlayerDual ? 22.f : 16.f) * userScale);
     }
 
     // Crisp ~25ms (40 Hz) cadence for tight clearance, Wave, moving triggers, dashing, tight Ball/Spider, or Robot boost.
@@ -75,7 +82,7 @@ int computeReplanIntervalTicks(
         || ((isShip || isUfoOrSwing) && plan.minClearance < 14.f)
         || (hasRecentRetry && plan.minClearance < 16.f);
     if (needsCrisp) {
-        return msToTicks(25.f * userScale);
+        return msToTicks((isTwoPlayerDual ? 30.f : 25.f) * userScale);
     }
 
     // Relaxed ~66ms (15 Hz) cruising cadence in wide-open static terrain (zero wasted CPU!).
@@ -1302,12 +1309,14 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
             && !m_lastPlan.fallDoomed
             && !m_lastPlan.actionSchedule.empty()
             && (curSchedIdx < m_lastPlan.actionSchedule.size());
-        bool const scheduleLow = m_lastPlan.actionSchedule.empty()
-            || (curSchedIdx + 4 >= m_lastPlan.actionSchedule.size());
+        // Only trigger early schedule-low refresh when a VALID surviving schedule is about to run out
+        // (never let a short failing !survivedHorizon plan bypass effectiveInterval and spam 240Hz replans!).
+        bool const scheduleLow = hasValidSchedule
+            && (curSchedIdx + 4 >= m_lastPlan.actionSchedule.size());
 
         bool const hasRecentRetry = usePracticeSolver && (m_solver.stats().currentCheckpointAttempts > 0);
         int const effectiveInterval = computeReplanIntervalTicks(
-            p1State, m_lastPlan, hasValidSchedule, activeFps, m_config.replanIntervalTicks, hasRecentRetry
+            p1State, m_lastPlan, hasValidSchedule, activeFps, m_config.replanIntervalTicks, hasRecentRetry, isTwoPlayerDual
         );
         bool const urgentEvent = stateTransition || enteredNewOrb || scheduleLow || m_pendingUrgentReplan;
         bool const wantReplan = (m_ticksSinceReplan == 0)
@@ -1360,22 +1369,13 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                 MemorySlice const* memPtr = m_memorySliceScratch.empty() ? nullptr : &m_memorySliceScratch;
 
                 m_scanner.queryLookahead(p1State, lookaheadDist, m_nearbyScratch, false, frame);
-                // In 2-Player Asymmetric Dual (Duelo Maestro!), a Speed Portal placed ONLY in P2's lane
-                // globally changes P1's speed when P2 hits it — project any partner-hit speed portal to P1!
-                if (isTwoPlayerDual && !m_lastPlanP2.bestPath.empty()) {
-                    for (auto& obj : m_nearbyScratch) {
-                        if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
-                            && !obj.alreadyActivated) {
-                            for (auto const& pt : m_lastPlanP2.bestPath) {
-                                if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
-                                    && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
-                                    obj.hitbox.minY = std::min(obj.hitbox.minY, p1State.y - 450.f);
-                                    obj.hitbox.maxY = std::max(obj.hitbox.maxY, p1State.y + 450.f);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                // In 2-Player Asymmetric Dual (Duelo Maestro!), project BOTH partner Speed Portals
+                // AND complementary Co-op Dual Keys / TriggerSwitches so P1 sees a genuinely solvable
+                // horizon if and only if it collects its own assigned key!
+                if (isTwoPlayerDual) {
+                    LivePlanner::projectTwoPlayerCoopObjects(
+                        p1State, p2LiveState, m_lastPlanP2, false, m_nearbyScratch
+                    );
                 }
                 m_lastPlan = m_planner.plan(
                     p1State,
@@ -1520,19 +1520,23 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                     && !m_lastPlanP2.fallDoomed
                     && !m_lastPlanP2.actionSchedule.empty()
                     && (curSchedIdxP2 < m_lastPlanP2.actionSchedule.size());
-                bool const schedLowP2 = m_lastPlanP2.actionSchedule.empty()
-                    || (curSchedIdxP2 + 4 >= m_lastPlanP2.actionSchedule.size());
+                bool const schedLowP2 = hasValidSchedP2
+                    && (curSchedIdxP2 + 4 >= m_lastPlanP2.actionSchedule.size());
 
                 bool const hasRecentRetryP2 = usePracticeSolver && (m_solverP2.stats().currentCheckpointAttempts > 0);
                 int const effIntervalP2 = computeReplanIntervalTicks(
-                    p2State, m_lastPlanP2, hasValidSchedP2, activeFps, m_config.replanIntervalTicks, hasRecentRetryP2
+                    p2State, m_lastPlanP2, hasValidSchedP2, activeFps, m_config.replanIntervalTicks, hasRecentRetryP2, true
                 );
+                bool const criticalTransitionP2 = stateTransitionP2 || enteredNewOrbP2 || (m_ticksSinceReplanP2 == 0);
                 bool const urgentEventP2 = stateTransitionP2 || enteredNewOrbP2 || schedLowP2 || m_pendingUrgentReplanP2;
                 bool const wantReplanP2 = (m_ticksSinceReplanP2 == 0)
                     || urgentEventP2
                     || (m_ticksSinceReplanP2 >= effIntervalP2);
-                bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0);
-                if (!withinBudgetP2 && urgentEventP2) {
+                // Stagger routine P2 replans to the next visual frame whenever P1 already replanned
+                // on this render frame, preventing 2x peak frame-time spikes in 2-Player Dual!
+                bool const withinBudgetP2 = (m_replansThisRenderFrameP2 == 0)
+                    && (m_replansThisRenderFrame == 0 || criticalTransitionP2);
+                if (!withinBudgetP2 && (urgentEventP2 || wantReplanP2)) {
                     m_pendingUrgentReplanP2 = true;
                 }
 
@@ -1546,22 +1550,10 @@ void AutoPilotEngine::onPhysicsTick(PlayLayer* playLayer, float dt, bool isHalfT
                         scanSpeedP2 * (effLookSecP2 + 0.18f)
                     );
                     m_scanner.queryLookahead(p2State, lookaheadDistP2, m_nearbyScratch, true, frame);
-                    // Project any Speed Portal that P1's planned trajectory hits so P2 anticipates global speed changes!
-                    if (!m_lastPlan.bestPath.empty()) {
-                        for (auto& obj : m_nearbyScratch) {
-                            if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
-                                && !obj.alreadyActivatedP2) {
-                                for (auto const& pt : m_lastPlan.bestPath) {
-                                    if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
-                                        && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
-                                        obj.hitbox.minY = std::min(obj.hitbox.minY, p2State.y - 450.f);
-                                        obj.hitbox.maxY = std::max(obj.hitbox.maxY, p2State.y + 450.f);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Project partner Speed Portals AND complementary Co-op Dual Keys / TriggerSwitches!
+                    LivePlanner::projectTwoPlayerCoopObjects(
+                        p2State, p1State, m_lastPlan, true, m_nearbyScratch
+                    );
                     float p2MemMinX = p2State.goingLeft ? (p2State.x - lookaheadDistP2 - 120.f) : (p2State.x - 120.f);
                     float p2MemMaxX = p2State.goingLeft ? (p2State.x + 120.f) : (p2State.x + lookaheadDistP2 + 120.f);
                     m_memory.queryWindow(p2MemMinX, p2MemMaxX, m_memorySliceScratch);
@@ -1731,7 +1723,11 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
     // Route P2 deaths in 2-Player Dual to m_solverP2 (mutates ONLY P2 while Live AI keeps flying P1!)
     // and P1 deaths to m_solver (mutates ONLY P1 while Live AI keeps flying P2!).
-    PracticeSolver& targetSolver = (diedP2 && isTwoPlayerDual) ? m_solverP2 : m_solver;
+    // Enforce a COMBINED backtrack budget across P1+P2 so alternating deaths don't double the
+    // attempt cap, AND pop BOTH checkpoint stacks in 1-to-1 lockstep on every backtrack!
+    bool const routeToP2 = (diedP2 && isTwoPlayerDual);
+    PracticeSolver& targetSolver = routeToP2 ? m_solverP2 : m_solver;
+    PracticeSolver& otherSolver = routeToP2 ? m_solver : m_solverP2;
     SolverAction action = targetSolver.onPlayerDeath(
         deathFrame,
         deathPos.x,
@@ -1740,7 +1736,22 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         m_config
     );
 
+    if (action != SolverAction::BacktrackPopCheckpoint
+        && isTwoPlayerDual
+        && playLayer->m_isPracticeMode
+        && targetSolver.canBacktrack()) {
+        int const combinedStagnant = m_solver.currentStagnantAttempts() + m_solverP2.currentStagnantAttempts();
+        int const combinedCap = std::max(6, m_config.maxAttemptsPerCheckpoint);
+        if (combinedStagnant >= combinedCap) {
+            action = targetSolver.forceBacktrackPop(
+                deathFrame, deathPos.x, deathPos.y, deathMode, m_config
+            );
+        }
+    }
+
     if (action == SolverAction::BacktrackPopCheckpoint && playLayer->m_isPracticeMode) {
+        otherSolver.popCheckpointForSync(m_config.mode == BotMode::Hybrid);
+
         auto const& btInfo = targetSolver.lastBacktrackInfo();
         if (!btInfo.crossModeOrDistant) {
             m_memory.recordDoomedPath(btInfo.doomedPath, btInfo.forkX, btInfo.doomedX, btInfo.doomedY);
@@ -1752,7 +1763,7 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
 
         if (playLayer->m_checkpointArray && playLayer->m_checkpointArray->count() > 0) {
             playLayer->removeCheckpoint(false);
-            m_statusNote = fmt::format("Memorized dead-end (BT #{})", targetSolver.stats().backtracks);
+            m_statusNote = fmt::format("Memorized dead-end (BT #{})", m_solver.stats().backtracks + m_solverP2.stats().backtracks);
         }
     }
 }
