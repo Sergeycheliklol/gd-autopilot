@@ -113,11 +113,15 @@ void PracticeSolver::invertWindow(std::vector<HoldInterval>& intervals, int winS
 }
 
 bool PracticeSolver::isHoldingInIntervals(std::vector<HoldInterval> const& intervals, int tick) noexcept {
-    for (auto const& iv : intervals) {
-        if (tick >= iv.startTick && tick < iv.endTick) return true;
-        if (iv.startTick > tick) break;
-    }
-    return false;
+    if (intervals.empty()) return false;
+    auto it = std::upper_bound(
+        intervals.begin(), intervals.end(),
+        tick,
+        [](int t, HoldInterval const& iv) { return t < iv.startTick; }
+    );
+    if (it == intervals.begin()) return false;
+    --it;
+    return tick >= it->startTick && tick < it->endTick;
 }
 
 std::optional<bool> PracticeSolver::decideInput(int currentProgress) const noexcept {
@@ -192,7 +196,9 @@ bool PracticeSolver::shouldPlaceCheckpoint(
 
     // Smart adaptive micro-checkpoint: if we just pushed past our previous hardest spot
     // (after dying earlier), lock in progress much sooner so we don't lose hard-won gains!
-    bool clearedHardSection = (m_totalAttempts > 0) && (playerX > m_bestXOverall + 35.f);
+    // Uses BOTH monotonic progress ticks (works in 2.2 Reverse -X & vertical climbs!) and +X advance.
+    bool clearedHardSection = (m_totalAttempts > 0)
+        && ((playerX > m_bestXOverall + 35.f) || (currentProgress > m_bestTickOverall + 56));
     if (clearedHardSection) {
         baseInterval = std::min(baseInterval, static_cast<int>(0.32f * kProgressPerSecond));
         minDist = 70.f;
@@ -500,11 +506,12 @@ SolverAction PracticeSolver::forceBacktrackPop(
         || (std::abs(deathX - top.x) > 360.f);
     m_lastBacktrackInfo.doomedPath = top.entryBreadcrumbs;
     m_lastBacktrackInfo.doomedPath.push_back({ top.x, top.y });
-    if (deathX > top.x + 20.f) {
+    if (std::abs(deathX - top.x) > 20.f) {
         m_lastBacktrackInfo.doomedPath.push_back({ deathX, deathY });
     }
 
     float const doomedX = top.x;
+    int const doomedTick = top.tick;
     m_stack.pop_back();
     ++m_backtracks;
 
@@ -521,7 +528,10 @@ SolverAction PracticeSolver::forceBacktrackPop(
         parent.microProgressStreak = 0;
         parent.earlyPrefixFails = 0;
         if (isHybrid) {
-            if (parent.bestXReached >= doomedX - 30.f) {
+            bool const reachedDoomedRegion = (doomedX >= parent.x)
+                ? (parent.bestXReached >= doomedX - 30.f)
+                : (parent.bestTickReached >= doomedTick - 48);
+            if (reachedDoomedRegion) {
                 parent.bestGenome.clear();
                 parent.elites.clear();
             }
@@ -540,6 +550,7 @@ SolverAction PracticeSolver::forceBacktrackPop(
 void PracticeSolver::popCheckpointForSync(bool isHybrid) {
     if (m_stack.size() <= 1 || m_stack.back().isRoot) return;
     float const doomedX = m_stack.back().x;
+    int const doomedTick = m_stack.back().tick;
     m_stack.pop_back();
     if (!m_stack.empty()) {
         auto& parent = m_stack.back();
@@ -552,7 +563,10 @@ void PracticeSolver::popCheckpointForSync(bool isHybrid) {
         parent.microProgressStreak = 0;
         parent.earlyPrefixFails = 0;
         if (isHybrid) {
-            if (parent.bestXReached >= doomedX - 30.f) {
+            bool const reachedDoomedRegion = (doomedX >= parent.x)
+                ? (parent.bestXReached >= doomedX - 30.f)
+                : (parent.bestTickReached >= doomedTick - 48);
+            if (reachedDoomedRegion) {
                 parent.bestGenome.clear();
                 parent.elites.clear();
             }
@@ -564,6 +578,33 @@ void PracticeSolver::popCheckpointForSync(bool isHybrid) {
         }
     }
     beginAttemptFromTop();
+}
+
+void PracticeSolver::dropOldestCheckpoint() {
+    if (m_stack.size() > 1) {
+        m_stack.erase(m_stack.begin() + 1);
+    }
+}
+
+void PracticeSolver::clearAllCheckpointsKeepMemory() {
+    if (m_stack.size() > 1) {
+        m_stack.resize(1);
+    }
+    auto& root = m_stack.front();
+    root.activeTrial.clear();
+    root.trialStartTick = -1;
+    root.trialEndTick = -1;
+    root.gradientDir = 0;
+    root.gradientStep = 0;
+    root.lastShiftDelta = 0;
+    root.pendingBisectDelta = 0;
+    root.lastImproved = false;
+    beginAttemptFromTop();
+}
+
+void PracticeSolver::clearLearnedZones() noexcept {
+    m_deathZones.clear();
+    m_blacklistedCheckpointX.clear();
 }
 
 void PracticeSolver::beginAttemptFromTop() {

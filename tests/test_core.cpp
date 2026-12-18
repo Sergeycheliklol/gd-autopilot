@@ -6076,6 +6076,240 @@ void testDueloMaestroCoopKeysAndDualSyncV220() {
     std::cout << "[PASS] testDueloMaestroCoopKeysAndDualSyncV220\n";
 }
 
+void testProjectAuditFixesAndOptimizationsV221() {
+    auto mkBox = [](int& id, ObjectKind k, float cx, float cy, float w, float h) {
+        WorldObject o{};
+        o.uniqueId = id++;
+        o.kind = k;
+        o.hitbox = Rect{ cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f };
+        return o;
+    };
+
+    // 1. SpiderOrb Pre-Update Exact Single-Action Semantics:
+    //    Clicking an already-overlapped SpiderOrb in Spider / Ball / Cube / Robot mode MUST land
+    //    cleanly on the target ceiling without double-teleporting back or firing a phantom jump/flip!
+    {
+        int id = 42000;
+        WorldObject spOrb = mkBox(id, ObjectKind::SpiderOrb, 110.f, 150.f, 36.f, 36.f);
+        spOrb.facingDown = false; // teleports UP to ceiling!
+        WorldObject ceilSolid = mkBox(id, ObjectKind::Solid, 110.f, 315.f, 120.f, 30.f); // minY = 300
+        std::vector<WorldObject> objs{ spOrb, ceilSolid };
+
+        for (PlayerMode m : { PlayerMode::Spider, PlayerMode::Ball, PlayerMode::Cube, PlayerMode::Robot }) {
+            SimState st{};
+            st.x = 108.f;
+            st.y = 150.f;
+            st.mode = m;
+            st.onGround = false;
+            st.hasCeiling = true;
+            st.floorY = kGroundFloorY;
+            st.ceilingY = 390.f;
+            ActivatedSet act{};
+            PhysicsSim::step(st, true, 1.f / 240.f, objs, act, 0.f);
+            float const expectedY = 300.f - PhysicsSim::outerHalfSize(st);
+            assert(st.alive && st.upsideDown && st.onGround
+                && std::abs(st.y - expectedY) < 1.5f
+                && std::abs(st.vy) < 1.0f
+                && "Pre-update SpiderOrb click must land cleanly on ceiling without phantom jump/flip/double-teleport!");
+        }
+    }
+
+    // 2. Toggle-Disabled Door Face-Occlusion Fix + 4-Group Multi-Switch Door Support:
+    //    A Toggle-disabled barrier sitting directly on top of a floor step block must NEVER
+    //    occlude landing on that step block, and a single TriggerTouch key can open 4 groups!
+    {
+        int id = 42100;
+        WorldObject stepBlock = mkBox(id, ObjectKind::Solid, 220.f, 105.f, 90.f, 30.f); // [90..120]
+        WorldObject doorA = mkBox(id, ObjectKind::Solid, 220.f, 135.f, 30.f, 30.f);     // [120..150] stacked on stepBlock!
+        doorA.targetGroups[0] = 41; doorA.groupCount = 1;
+        WorldObject doorB = mkBox(id, ObjectKind::Solid, 220.f, 165.f, 30.f, 30.f);
+        doorB.targetGroups[0] = 42; doorB.groupCount = 1;
+        WorldObject spikeC = mkBox(id, ObjectKind::Hazard, 250.f, 126.f, 12.f, 12.f);
+        spikeC.targetGroups[0] = 43; spikeC.groupCount = 1;
+        WorldObject spikeD = mkBox(id, ObjectKind::Hazard, 280.f, 126.f, 12.f, 12.f);
+        spikeD.targetGroups[0] = 44; spikeD.groupCount = 1;
+
+        WorldObject quadKey = mkBox(id, ObjectKind::TriggerTouch, 140.f, 125.f, 30.f, 30.f);
+        quadKey.triggerActionCount = 4;
+        quadKey.triggerActions[0] = TriggerAction{ 41, 0, 0, 0, 1, 0 };
+        quadKey.triggerActions[1] = TriggerAction{ 42, 0, 0, 0, 1, 0 };
+        quadKey.triggerActions[2] = TriggerAction{ 43, 0, 0, 0, 1, 0 };
+        quadKey.triggerActions[3] = TriggerAction{ 44, 0, 0, 0, 1, 0 };
+
+        std::vector<WorldObject> objs{ quadKey, stepBlock, doorA, doorB, spikeC, spikeD };
+        SimState cube{};
+        cube.x = 128.f;
+        cube.y = 136.f; // descending onto stepBlock top (y=120 -> center 135) while crossing quadKey!
+        cube.vy = -60.f;
+        cube.mode = PlayerMode::Cube;
+        cube.onGround = false;
+        ActivatedSet act{};
+        for (int t = 0; t < 120; ++t) {
+            PhysicsSim::step(cube, false, 1.f / 240.f, objs, act, 0.f);
+            assert(cube.alive && "Cube must open all 4 trigger groups and land on stepBlock without false door occlusion!");
+        }
+        assert(cube.x > 270.f && std::abs(cube.y - 135.f) < 1.5f && cube.onGround);
+    }
+
+    // 3. 1-Player Dual P2 Memory Corridor Avoidance + bestDualPath Export:
+    //    When P1's lower lane [90..220] is open and P2's upper section has two forks ([234..306] vs
+    //    [318..390]) where the upper-most P2 fork was marked as a backpropagated dead-end in LevelMemory,
+    //    LivePlanner must steer Dual P2 into the safe mid-upper corridor AND export bestDualPath!
+    {
+        int id = 42200;
+        std::vector<WorldObject> objs;
+        for (float x = 220.f; x < 790.f; x += 30.f) {
+            objs.push_back(mkBox(id, ObjectKind::Solid, x + 15.f, 227.f, 30.f, 14.f)); // P1/P2 divider [220..234]
+            objs.push_back(mkBox(id, ObjectKind::Solid, x + 15.f, 312.f, 30.f, 12.f)); // P2 fork divider [306..318]
+        }
+        std::sort(objs.begin(), objs.end(), [](WorldObject const& a, WorldObject const& b) {
+            return a.hitbox.minX < b.hitbox.minX;
+        });
+
+        SimState p1{};
+        p1.x = 40.f; p1.y = 115.f; p1.mode = PlayerMode::Ship;
+        p1.onGround = false; p1.hasCeiling = true; p1.floorY = 90.f; p1.ceilingY = 390.f;
+
+        SimState p2 = p1;
+        p2.y = 345.f; // naturally cruises into upper P2 fork [318..390] unless memory steers it down!
+        p2.upsideDown = true;
+
+        LevelMemory mem;
+        std::vector<Vec2> p2Doomed{ { 250.f, 354.f }, { 330.f, 354.f }, { 410.f, 354.f }, { 490.f, 354.f } };
+        mem.recordDoomedPath(p2Doomed, 120.f, 510.f, 354.f);
+        MemorySlice slice{};
+        mem.queryWindow(0.f, 820.f, slice);
+
+        LivePlanner planner;
+        BotConfig cfg{};
+        cfg.lookaheadSeconds = 1.35f;
+        cfg.beamWidth = 32;
+        auto plan = planner.plan(p1, objs, {}, cfg, &p2, &slice);
+        assert(plan.survivedHorizon && !plan.bestDualPath.empty()
+            && "1-Player Dual plan must survive and export bestDualPath for P2 HUD visualization!");
+        assert(plan.appliedMemoryLesson
+            && "1-Player Dual planner must evaluate LevelMemory along P2's dualPath and steer P2 away from dead-end fork!");
+        assert(plan.bestDualPath.back().y < 306.f
+            && "P2 must steer into the safe [234..306] lower-P2 fork away from the memorized [318..390] dead-end!");
+    }
+
+    // 4. 2-Player Dual Continuous Segment Projection (Sparse 4x Diagonal Path Straddling Portal/Switch):
+    {
+        int id = 42400;
+        SimState selfSt{};
+        selfSt.x = 60.f; selfSt.y = 120.f; selfSt.floorY = 90.f; selfSt.ceilingY = 390.f;
+        SimState partnerSt = selfSt;
+        partnerSt.y = 260.f;
+
+        PlanResult partnerPlan{};
+        // Two sparse vertices 48u apart diagonally straddling X=124, Y=264 (neither vertex within +-15u of box!):
+        partnerPlan.bestPath = { { 100.f, 240.f }, { 148.f, 288.f } };
+
+        WorldObject fastPortal = mkBox(id, ObjectKind::PortalSpeedFastest, 124.f, 264.f, 16.f, 16.f);
+        WorldObject doorSwitch = mkBox(id, ObjectKind::TriggerTouch, 124.f, 264.f, 16.f, 16.f);
+        doorSwitch.triggerActionCount = 1;
+        doorSwitch.triggerActions[0] = TriggerAction{ 88, 0, 120, 0, 0, 0 };
+        std::vector<WorldObject> projObjs{ fastPortal, doorSwitch };
+
+        LivePlanner::projectTwoPlayerCoopObjects(selfSt, partnerSt, partnerPlan, false, projObjs);
+        assert(projObjs[0].hitbox.minY < 0.f && projObjs[0].hitbox.maxY > 500.f
+            && "Continuous segment intersection must project partner Speed Portal even between sparse 4x path points!");
+        assert(projObjs[1].hitbox.minY < 0.f && projObjs[1].hitbox.maxY > 500.f
+            && "Continuous segment intersection must project unpaired partner TriggerTouch switch!");
+    }
+
+    // 5. MacroManager Same-Tick 2P Dual Interleaving + Escaped-Quote JSON Roundtrip:
+    {
+        MacroManager mm;
+        mm.startRecording(999, "Crazy \"events\": [1,2,3] \\ \"completed\": false");
+        mm.recordStateAnchor(120, false, 77.5f, 105.f, 0.0);
+        mm.recordStateAnchor(120, true, 77.5f, 285.f, 0.0);
+        // Upgrade P1's state anchor at tick 120 EVEN THOUGH events.back() belongs to P2!
+        mm.recordInput(120, true, 1, false, true, 77.5f, 105.f, 1.25);
+        mm.recordInput(120, true, 1, true, true, 77.5f, 285.f, -1.25);
+        assert(mm.data().events.size() == 2
+            && "Same-tick interleaved P1 & P2 inputs must update each player's own tick-120 entry in-place!");
+        assert(mm.isHoldingAtTick(120, 1, false) && mm.isHoldingAtTick(120, 1, true));
+
+        mm.recordInput(200, false, 1, false, true, 129.f, 140.f, 3.5);
+        mm.recordInput(220, false, 1, true, true, 142.f, 250.f, -2.5);
+        mm.markCompleted(300);
+
+        std::string const rawJson = mm.serializeJson();
+        MacroData parsed{};
+        assert(MacroManager::deserializeJson(rawJson, parsed)
+            && "JSON deserializer must ignore escaped schema keywords inside levelName!");
+        assert(parsed.completed && parsed.totalTicks == 300 && parsed.events.size() == 4);
+        assert(parsed.levelName == "Crazy \"events\": [1,2,3] \\ \"completed\": false");
+    }
+
+    // 6. LevelMemory Trap-Orb Exoneration Threshold, Window Filtering, & 2.2 Reverse Self-Healing:
+    {
+        LevelMemory mem;
+        mem.recordOrbLedToDeath(8801, 500.f, 160.f);
+        mem.recordOrbLedToDeath(8801, 500.f, 160.f);
+        // At failCount == 2, planner has NOT skipped orb 8801 yet — dying earlier at x=480 MUST NOT wipe it!
+        mem.exonerateTrapOrbsNear(480.f, 150.f, false);
+        assert(mem.trapOrbCount() == 1 && "Unconfirmed 2-fail trap orb must not be prematurely wiped!");
+
+        // 3rd click-death confirms trap orb 8801; queryWindow must expose it locally but NOT 2000u away!
+        mem.recordOrbLedToDeath(8801, 500.f, 160.f);
+        MemorySlice nearSlice{}, farSlice{};
+        mem.queryWindow(350.f, 700.f, nearSlice);
+        mem.queryWindow(1800.f, 2400.f, farSlice);
+        assert(nearSlice.trapOrbIds.size() == 1 && nearSlice.trapOrbIds[0] == 8801);
+        assert(farSlice.empty() && "Positioned trap orbs must not leak into distant MemorySlices!");
+
+        // Reverse-mode (-X) trap orb at x=900: dying after skipping it at x=820 (goingLeft=true) MUST exonerate!
+        mem.recordOrbLedToDeath(8802, 900.f, 180.f);
+        mem.recordOrbLedToDeath(8802, 900.f, 180.f);
+        mem.recordOrbLedToDeath(8802, 900.f, 180.f);
+        assert(mem.trapOrbCount() == 2);
+        mem.exonerateTrapOrbsNear(820.f, 175.f, true);
+        assert(mem.trapOrbCount() == 1 && "Skipping a trap orb and dying downstream in Reverse (-X) mode must exonerate it!");
+
+        // Reverse-mode (-X) safe path self-healing:
+        std::vector<Vec2> revDoomed{ { 1420.f, 220.f }, { 1340.f, 220.f }, { 1260.f, 220.f } };
+        mem.recordDoomedPath(revDoomed, 1520.f, 1240.f, 220.f);
+        assert(mem.dangerZoneCount() >= 3);
+        std::vector<Vec2> revSafe{
+            { 1500.f, 220.f }, { 1410.f, 220.f }, { 1330.f, 220.f },
+            { 1240.f, 220.f }, { 1120.f, 220.f }, { 980.f, 220.f }
+        };
+        mem.recordSafePath(revSafe);
+        assert(mem.dangerZoneCount() == 0 && "Reverse (-X) conquered safe path must self-heal stale backtrack danger zones!");
+    }
+
+    // 7. ActivatedSet 24-Slot O(1) Ring Wrap & PracticeSolver Checkpoint Sync Invariants:
+    {
+        ActivatedSet ring{};
+        for (int i = 1; i <= 30; ++i) {
+            ring.insert(i * 10);
+        }
+        assert(ring.count == ActivatedSet::Capacity);
+        for (int i = 1; i <= 6; ++i) {
+            assert(!ring.contains(i * 10) && "Oldest 6 IDs must be evicted cleanly after 30 inserts into 24-slot ring!");
+        }
+        for (int i = 7; i <= 30; ++i) {
+            assert(ring.contains(i * 10) && "Newest 24 IDs must remain present in ActivatedSet!");
+        }
+
+        PracticeSolver ps;
+        ps.onCheckpointPlaced(240, 180.f, 105.f, false);
+        ps.onCheckpointPlaced(480, 360.f, 105.f, false);
+        ps.onCheckpointPlaced(720, 540.f, 105.f, false);
+        assert(ps.stats().activeCheckpoints == 3);
+        ps.dropOldestCheckpoint(); // Evicts tick 240, keeps 480 & 720
+        assert(ps.stats().activeCheckpoints == 2 && ps.activeCheckpointTick() == 720);
+        ps.popCheckpointForSync(true); // Pops tick 720, active becomes 480
+        assert(ps.stats().activeCheckpoints == 1 && ps.activeCheckpointTick() == 480);
+        ps.clearAllCheckpointsKeepMemory();
+        assert(ps.stats().activeCheckpoints == 0 && ps.activeCheckpointTick() == 0);
+    }
+
+    std::cout << "[PASS] testProjectAuditFixesAndOptimizationsV221\n";
+}
+
 } // namespace
 
 int main() {
@@ -6112,6 +6346,7 @@ int main() {
     testBloodbathTransitionAndSolverV218();
     testDeathLearningSpiderDashAndDueloMaestroV219();
     testDueloMaestroCoopKeysAndDualSyncV220();
-    std::cout << "All GD AutoPilot v2.20.0 core tests passed!\n";
+    testProjectAuditFixesAndOptimizationsV221();
+    std::cout << "All GD AutoPilot v2.21.0 core tests passed!\n";
     return 0;
 }

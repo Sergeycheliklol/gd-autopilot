@@ -1,8 +1,10 @@
 #include "core/LevelMemory.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
 #include <sstream>
 
 namespace autopilot {
@@ -301,12 +303,18 @@ void LevelMemory::recordDoomedPath(
         ? std::min(forkX - 60.f, doomedX + 520.f)
         : (doomedX + 30.f);
 
-    float lastMarkedX = -1e9f;
+    bool hasLastMarked = false;
+    Vec2 lastMarked{};
     for (auto const& pt : breadcrumbs) {
         if (pt.x < loX || pt.x > hiX) continue;
-        if (std::abs(pt.x - lastMarkedX) < 65.f) continue;
+        if (hasLastMarked) {
+            float const dx = pt.x - lastMarked.x;
+            float const dy = pt.y - lastMarked.y;
+            if (dx * dx + dy * dy < 65.f * 65.f) continue;
+        }
         upsertDangerZone(pt.x, pt.y, 28.f, 4, true);
-        lastMarkedX = pt.x;
+        lastMarked = pt;
+        hasLastMarked = true;
     }
 
     // Remove any stale safe waypoints that turned out to lie inside this doomed corridor.
@@ -325,20 +333,26 @@ void LevelMemory::recordDoomedPath(
 void LevelMemory::recordSafePath(std::span<Vec2 const> breadcrumbs) {
     if (breadcrumbs.empty()) return;
 
-    // Self-healing: if a verified safe path advances >= 180u past a previously marked
-    // backtrack zone along this same trajectory, that region was NOT a true dead end!
-    float maxSafeX = breadcrumbs.front().x;
-    for (auto const& pt : breadcrumbs) {
-        if (pt.x > maxSafeX) maxSafeX = pt.x;
-    }
+    // Self-healing: if a verified safe path traverses through a previously marked danger/backtrack
+    // zone AND advances >= 180u past it along subsequent breadcrumbs (direction-agnostic: works in
+    // Forward +X, 2.2 Reverse -X, and vertical/teleport climbs!), heal that stale zone!
     size_t const beforeDanger = m_dangerZones.size();
     std::erase_if(m_dangerZones, [&](MemoryDangerZone const& dz) {
-        if (dz.x > maxSafeX - 180.f) return false;
-        for (auto const& pt : breadcrumbs) {
-            float dx = pt.x - dz.x;
-            float dy = pt.y - dz.y;
+        size_t hitIdx = breadcrumbs.size();
+        for (size_t i = 0; i < breadcrumbs.size(); ++i) {
+            float const dx = breadcrumbs[i].x - dz.x;
+            float const dy = breadcrumbs[i].y - dz.y;
             if (dx * dx + dy * dy < 58.f * 58.f) {
-                return true; // Conquered cleanly past this zone — heal it!
+                hitIdx = i;
+                break;
+            }
+        }
+        if (hitIdx >= breadcrumbs.size()) return false;
+        for (size_t j = hitIdx + 1; j < breadcrumbs.size(); ++j) {
+            float const dx = breadcrumbs[j].x - dz.x;
+            float const dy = breadcrumbs[j].y - dz.y;
+            if (dx * dx + dy * dy >= 180.f * 180.f) {
+                return true; // Conquered cleanly >= 180u past this zone — heal it!
             }
         }
         return false;
@@ -347,11 +361,17 @@ void LevelMemory::recordSafePath(std::span<Vec2 const> breadcrumbs) {
         m_dirty = true;
     }
 
-    float lastSavedX = -1e9f;
+    bool hasLastSaved = false;
+    Vec2 lastSaved{};
     for (auto const& pt : breadcrumbs) {
-        if (std::abs(pt.x - lastSavedX) < 75.f) continue;
+        if (hasLastSaved) {
+            float const dx = pt.x - lastSaved.x;
+            float const dy = pt.y - lastSaved.y;
+            if (dx * dx + dy * dy < 75.f * 75.f) continue;
+        }
         upsertSafeWaypoint(pt.x, pt.y);
-        lastSavedX = pt.x;
+        lastSaved = pt;
+        hasLastSaved = true;
     }
 }
 
@@ -386,15 +406,18 @@ void LevelMemory::recordOrbSucceeded(int orbUniqueId) {
     }
 }
 
-void LevelMemory::exonerateTrapOrbsNear(float deathX, float deathY) {
+void LevelMemory::exonerateTrapOrbsNear(float deathX, float deathY, bool goingLeft) {
     size_t const before = m_trapOrbs.size();
     std::erase_if(m_trapOrbs, [&](TrapOrbRecord const& t) {
-        if (t.failCount < 2) return false;
+        // Only exonerate orbs the planner was actually instructed to skip (failCount >= 3)!
+        // Exonerating at failCount == 2 or when dying BEFORE reaching the orb prevented real
+        // trap orbs from ever reaching the 3-death confirmation threshold!
+        if (t.failCount < 3) return false;
         if (t.x == 0.f && t.y == 0.f) return false;
-        float dx = deathX - t.x;
-        float dy = std::abs(deathY - t.y);
-        // Died shortly AFTER passing a suspected trap orb without clicking it -> orb was required!
-        return (dx >= -35.f && dx <= 240.f && dy <= 190.f);
+        float const dxForward = goingLeft ? (t.x - deathX) : (deathX - t.x);
+        float const dy = std::abs(deathY - t.y);
+        // Died shortly AFTER passing a skipped trap orb without clicking it -> orb was required!
+        return (dxForward >= 5.f && dxForward <= 240.f && dy <= 190.f);
     });
     if (m_trapOrbs.size() != before) {
         m_dirty = true;
@@ -415,9 +438,13 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
         }
     }
     for (auto const& t : m_trapOrbs) {
-        // Require >= 3 immediate deaths after clicking before flagging as a confirmed trap orb!
+        // Require >= 3 immediate deaths after clicking before flagging as a confirmed trap orb,
+        // and filter positioned trap orbs to the queried X window so distant sections stay zero-overhead!
         if (t.failCount >= 3) {
-            outSlice.trapOrbIds.push_back(t.uniqueId);
+            bool const unpositioned = (t.x == 0.f && t.y == 0.f);
+            if (unpositioned || (t.x + 120.f >= minX && t.x - 120.f <= maxX)) {
+                outSlice.trapOrbIds.push_back(t.uniqueId);
+            }
         }
     }
     for (auto const& l : m_deathLessons) {
@@ -438,6 +465,7 @@ void LevelMemory::queryWindow(float minX, float maxX, MemorySlice& outSlice) con
 
 std::string LevelMemory::serializeJson() const {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << "{\"format\":\"gd-autopilot-mem-v6\",\"danger\":[";
     for (size_t i = 0; i < m_dangerZones.size(); ++i) {
         auto const& d = m_dangerZones[i];
@@ -476,6 +504,62 @@ std::string LevelMemory::serializeJson() const {
 
 namespace {
 
+bool parseLocaleSafeDouble(char const* str, size_t len, size_t& cur, double& out) noexcept {
+    while (cur < len && (str[cur] == ' ' || str[cur] == ',' || str[cur] == '\t')) ++cur;
+    if (cur >= len) return false;
+    size_t const start = cur;
+    bool neg = false;
+    if (str[cur] == '-' || str[cur] == '+') {
+        neg = (str[cur] == '-');
+        ++cur;
+    }
+    double intPart = 0.0;
+    bool anyDigit = false;
+    while (cur < len && std::isdigit(static_cast<unsigned char>(str[cur]))) {
+        intPart = intPart * 10.0 + static_cast<double>(str[cur] - '0');
+        anyDigit = true;
+        ++cur;
+    }
+    double fracPart = 0.0;
+    double fracScale = 1.0;
+    if (cur < len && str[cur] == '.') {
+        ++cur;
+        while (cur < len && std::isdigit(static_cast<unsigned char>(str[cur]))) {
+            fracPart = fracPart * 10.0 + static_cast<double>(str[cur] - '0');
+            fracScale *= 10.0;
+            anyDigit = true;
+            ++cur;
+        }
+    }
+    if (!anyDigit) {
+        cur = start;
+        return false;
+    }
+    double val = intPart + (fracPart / fracScale);
+    if (cur < len && (str[cur] == 'e' || str[cur] == 'E')) {
+        ++cur;
+        bool expNeg = false;
+        if (cur < len && (str[cur] == '-' || str[cur] == '+')) {
+            expNeg = (str[cur] == '-');
+            ++cur;
+        }
+        int expVal = 0;
+        bool expDigits = false;
+        while (cur < len && std::isdigit(static_cast<unsigned char>(str[cur]))) {
+            expVal = std::min(400, expVal * 10 + (str[cur] - '0'));
+            expDigits = true;
+            ++cur;
+        }
+        if (!expDigits) {
+            cur = start;
+            return false;
+        }
+        val *= std::pow(10.0, expNeg ? -expVal : expVal);
+    }
+    out = neg ? -val : val;
+    return true;
+}
+
 void parseNestedTuples(
     std::string const& json,
     std::string const& key,
@@ -486,6 +570,7 @@ void parseNestedTuples(
     size_t arrStart = json.find('[', kPos + key.size());
     if (arrStart == std::string::npos) return;
 
+    char const* raw = json.c_str();
     size_t i = arrStart + 1;
     while (i < json.size()) {
         while (i < json.size() && (json[i] == ' ' || json[i] == ',' || json[i] == '\n' || json[i] == '\r')) ++i;
@@ -498,11 +583,8 @@ void parseNestedTuples(
         int count = 0;
         size_t cur = i + 1;
         while (cur < close && count < 32) {
-            char* endPtr = nullptr;
-            vals[count] = std::strtod(json.c_str() + cur, &endPtr);
-            if (!endPtr || endPtr == json.c_str() + cur) break;
+            if (!parseLocaleSafeDouble(raw, close, cur, vals[count])) break;
             ++count;
-            cur = static_cast<size_t>(endPtr - json.c_str());
             while (cur < close && (json[cur] == ',' || json[cur] == ' ')) ++cur;
         }
         onTuple(vals, count);

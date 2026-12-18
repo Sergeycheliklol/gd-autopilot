@@ -63,6 +63,7 @@ void LevelScanner::clear() {
     m_dynamicObjects.clear();
     m_querySeq = 0;
     m_triggerSwitchCount = 0;
+    m_maxStaticMarginX = 160.f;
     m_hasReverseOrTeleport = false;
 }
 
@@ -193,6 +194,35 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
     m_staticObjects.reserve(std::min<size_t>(objects.size() / 3 + 64, 16384));
     m_dynamicObjects.reserve(512);
 
+    // Pre-collect every group ID attached to at least one real non-decorative gameplay object so
+    // spawned Move/Toggle triggers targeting pure decoration/glow groups NEVER crowd out actual
+    // Solid/Hazard/Portal/Orb door groups in multi-trigger switches!
+    std::unordered_set<int> gameplayGroups;
+    gameplayGroups.reserve(512);
+    for (auto* obj : objects) {
+        if (!obj || obj->m_groupCount <= 0 || !obj->m_groups || obj->m_groupCount > 10) continue;
+        ObjectKind const k = classifyObject(obj);
+        if (k == ObjectKind::None || k == ObjectKind::TriggerTouch) continue;
+        auto const& grpArr = *obj->m_groups;
+        for (int gi = 0; gi < obj->m_groupCount; ++gi) {
+            int const gid = static_cast<int>(grpArr[static_cast<size_t>(gi)]);
+            if (gid > 0) gameplayGroups.insert(gid);
+        }
+    }
+
+    auto pushUniqueSpawnAction = [](std::vector<TriggerAction>& vec, TriggerAction const& act) {
+        for (auto const& ex : vec) {
+            if (ex.groupId == act.groupId && ex.isToggle == act.isToggle
+                && ex.moveX == act.moveX && ex.moveY == act.moveY
+                && ex.toggleActivate == act.toggleActivate) {
+                return;
+            }
+        }
+        if (vec.size() < 8) {
+            vec.push_back(act);
+        }
+    };
+
     // Pre-scan motion triggers ONCE at level load to classify every group as:
     //   - Stationary (not in motionGroups): O(log N) binary-searched m_staticObjects
     //   - Y-only dynamic (dx==0, e.g. CraZy III / Amethyst vertical pillars): O(log N) m_yDynamicObjects
@@ -211,6 +241,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             if (eff->m_isSpawnTriggered && obj->m_groupCount > 0 && obj->m_groups && obj->m_groupCount <= 10) {
                 auto const& grpArr = *obj->m_groups;
                 if (oid == 901 && eff->m_targetGroupID > 0
+                    && gameplayGroups.contains(eff->m_targetGroupID)
                     && (std::abs(eff->m_moveOffset.x) >= 1e-2f || std::abs(eff->m_moveOffset.y) >= 1e-2f)) {
                     TriggerAction act{};
                     act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
@@ -218,17 +249,16 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
                     act.moveY = static_cast<int16_t>(std::clamp(std::lround(eff->m_moveOffset.y), -30000L, 30000L));
                     act.durationMs = static_cast<uint16_t>(std::clamp(std::lround(std::max(0.f, eff->m_duration) * 1000.f), 0L, 60000L));
                     for (int gi = 0; gi < obj->m_groupCount; ++gi) {
-                        auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
-                        if (vec.size() < 4) vec.push_back(act);
+                        pushUniqueSpawnAction(spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])], act);
                     }
-                } else if (oid == 1049 && eff->m_targetGroupID > 0) {
+                } else if (oid == 1049 && eff->m_targetGroupID > 0
+                    && gameplayGroups.contains(eff->m_targetGroupID)) {
                     TriggerAction act{};
                     act.groupId = static_cast<int16_t>(eff->m_targetGroupID);
                     act.isToggle = 1;
                     act.toggleActivate = eff->m_activateGroup ? 1 : 0;
                     for (int gi = 0; gi < obj->m_groupCount; ++gi) {
-                        auto& vec = spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])];
-                        if (vec.size() < 4) vec.push_back(act);
+                        pushUniqueSpawnAction(spawnedActionsByGroup[static_cast<int>(grpArr[static_cast<size_t>(gi)])], act);
                     }
                 } else if (oid == 1268 && eff->m_targetGroupID > 0) {
                     for (int gi = 0; gi < obj->m_groupCount; ++gi) {
@@ -282,25 +312,32 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         }
     }
 
-    // Resolve 1 level of Spawn -> Spawn chaining for touch-triggered/orb-triggered door mechanisms.
-    for (auto const& [holderGrp, targetGrp] : spawnedSpawns) {
-        if (auto it = spawnedActionsByGroup.find(targetGrp); it != spawnedActionsByGroup.end()) {
-            auto& dst = spawnedActionsByGroup[holderGrp];
-            for (auto const& act : it->second) {
-                if (dst.size() < 4) dst.push_back(act);
+    // Resolve up to 3 hops of Spawn -> Spawn -> ... -> Move/Toggle relay chaining regardless of object order!
+    for (int pass = 0; pass < 3 && !spawnedSpawns.empty(); ++pass) {
+        for (auto const& [holderGrp, targetGrp] : spawnedSpawns) {
+            if (holderGrp == targetGrp) continue;
+            if (auto it = spawnedActionsByGroup.find(targetGrp); it != spawnedActionsByGroup.end()) {
+                std::vector<TriggerAction> const srcCopy = it->second;
+                auto& dst = spawnedActionsByGroup[holderGrp];
+                for (auto const& act : srcCopy) {
+                    pushUniqueSpawnAction(dst, act);
+                }
             }
         }
     }
 
     // Collect every group ID affected by an interactive player-touch / orb switch so we tag ONLY
     // the few relevant wall/door/hazard objects with zero overhead on unrelated level geometry!
-    auto extractSwitchActions = [&](GameObject* obj, ObjectKind kind, std::array<TriggerAction, 2>& outActs, uint8_t& outCount) -> bool {
+    auto extractSwitchActions = [&](GameObject* obj, ObjectKind kind,
+                                    std::array<TriggerAction, WorldObject::kMaxTriggerActions>& outActs,
+                                    uint8_t& outCount) -> bool {
         outCount = 0;
         auto* eff = typeinfo_cast<EffectGameObject*>(obj);
         if (!eff || eff->m_targetGroupID <= 0) return false;
         if (kind == ObjectKind::TriggerTouch && obj->m_objectType == GameObjectType::Modifier) {
             if (!eff->m_isTouchTriggered || eff->m_isSpawnTriggered) return false;
             if (obj->m_objectID == 901) {
+                if (!gameplayGroups.contains(eff->m_targetGroupID)) return false;
                 if (std::abs(eff->m_moveOffset.x) < 1e-2f && std::abs(eff->m_moveOffset.y) < 1e-2f) return false;
                 outActs[outCount++] = TriggerAction{
                     static_cast<int16_t>(eff->m_targetGroupID),
@@ -313,6 +350,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
                 return true;
             }
             if (obj->m_objectID == 1049) {
+                if (!gameplayGroups.contains(eff->m_targetGroupID)) return false;
                 outActs[outCount++] = TriggerAction{
                     static_cast<int16_t>(eff->m_targetGroupID),
                     0, 0, 0, 1, static_cast<uint8_t>(eff->m_activateGroup ? 1 : 0)
@@ -322,7 +360,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             if (obj->m_objectID == 1268) {
                 if (auto it = spawnedActionsByGroup.find(eff->m_targetGroupID); it != spawnedActionsByGroup.end()) {
                     for (auto const& a : it->second) {
-                        if (outCount < 2) outActs[outCount++] = a;
+                        if (outCount < WorldObject::kMaxTriggerActions) outActs[outCount++] = a;
                     }
                 }
                 return outCount > 0;
@@ -332,9 +370,12 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         // Collectible switch (keys / trigger collectibles) or CustomRing / TriggerOrb (ID 1594)
         if (auto it = spawnedActionsByGroup.find(eff->m_targetGroupID); it != spawnedActionsByGroup.end()) {
             for (auto const& a : it->second) {
-                if (outCount < 2) outActs[outCount++] = a;
+                if (outCount < WorldObject::kMaxTriggerActions) outActs[outCount++] = a;
             }
             return outCount > 0;
+        }
+        if (!gameplayGroups.contains(eff->m_targetGroupID)) {
+            return false;
         }
         outActs[outCount++] = TriggerAction{
             static_cast<int16_t>(eff->m_targetGroupID),
@@ -347,7 +388,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
     for (auto* obj : objects) {
         ObjectKind kind = classifyObject(obj);
         if (kind != ObjectKind::TriggerTouch && kind != ObjectKind::TriggerOrb) continue;
-        std::array<TriggerAction, 2> tmpActs{};
+        std::array<TriggerAction, WorldObject::kMaxTriggerActions> tmpActs{};
         uint8_t tmpCnt = 0;
         if (extractSwitchActions(obj, kind, tmpActs, tmpCnt)) {
             for (uint8_t k = 0; k < tmpCnt; ++k) {
@@ -355,6 +396,8 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             }
         }
     }
+
+    float maxObservedStaticExtentX = 96.f;
 
     for (auto* obj : objects) {
         ObjectKind kind = classifyObject(obj);
@@ -555,6 +598,14 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
             }
         }
 
+        if (dynClass == 0 || dynClass == 1) {
+            if (entry.hasValidStaticBox) {
+                float const extLeft = entry.sortX - wo.hitbox.minX;
+                float const extRight = wo.hitbox.maxX - entry.sortX;
+                maxObservedStaticExtentX = std::max({ maxObservedStaticExtentX, extLeft, extRight });
+            }
+        }
+
         if (dynClass == 0) {
             m_staticObjects.push_back(entry);
         } else if (dynClass == 1) {
@@ -576,6 +627,7 @@ void LevelScanner::indexLevel(PlayLayer* playLayer) {
         }
     }
 
+    m_maxStaticMarginX = std::clamp(maxObservedStaticExtentX + 24.f, 120.f, 640.f);
     auto sortByX = [](IndexedObj const& a, IndexedObj const& b) { return a.sortX < b.sortX; };
     std::sort(m_staticObjects.begin(), m_staticObjects.end(), sortByX);
     std::sort(m_yDynamicObjects.begin(), m_yDynamicObjects.end(), sortByX);
@@ -924,14 +976,16 @@ void LevelScanner::queryRange(
     outObjects.clear();
 
     // 1. Binary search static objects sorted by X (zero virtual calls, zero RTTI;
-    //    240u margin safely retains huge scaled 3x/4x static sawblades & beams in Extreme Demons!).
+    //    exact level-measured m_maxStaticMarginX cuts wasted margin checks by 2x on normal levels
+    //    while safely retaining up to 640u giant scaled sawblades & beams in Extreme Demons!).
+    float const staticMarginX = m_maxStaticMarginX;
     auto it = std::lower_bound(
         m_staticObjects.begin(), m_staticObjects.end(),
-        minX - 240.f,
+        minX - staticMarginX,
         [](IndexedObj const& e, float val) { return e.sortX < val; }
     );
     for (; it != m_staticObjects.end(); ++it) {
-        if (it->sortX > maxX + 240.f) break;
+        if (it->sortX > maxX + staticMarginX) break;
         appendStaticIfLive(*it, minX, maxX, minY, maxY, isPlayer2, outObjects);
     }
 
@@ -939,11 +993,11 @@ void LevelScanner::queryRange(
     if (!m_yDynamicObjects.empty()) {
         auto itY = std::lower_bound(
             m_yDynamicObjects.begin(), m_yDynamicObjects.end(),
-            minX - 240.f,
+            minX - staticMarginX,
             [](IndexedObj const& e, float val) { return e.sortX < val; }
         );
         for (; itY != m_yDynamicObjects.end(); ++itY) {
-            if (itY->sortX > maxX + 240.f) break;
+            if (itY->sortX > maxX + staticMarginX) break;
             appendDynamicIfLive(*itY, minX, maxX, minY, maxY, isPlayer2, currentProgress, outObjects);
         }
     }

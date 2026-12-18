@@ -516,7 +516,7 @@ StepMetrics PhysicsSim::step(
     }
 
     auto applyTriggerActions = [](SimState& st, WorldObject const& trig) noexcept {
-        for (uint8_t ai = 0; ai < trig.triggerActionCount && ai < 2; ++ai) {
+        for (uint8_t ai = 0; ai < trig.triggerActionCount && ai < WorldObject::kMaxTriggerActions; ++ai) {
             TriggerAction const& act = trig.triggerActions[ai];
             if (act.groupId <= 0) continue;
             auto pushEffect = [&](ActiveGroupEffect const& eff) noexcept {
@@ -580,8 +580,17 @@ StepMetrics PhysicsSim::step(
     if (!state.isDashing && (risingEdge || (canBufferOrbPre && state.jumpBuffered))) {
         Rect const startOuter = outerRect(state);
         bool hasUnactivatedPortalOrPad = false;
+        WorldObject preOrbStorage{};
         WorldObject const* preOrb = nullptr;
-        for (auto const& obj : objects) {
+        for (auto const& rawObj : objects) {
+            WorldObject movedCopy{};
+            WorldObject const* objPtr = &rawObj;
+            if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+                if (!resolveGroupEffects(state, rawObj, movedCopy, objPtr)) {
+                    continue;
+                }
+            }
+            WorldObject const& obj = *objPtr;
             if (obj.hitbox.maxX < startOuter.minX - 6.f || obj.hitbox.minX > startOuter.maxX + 6.f) {
                 continue;
             }
@@ -593,19 +602,19 @@ StepMetrics PhysicsSim::step(
                     hasUnactivatedPortalOrPad = true;
                     break;
                 }
-            } else if (!preOrb && (ok == ObjectKind::YellowOrb || ok == ObjectKind::PinkOrb
-                || ok == ObjectKind::RedOrb || ok == ObjectKind::BlueOrb
-                || ok == ObjectKind::GreenOrb || ok == ObjectKind::BlackOrb
-                || ok == ObjectKind::SpiderOrb || ok == ObjectKind::DashOrb
-                || ok == ObjectKind::GravityDashOrb || ok == ObjectKind::TeleportOrb
-                || ok == ObjectKind::TriggerOrb)) {
+            } else if (!preOrb && (ok >= ObjectKind::YellowOrb && ok <= ObjectKind::TriggerOrb)) {
                 float const orbInset = (hazardPadding > 0.f
                     && obj.hitbox.width() > 10.f
                     && obj.hitbox.height() > 10.f)
                     ? std::min(hazardPadding * 2.0f, 1.5f)
                     : 0.f;
                 if (startOuter.intersects(obj.hitbox.expanded(-orbInset))) {
-                    preOrb = &obj;
+                    if (objPtr == &movedCopy) {
+                        preOrbStorage = movedCopy;
+                        preOrb = &preOrbStorage;
+                    } else {
+                        preOrb = &rawObj;
+                    }
                 }
             }
         }
@@ -793,9 +802,11 @@ StepMetrics PhysicsSim::step(
         switch (state.mode) {
             case PlayerMode::Cube: {
                 // J-Block (ID 1813 / m_stateNoAutoJump): disables Cube auto-jump on continued hold!
-                bool const canCubeJump = state.noAutoJump
+                // Never fire a phantom ground jump on the exact tick a regular orb (e.g. SpiderOrb / TeleportOrb)
+                // already consumed the press and placed the player onto a target surface!
+                bool const canCubeJump = !usedRegularOrbThisStep && (state.noAutoJump
                     ? (risingEdge || state.jumpBuffered)
-                    : holdButton;
+                    : holdButton);
                 if (state.onGround && canCubeJump) {
                     float baseJump = cubeJumpVelocity(state) * gravSign;
                     state.vy = baseJump;
@@ -867,7 +878,7 @@ StepMetrics PhysicsSim::step(
                 //    (~181.1 u/s normal, ~144.9 u/s mini — NOT 0.60 * yJump!).
                 // 4. Buffered landing flip (!risingEdge) exits updateJump without tick-0 gravity;
                 //    fresh tap (risingEdge) triggers updateJump(0) in pushButton then applies g*dt!
-                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                if (state.onGround && (risingEdge || state.jumpBuffered) && !usedRegularOrbThisStep) {
                     float const oldGravSign = state.upsideDown ? -1.f : 1.f;
                     float baseFlip = cubeJumpVelocity(state) * oldGravSign;
                     float preFlipVy = baseFlip;
@@ -937,7 +948,7 @@ StepMetrics PhysicsSim::step(
                 //   +gravity and -gravity cancel to EXACT ZERO vertical gravity (constant climb!),
                 //   yielding variable jump heights from 18u (tap) up to 102u (3.4-block full hold).
                 float const robotGrav = cubeGravity(state) * 0.9f * gMod;
-                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                if (state.onGround && (risingEdge || state.jumpBuffered) && !usedRegularOrbThisStep) {
                     float baseJump = cubeJumpVelocity(state) * 0.5f * gravSign;
                     state.vy = baseJump;
                     if (wasOnSlope && prevSlopeLaunchVy * gravSign > 0.f) {
@@ -978,7 +989,7 @@ StepMetrics PhysicsSim::step(
                 break;
             }
             case PlayerMode::Spider: {
-                if (state.onGround && (risingEdge || state.jumpBuffered)) {
+                if (state.onGround && (risingEdge || state.jumpBuffered) && !usedRegularOrbThisStep) {
                     state.jumpBuffered = false;
                     metrics.jumped = true;
                     performSpiderTeleport(state, objects, hazardPadding);
@@ -1092,12 +1103,19 @@ StepMetrics PhysicsSim::step(
 
     // ---- Phase A: Modifier blocks, Portals, Triggers, and Jump Pads ----
     bool sawAnyOrb = false;
-    for (auto const& obj : objects) {
-        ObjectKind const ok = obj.kind;
-        if (ok == ObjectKind::Solid || ok == ObjectKind::Breakable || ok == ObjectKind::Hazard
-            || ok == ObjectKind::Slope || ok == ObjectKind::HazardSlope || ok == ObjectKind::None) {
+    for (auto const& rawObj : objects) {
+        ObjectKind const ok = rawObj.kind;
+        if (ok == ObjectKind::None || (static_cast<uint8_t>(ok) - 1u) < 5u) {
             continue;
         }
+        WorldObject movedCopy{};
+        WorldObject const* objPtr = &rawObj;
+        if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+            if (!resolveGroupEffects(state, rawObj, movedCopy, objPtr)) {
+                continue;
+            }
+        }
+        WorldObject const& obj = *objPtr;
         if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
             continue;
         }
@@ -1485,7 +1503,18 @@ StepMetrics PhysicsSim::step(
     bool const canPhaseBOrb = (!isFlyingToggleMode(state.mode) && state.jumpBuffered)
         || (deferredStackedPortalOrb && risingEdge);
     if (sawAnyOrb && !state.isDashing && canPhaseBOrb) {
-        for (auto const& obj : objects) {
+        for (auto const& rawObj : objects) {
+            if (rawObj.kind < ObjectKind::YellowOrb || rawObj.kind > ObjectKind::TriggerOrb) {
+                continue;
+            }
+            WorldObject movedCopy{};
+            WorldObject const* objPtr = &rawObj;
+            if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
+                if (!resolveGroupEffects(state, rawObj, movedCopy, objPtr)) {
+                    continue;
+                }
+            }
+            WorldObject const& obj = *objPtr;
             if (obj.hitbox.maxX < pOuter.minX - 60.f || obj.hitbox.minX > pOuter.maxX + 60.f) {
                 continue;
             }
@@ -1701,6 +1730,10 @@ StepMetrics PhysicsSim::step(
     };
 
     for (auto const& rawObj : objects) {
+        // Fast single-instruction skip for non-Phase-C objects (Solid=1..HazardSlope=5).
+        if ((static_cast<uint8_t>(rawObj.kind) - 1u) >= 5u) {
+            continue;
+        }
         WorldObject movedCopy{};
         WorldObject const* objPtr = &rawObj;
         if (state.groupEffectCount > 0 && rawObj.groupCount > 0) {
@@ -1716,14 +1749,38 @@ StepMetrics PhysicsSim::step(
         switch (obj.kind) {
             case ObjectKind::Hazard: {
                 if (obj.isCircle) {
+                    float const padC = hazardPadding * 0.75f;
                     float rawDist = circleRectDistance(pOuter, obj.hitbox);
                     float dist = std::max(0.f, rawDist);
                     if (dist < metrics.nearestHazardDist) {
                         metrics.nearestHazardDist = dist;
                     }
-                    if (rawDist <= hazardPadding * 0.75f) {
+                    if (rawDist <= padC) {
                         state.alive = false;
                         return metrics;
+                    }
+                    if (sweepSubTicks > 1 && sweptOuter.intersects(obj.hitbox.expanded(padC))) {
+                        float const invN = 1.0f / static_cast<float>(sweepSubTicks);
+                        float const dxTotal = state.x - prevX;
+                        float const dyTotal = state.y - prevY;
+                        float const dVy = state.vy - startVy;
+                        for (int k = 1; k < sweepSubTicks; ++k) {
+                            float const u = static_cast<float>(k) * invN;
+                            float const sx = prevX + u * dxTotal;
+                            float const sy = (useExactSubParabola && !landedThisStep)
+                                ? (prevY + u * (startVy + 0.5f * (u + invN) * dVy) * dt)
+                                : (prevY + u * dyTotal);
+                            Rect const subOuter{ sx - half, sy - half, sx + half, sy + half };
+                            float const subRaw = circleRectDistance(subOuter, obj.hitbox);
+                            float const subDist = std::max(0.f, subRaw);
+                            if (subDist < metrics.nearestHazardDist) {
+                                metrics.nearestHazardDist = subDist;
+                            }
+                            if (subRaw <= padC) {
+                                state.alive = false;
+                                return metrics;
+                            }
+                        }
                     }
                 } else if (obj.isOBB) {
                     float rawSep = obbRectSeparation(pOuter, obj);
@@ -1891,11 +1948,19 @@ StepMetrics PhysicsSim::step(
                     float const ovMinX = std::max(pOuter.minX, obj.hitbox.minX);
                     float const ovMaxX = std::min(pOuter.maxX, obj.hitbox.maxX);
                     if (ovMaxX <= ovMinX) return false;
-                    for (auto const& other : objects) {
-                        if (&other == &obj) continue;
-                        if ((other.kind != ObjectKind::Solid && other.kind != ObjectKind::Breakable) || other.passable) {
+                    for (auto const& rawOther : objects) {
+                        if (&rawOther == &rawObj) continue;
+                        if ((static_cast<uint8_t>(rawOther.kind) - 1u) > 1u || rawOther.passable) {
                             continue;
                         }
+                        WorldObject otherMovedCopy{};
+                        WorldObject const* otherPtr = &rawOther;
+                        if (state.groupEffectCount > 0 && rawOther.groupCount > 0) {
+                            if (!resolveGroupEffects(state, rawOther, otherMovedCopy, otherPtr)) {
+                                continue; // Disabled door/barrier no longer occludes adjacent block face!
+                            }
+                        }
+                        WorldObject const& other = *otherPtr;
                         if (other.hitbox.minX > ovMinX + 0.5f || other.hitbox.maxX < ovMaxX - 0.5f) {
                             continue;
                         }

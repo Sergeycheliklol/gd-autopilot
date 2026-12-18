@@ -218,6 +218,26 @@ void AutoPilotEngine::setEnabled(bool enabled, bool showNotif) {
             releaseBotButtons(pl);
         } else {
             m_botUsedThisAttempt = true;
+            // Cleanly flush any pre-held manual physical jump button so PlayerObject and m_botHolding
+            // start 100% synchronized, and trigger an immediate replan on the next physics tick!
+            m_botHoldingP1 = false;
+            m_botHoldingP2 = false;
+            m_injectingInput = true;
+            pl->handleButton(false, static_cast<int>(PlayerButton::Jump), true);
+            if (pl->m_player2) {
+                pl->handleButton(false, static_cast<int>(PlayerButton::Jump), false);
+            }
+            m_injectingInput = false;
+            m_ticksSinceReplan = 0;
+            m_ticksSinceReplanP2 = 0;
+            m_pendingUrgentReplan = true;
+            m_pendingUrgentReplanP2 = true;
+            if (m_config.mode == BotMode::Replay) {
+                if (!m_savedMacro.hasCompletedMacro()) {
+                    loadMacroForCurrentLevel();
+                }
+                m_savedMacro.resetReplayCursor(m_currentProgress);
+            }
             ensurePracticeModeIfNeeded(pl);
         }
     }
@@ -241,6 +261,28 @@ void AutoPilotEngine::setMode(BotMode mode, bool showNotif) {
             loadMacroForCurrentLevel();
         }
         m_savedMacro.resetReplayCursor(m_currentProgress);
+        if (auto* pl = PlayLayer::get(); pl && m_config.enabled && m_savedMacro.hasAnyEvents()) {
+            bool const wantHold1 = m_savedMacro.isHoldingAtTick(m_currentProgress, 1, false);
+            bool const wantHold2 = m_savedMacro.isHoldingAtTick(m_currentProgress, 1, true);
+            if (wantHold1 != m_botHoldingP1) {
+                m_botHoldingP1 = wantHold1;
+                m_injectingInput = true;
+                pl->handleButton(wantHold1, static_cast<int>(PlayerButton::Jump), true);
+                m_injectingInput = false;
+            }
+            if (pl->m_player2 && wantHold2 != m_botHoldingP2) {
+                m_botHoldingP2 = wantHold2;
+                m_injectingInput = true;
+                pl->handleButton(wantHold2, static_cast<int>(PlayerButton::Jump), false);
+                m_injectingInput = false;
+            }
+            m_savedMacro.resetReplayCursor(m_currentProgress + 1);
+        }
+    } else {
+        m_ticksSinceReplan = 0;
+        m_ticksSinceReplanP2 = 0;
+        m_pendingUrgentReplan = true;
+        m_pendingUrgentReplanP2 = true;
     }
 
     if (auto* pl = PlayLayer::get(); pl && m_config.enabled) {
@@ -493,8 +535,11 @@ bool AutoPilotEngine::saveMemoryForCurrentLevel() {
 
 bool AutoPilotEngine::clearMemoryForCurrentLevel() {
     m_memory.clear();
+    m_solver.clearLearnedZones();
+    m_solverP2.clearLearnedZones();
     m_runBreadcrumbs.clear();
     m_recentTrace.clear();
+    m_recentTraceP2.clear();
     m_deathsSinceMemorySave = 0;
     auto path = memoryPathForLevel(m_levelId, m_levelName);
     (void)asp::fs::remove(path);
@@ -519,6 +564,7 @@ void AutoPilotEngine::onLevelEntering(GJGameLevel* level) {
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
     m_pendingSolverCheckpoint = false;
+    m_poppingCheckpointInBacktrack = false;
     m_currentProgress = 0;
     m_lastAnchorProgress = 0;
     m_lastAnchorProgressP2 = 0;
@@ -724,6 +770,20 @@ void AutoPilotEngine::onAfterLevelReset(PlayLayer* playLayer) {
         }
 
         if (m_config.mode == BotMode::Replay) {
+            bool const hold1 = m_savedMacro.isHoldingAtTick(frame, 1, false);
+            bool const hold2 = m_savedMacro.isHoldingAtTick(frame, 1, true);
+            if (hold1) {
+                m_botHoldingP1 = true;
+                m_injectingInput = true;
+                playLayer->handleButton(true, static_cast<int>(PlayerButton::Jump), true);
+                m_injectingInput = false;
+            }
+            if (hold2 && playLayer->m_player2) {
+                m_botHoldingP2 = true;
+                m_injectingInput = true;
+                playLayer->handleButton(true, static_cast<int>(PlayerButton::Jump), false);
+                m_injectingInput = false;
+            }
             m_savedMacro.resetReplayCursor(frame + 1);
         } else {
             // Checkpoints are placed via processCheckpoints() at the end of substep `frame`,
@@ -832,6 +892,7 @@ void AutoPilotEngine::onLevelQuit() {
     m_pendingSwitchToReplay = false;
     m_pendingPracticeEnable = false;
     m_pendingSolverCheckpoint = false;
+    m_poppingCheckpointInBacktrack = false;
     m_lastLoadedCheckpoint = nullptr;
     m_checkpointFixes.clear();
     m_scanner.clear();
@@ -873,14 +934,20 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
     if (!playLayer || !cp) return;
     int frame = static_cast<int>(playLayer->m_gameState.m_currentProgress);
 
-    CheckpointFixData fix{};
-    fix.progressFrame = frame;
-    fix.randomSeed = playLayer->m_randomSeed;
-    fix.p1 = capturePlayerFix(playLayer->m_player1);
-    fix.p2 = capturePlayerFix(playLayer->m_player2);
-    m_checkpointFixes[cp] = fix;
+    // PlayLayer::markCheckpoint invokes createCheckpoint() followed immediately by storeCheckpoint(cp)
+    // on the exact same CheckpointObject*; deduplicate so we capture & sync each checkpoint ONCE!
+    bool const isNewCheckpoint = !m_checkpointFixes.contains(cp);
+    if (isNewCheckpoint) {
+        CheckpointFixData fix{};
+        fix.progressFrame = frame;
+        fix.randomSeed = playLayer->m_randomSeed;
+        fix.p1 = capturePlayerFix(playLayer->m_player1);
+        fix.p2 = capturePlayerFix(playLayer->m_player2);
+        m_checkpointFixes[cp] = fix;
+    }
 
-    if (m_pendingSolverCheckpoint) {
+    bool const wasSolverCheckpoint = m_pendingSolverCheckpoint;
+    if (wasSolverCheckpoint || (isNewCheckpoint && playLayer->m_isPracticeMode)) {
         m_pendingSolverCheckpoint = false;
         cocos2d::CCPoint pos = playLayer->m_player1
             ? playLayer->m_player1->getPosition()
@@ -896,27 +963,41 @@ void AutoPilotEngine::onCheckpointStored(PlayLayer* playLayer, CheckpointObject*
         PlayerMode const cpMode2 = hasDualP2 ? detectPlayerMode(playLayer->m_player2) : cpMode;
         m_solverP2.onCheckpointPlaced(frame, pos2.x, pos2.y, m_botHoldingP2, cpMode2);
 
-        if (m_solver.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0) {
-            m_memory.recordSafePath(m_solver.lastSafeSegment());
+        if (wasSolverCheckpoint) {
+            if (m_solver.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0) {
+                m_memory.recordSafePath(m_solver.lastSafeSegment());
+            }
+            if (hasDualP2 && (m_solverP2.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0)) {
+                m_memory.recordSafePath(m_solverP2.lastSafeSegment());
+            }
+            m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
         }
-        if (hasDualP2 && (m_solverP2.stats().totalAttempts > 0 || m_memory.dangerZoneCount() > 0)) {
-            m_memory.recordSafePath(m_solverP2.lastSafeSegment());
-        }
-        m_statusNote = fmt::format("Checkpoint #{} placed", m_solver.stats().checkpointsPlaced);
     }
 }
 
-void AutoPilotEngine::onCheckpointRemoved(CheckpointObject* cp) {
+void AutoPilotEngine::onCheckpointRemoved(CheckpointObject* cp, bool first) {
     if (!cp) return;
     m_checkpointFixes.erase(cp);
     if (m_lastLoadedCheckpoint == cp) {
         m_lastLoadedCheckpoint = nullptr;
+    }
+    if (!m_poppingCheckpointInBacktrack) {
+        if (first) {
+            m_solver.dropOldestCheckpoint();
+            m_solverP2.dropOldestCheckpoint();
+        } else {
+            bool const isHybrid = (m_config.mode == BotMode::Hybrid);
+            m_solver.popCheckpointForSync(isHybrid);
+            m_solverP2.popCheckpointForSync(isHybrid);
+        }
     }
 }
 
 void AutoPilotEngine::onAllCheckpointsRemoved() {
     m_checkpointFixes.clear();
     m_lastLoadedCheckpoint = nullptr;
+    m_solver.clearAllCheckpointsKeepMemory();
+    m_solverP2.clearAllCheckpointsKeepMemory();
 }
 
 void AutoPilotEngine::onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp) {
@@ -982,6 +1063,7 @@ void AutoPilotEngine::applyButtonP2(PlayLayer* playLayer, bool hold, int frame) 
             frame, hold, static_cast<int>(PlayerButton::Jump), true,
             hasState, prePos.x, prePos.y, preYVel
         );
+        m_lastAnchorProgressP2 = frame;
     }
 }
 
@@ -1701,7 +1783,7 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         if (!diedWhileDashing && lastOrbId != 0 && deathFrame - lastOrbProg <= 72) {
             m_memory.recordOrbLedToDeath(lastOrbId, lastOrbX, lastOrbY);
         } else {
-            m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y);
+            m_memory.exonerateTrapOrbsNear(deathPos.x, deathPos.y, player->m_isGoingLeft);
         }
         ++m_deathsSinceMemorySave;
         // Persist promptly (every death in Live AI, every 2 deaths in Hybrid) so lessons are never lost!
@@ -1762,7 +1844,9 @@ void AutoPilotEngine::onPlayerDestroyed(PlayLayer* playLayer, PlayerObject* play
         m_deathsSinceMemorySave = 0;
 
         if (playLayer->m_checkpointArray && playLayer->m_checkpointArray->count() > 0) {
+            m_poppingCheckpointInBacktrack = true;
             playLayer->removeCheckpoint(false);
+            m_poppingCheckpointInBacktrack = false;
             m_statusNote = fmt::format("Memorized dead-end (BT #{})", m_solver.stats().backtracks + m_solverP2.stats().backtracks);
         }
     }

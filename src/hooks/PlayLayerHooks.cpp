@@ -100,7 +100,7 @@ class $modify(AutoPilotPlayLayer, PlayLayer) {
             auto* cp = static_cast<CheckpointObject*>(
                 first ? m_checkpointArray->objectAtIndex(0) : m_checkpointArray->lastObject()
             );
-            AutoPilotEngine::get().onCheckpointRemoved(cp);
+            AutoPilotEngine::get().onCheckpointRemoved(cp, first);
         }
         PlayLayer::removeCheckpoint(first);
     }

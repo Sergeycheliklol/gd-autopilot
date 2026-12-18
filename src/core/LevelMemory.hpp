@@ -139,7 +139,7 @@ public:
     // exonerate when clicking that orb leads to survival OR when skipping it kills the player nearby!
     void recordOrbLedToDeath(int orbUniqueId, float orbX = 0.f, float orbY = 0.f);
     void recordOrbSucceeded(int orbUniqueId);
-    void exonerateTrapOrbsNear(float deathX, float deathY);
+    void exonerateTrapOrbsNear(float deathX, float deathY, bool goingLeft = false);
 
     // Filter only entries inside [minX, maxX] into `outSlice` (called once per replan).
     void queryWindow(float minX, float maxX, MemorySlice& outSlice) const;

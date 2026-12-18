@@ -115,6 +115,7 @@ private:
     std::vector<IndexedObj> m_dynamicObjects;    // Truly unbounded-X moving objects (lockX/Follow/Rotate/Area).
     uint32_t m_querySeq = 0;
     size_t m_triggerSwitchCount = 0;
+    float m_maxStaticMarginX = 160.f;
     bool m_hasReverseOrTeleport = false;
 };
 

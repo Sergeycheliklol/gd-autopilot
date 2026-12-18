@@ -91,6 +91,11 @@ public:
     );
     void popCheckpointForSync(bool isHybrid);
 
+    // 1-to-1 PlayLayer checkpoint array sync helpers (manual X delete, oldest ring eviction, reset, Clear).
+    void dropOldestCheckpoint();
+    void clearAllCheckpointsKeepMemory();
+    void clearLearnedZones() noexcept;
+
     [[nodiscard]] int currentStagnantAttempts() const noexcept;
     [[nodiscard]] bool canBacktrack() const noexcept { return m_stack.size() > 1 && !m_stack.back().isRoot; }
     [[nodiscard]] int activeCheckpointTick() const noexcept;

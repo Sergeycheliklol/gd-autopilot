@@ -171,7 +171,8 @@ struct WorldObject {
     // Interactive trigger-group links (only populated for objects affected by a Touch/Orb trigger!).
     std::array<int16_t, 4> targetGroups{};
     uint8_t groupCount = 0;
-    std::array<TriggerAction, 2> triggerActions{};
+    static constexpr uint8_t kMaxTriggerActions = 4;
+    std::array<TriggerAction, kMaxTriggerActions> triggerActions{};
     uint8_t triggerActionCount = 0;
 };
 
@@ -284,6 +285,7 @@ struct PlanResult {
     float plannedFps = 60.f;
     std::vector<bool> actionSchedule;
     std::vector<Vec2> bestPath;
+    std::vector<Vec2> bestDualPath;
     std::vector<std::vector<Vec2>> rejectedPaths;
 };
 

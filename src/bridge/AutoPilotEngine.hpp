@@ -115,7 +115,7 @@ public:
     void onLevelQuit();
 
     void onCheckpointStored(PlayLayer* playLayer, CheckpointObject* cp);
-    void onCheckpointRemoved(CheckpointObject* cp);
+    void onCheckpointRemoved(CheckpointObject* cp, bool first = false);
     void onAllCheckpointsRemoved();
     void onCheckpointLoaded(PlayLayer* playLayer, CheckpointObject* cp);
 
@@ -209,6 +209,7 @@ private:
     bool m_pendingSwitchToReplay = false;
     bool m_pendingPracticeEnable = false;
     bool m_pendingSolverCheckpoint = false;
+    bool m_poppingCheckpointInBacktrack = false;
 
     int m_levelId = 0;
     std::string m_levelName;

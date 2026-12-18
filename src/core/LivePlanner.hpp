@@ -72,11 +72,20 @@ private:
         // Bit-packed actions & inline path avoid thousands of heap allocations per replan!
         std::array<uint64_t, 8> actionBits{};
         uint16_t actionCount = 0;
+        Rect pathBounds{ 1e9f, 1e9f, -1e9f, -1e9f };
         std::array<Vec2, kMaxPathPts> path{};
         std::array<uint8_t, kMaxPathPts> pathMode{};
         uint64_t pathHoldMask = 0;
         uint64_t pathUpsideDownMask = 0;
         uint8_t pathCount = 0;
+
+        // 1-Player Dual partner trajectory (only populated when hasDual == true).
+        Rect dualPathBounds{ 1e9f, 1e9f, -1e9f, -1e9f };
+        std::array<Vec2, kMaxPathPts> dualPath{};
+        std::array<uint8_t, kMaxPathPts> dualPathMode{};
+        uint64_t dualPathHoldMask = 0;
+        uint64_t dualPathUpsideDownMask = 0;
+        uint8_t dualPathCount = 0;
 
         void pushAction(bool hold) noexcept {
             if (actionCount < kMaxActions) {
@@ -98,6 +107,28 @@ private:
                 if (upsideDown) {
                     pathUpsideDownMask |= (uint64_t{ 1 } << idx);
                 }
+                if (pt.x < pathBounds.minX) pathBounds.minX = pt.x;
+                if (pt.x > pathBounds.maxX) pathBounds.maxX = pt.x;
+                if (pt.y < pathBounds.minY) pathBounds.minY = pt.y;
+                if (pt.y > pathBounds.maxY) pathBounds.maxY = pt.y;
+            }
+        }
+
+        void pushDualPath(Vec2 pt, bool holding = false, bool upsideDown = false, PlayerMode mode = PlayerMode::Cube) noexcept {
+            if (dualPathCount < kMaxPathPts) {
+                uint8_t const idx = dualPathCount++;
+                dualPath[idx] = pt;
+                dualPathMode[idx] = static_cast<uint8_t>(mode);
+                if (holding) {
+                    dualPathHoldMask |= (uint64_t{ 1 } << idx);
+                }
+                if (upsideDown) {
+                    dualPathUpsideDownMask |= (uint64_t{ 1 } << idx);
+                }
+                if (pt.x < dualPathBounds.minX) dualPathBounds.minX = pt.x;
+                if (pt.x > dualPathBounds.maxX) dualPathBounds.maxX = pt.x;
+                if (pt.y < dualPathBounds.minY) dualPathBounds.minY = pt.y;
+                if (pt.y > dualPathBounds.maxY) dualPathBounds.maxY = pt.y;
             }
         }
 
@@ -107,6 +138,14 @@ private:
 
         [[nodiscard]] bool pathUpsideDown(uint8_t idx) const noexcept {
             return ((pathUpsideDownMask >> idx) & uint64_t{ 1 }) != 0;
+        }
+
+        [[nodiscard]] bool dualPathHolding(uint8_t idx) const noexcept {
+            return ((dualPathHoldMask >> idx) & uint64_t{ 1 }) != 0;
+        }
+
+        [[nodiscard]] bool dualPathUpsideDown(uint8_t idx) const noexcept {
+            return ((dualPathUpsideDownMask >> idx) & uint64_t{ 1 }) != 0;
         }
 
         void exportActions(std::vector<bool>& out) const {
@@ -120,6 +159,10 @@ private:
 
         void exportPath(std::vector<Vec2>& out) const {
             out.assign(path.begin(), path.begin() + pathCount);
+        }
+
+        void exportDualPath(std::vector<Vec2>& out) const {
+            out.assign(dualPath.begin(), dualPath.begin() + dualPathCount);
         }
     };
 
@@ -212,6 +255,7 @@ private:
     std::vector<BeamNode> m_deadBest;
     std::vector<WorldObject> m_sortedObjs;
     std::vector<WorldObject> m_depthObjs;
+    std::vector<DeathZone> m_localDeathZones;
     std::vector<uint8_t> m_pickedScratch;
 };
 

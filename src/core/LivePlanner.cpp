@@ -138,47 +138,67 @@ inline bool isTapCapableMode(PlayerMode mode, bool onGround) noexcept {
 }
 
 inline bool isOrbKind(ObjectKind k) noexcept {
-    return k == ObjectKind::YellowOrb
-        || k == ObjectKind::PinkOrb
-        || k == ObjectKind::RedOrb
-        || k == ObjectKind::BlueOrb
-        || k == ObjectKind::GreenOrb
-        || k == ObjectKind::BlackOrb
-        || k == ObjectKind::SpiderOrb
-        || k == ObjectKind::DashOrb
-        || k == ObjectKind::GravityDashOrb
-        || k == ObjectKind::TeleportOrb
-        || k == ObjectKind::TriggerOrb;
+    return k >= ObjectKind::YellowOrb && k <= ObjectKind::TriggerOrb;
 }
 
 inline bool isSupportLandingKind(ObjectKind k) noexcept {
     return k == ObjectKind::Solid
         || k == ObjectKind::Breakable
         || k == ObjectKind::Slope
-        || k == ObjectKind::YellowPad
-        || k == ObjectKind::PinkPad
-        || k == ObjectKind::RedPad
-        || k == ObjectKind::GravityPad
-        || k == ObjectKind::SpiderPad;
+        || (k >= ObjectKind::YellowPad && k <= ObjectKind::SpiderPad);
 }
 
 inline bool isPortalKind(ObjectKind k) noexcept {
-    return k == ObjectKind::PortalCube
-        || k == ObjectKind::PortalShip
-        || k == ObjectKind::PortalBall
-        || k == ObjectKind::PortalUFO
-        || k == ObjectKind::PortalWave
-        || k == ObjectKind::PortalRobot
-        || k == ObjectKind::PortalSpider
-        || k == ObjectKind::PortalSwing
-        || k == ObjectKind::PortalGravityNormal
-        || k == ObjectKind::PortalGravityInverse
-        || k == ObjectKind::PortalGravityToggle
-        || k == ObjectKind::PortalMini
-        || k == ObjectKind::PortalRegular
-        || k == ObjectKind::PortalDual
-        || k == ObjectKind::PortalSolo
-        || k == ObjectKind::PortalTeleport;
+    return k >= ObjectKind::PortalCube && k <= ObjectKind::PortalTeleport;
+}
+
+inline bool pointNearBounds(float px, float py, float r, Rect const& b) noexcept {
+    return (px + r >= b.minX) && (px - r <= b.maxX)
+        && (py + r >= b.minY) && (py - r <= b.maxY);
+}
+
+inline bool segmentIntersectsRect(Vec2 a, Vec2 b, Rect const& r) noexcept {
+    if (std::max(a.x, b.x) < r.minX || std::min(a.x, b.x) > r.maxX
+        || std::max(a.y, b.y) < r.minY || std::min(a.y, b.y) > r.maxY) {
+        return false;
+    }
+    float t0 = 0.f;
+    float t1 = 1.f;
+    float const dx = b.x - a.x;
+    float const dy = b.y - a.y;
+    auto clip = [&](float p, float q) noexcept -> bool {
+        if (std::abs(p) < 1e-6f) {
+            return q >= 0.f;
+        }
+        float const t = q / p;
+        if (p < 0.f) {
+            if (t > t1) return false;
+            if (t > t0) t0 = t;
+        } else {
+            if (t < t0) return false;
+            if (t < t1) t1 = t;
+        }
+        return true;
+    };
+    return clip(-dx, a.x - r.minX)
+        && clip( dx, r.maxX - a.x)
+        && clip(-dy, a.y - r.minY)
+        && clip( dy, r.maxY - a.y);
+}
+
+inline bool pathIntersectsExpandedRect(std::vector<Vec2> const& pts, Rect const& box, float pad) noexcept {
+    if (pts.empty()) return false;
+    Rect const exp = box.expanded(pad);
+    if (pts.size() == 1) {
+        return pts[0].x >= exp.minX && pts[0].x <= exp.maxX
+            && pts[0].y >= exp.minY && pts[0].y <= exp.maxY;
+    }
+    for (size_t i = 1; i < pts.size(); ++i) {
+        if (segmentIntersectsRect(pts[i - 1], pts[i], exp)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline float distPointToSeg2(float px, float py, Vec2 a, Vec2 b) noexcept {
@@ -451,30 +471,48 @@ float LivePlanner::evaluateNode(
         }
     }
 
-    // 6. Escalating real-engine DeathZone avoidance (continuous segment-checked so 3x/4x speed
-    //    trajectories never step over a death zone between sampled path vertices!).
+    // 6. Escalating real-engine DeathZone avoidance (continuous segment-checked for BOTH P1 & Dual P2
+    //    with O(1) path-AABB pre-rejection so 3x/4x speed trajectories never step over a death zone!).
     if (!deathZones.empty() && node.pathCount > 0) {
         for (auto const& dz : deathZones) {
             float const r = (dz.weight >= 3) ? 26.f : 18.f;
             float const r2 = r * r;
-            for (uint8_t i = 0; i < node.pathCount; ++i) {
-                float const d2 = (i > 0)
-                    ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
-                    : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
-                        + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
-                if (d2 < r2) {
-                    bool const holdAtImpact = node.pathHolding(i);
-                    float penalty = (holdAtImpact == dz.wasHolding) ? 420.f : 140.f;
-                    if (dz.weight >= 4) {
-                        penalty *= 2.5f;
+            if (pointNearBounds(dz.x, dz.y, r, node.pathBounds)) {
+                for (uint8_t i = 0; i < node.pathCount; ++i) {
+                    float const d2 = (i > 0)
+                        ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
+                        : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
+                            + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
+                    if (d2 < r2) {
+                        bool const holdAtImpact = node.pathHolding(i);
+                        float penalty = (holdAtImpact == dz.wasHolding) ? 420.f : 140.f;
+                        if (dz.weight >= 4) {
+                            penalty *= 2.5f;
+                        }
+                        float const totalP = penalty * static_cast<float>(std::min(dz.weight, 6));
+                        score -= totalP;
+                        node.lessonPenalty += totalP;
+                        break;
                     }
-                    float const totalP = penalty * static_cast<float>(std::min(dz.weight, 6));
-                    score -= totalP;
-                    node.lessonPenalty += totalP;
-                    break;
                 }
             }
-            if (node.hasDual) {
+            if (node.dualPathCount > 0 && pointNearBounds(dz.x, dz.y, r, node.dualPathBounds)) {
+                for (uint8_t i = 0; i < node.dualPathCount; ++i) {
+                    float const d2 = (i > 0)
+                        ? distPointToSeg2(dz.x, dz.y, node.dualPath[i - 1], node.dualPath[i])
+                        : ((node.dualPath[i].x - dz.x) * (node.dualPath[i].x - dz.x)
+                            + (node.dualPath[i].y - dz.y) * (node.dualPath[i].y - dz.y));
+                    if (d2 < r2) {
+                        bool const holdAtImpact = node.dualPathHolding(i);
+                        float penalty = (holdAtImpact == dz.wasHolding) ? 420.f : 140.f;
+                        if (dz.weight >= 4) penalty *= 2.5f;
+                        float const totalP = penalty * static_cast<float>(std::min(dz.weight, 6));
+                        score -= totalP;
+                        node.lessonPenalty += totalP;
+                        break;
+                    }
+                }
+            } else if (node.hasDual) {
                 float dx2 = node.dualState.x - dz.x;
                 float dy2 = node.dualState.y - dz.y;
                 if (dx2 * dx2 + dy2 * dy2 < r2) {
@@ -488,7 +526,7 @@ float LivePlanner::evaluateNode(
         }
     }
 
-    // 8. Persistent LevelMemory guidance (BOTH Live AI & Hybrid Mode!):
+    // 8. Persistent LevelMemory guidance (BOTH Live AI & Hybrid Mode, P1 & Dual P2!):
     //    - Segment-continuous Causal DeathLesson credit assignment (0.08s..0.88s upstream trace):
     //      never skips a learned death circle at 3x/4x speed, and shifts route on the VERY NEXT try!
     //    - Strongly steer away from backpropagated dead-end memory corridors BEFORE entering the fork!
@@ -507,30 +545,7 @@ float LivePlanner::evaluateNode(
                     float const deathR = 18.f + static_cast<float>(std::min(lesson.failCount, 4)) * 2.0f;
                     float const deathR2 = deathR * deathR;
 
-                    for (uint8_t i = 0; i < node.pathCount; ++i) {
-                        if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
-                            continue;
-                        }
-                        bool const segSameMode = (i > 0)
-                            && (node.pathMode[i - 1] == lessonMode)
-                            && (node.pathUpsideDown(i - 1) == lesson.upsideDown);
-                        float const d2 = segSameMode
-                            ? distPointToSeg2(lesson.deathX, lesson.deathY, node.path[i - 1], node.path[i])
-                            : ((node.path[i].x - lesson.deathX) * (node.path[i].x - lesson.deathX)
-                                + (node.path[i].y - lesson.deathY) * (node.path[i].y - lesson.deathY));
-                        if (d2 < deathR2) {
-                            bool const sameHold = (node.pathHolding(i) == lesson.wasHolding)
-                                || (segSameMode && node.pathHolding(i - 1) == lesson.wasHolding);
-                            lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
-                            break;
-                        }
-                    }
-
-                    // Upstream credit assignment: discourage repeating the exact approach (x, y, hold)
-                    // up to 0.88s before death so Live AI & Hybrid Mode pivot early on the next attempt!
-                    constexpr float kAppR2 = 18.f * 18.f;
-                    for (uint8_t k = 0; k < lesson.approachCount && k < DeathLesson::kMaxApproach; ++k) {
-                        auto const& ap = lesson.approach[k];
+                    if (pointNearBounds(lesson.deathX, lesson.deathY, deathR, node.pathBounds)) {
                         for (uint8_t i = 0; i < node.pathCount; ++i) {
                             if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
                                 continue;
@@ -538,21 +553,39 @@ float LivePlanner::evaluateNode(
                             bool const segSameMode = (i > 0)
                                 && (node.pathMode[i - 1] == lessonMode)
                                 && (node.pathUpsideDown(i - 1) == lesson.upsideDown);
-                            bool const matchedHold = (node.pathHolding(i) == ap.holding)
-                                || (segSameMode && node.pathHolding(i - 1) == ap.holding);
-                            if (!matchedHold) continue;
                             float const d2 = segSameMode
-                                ? distPointToSeg2(ap.x, ap.y, node.path[i - 1], node.path[i])
-                                : ((node.path[i].x - ap.x) * (node.path[i].x - ap.x)
-                                    + (node.path[i].y - ap.y) * (node.path[i].y - ap.y));
-                            if (d2 < kAppR2) {
-                                lessonPenaltyTotal += kApproachDecay[k] * 420.f * weightF;
+                                ? distPointToSeg2(lesson.deathX, lesson.deathY, node.path[i - 1], node.path[i])
+                                : ((node.path[i].x - lesson.deathX) * (node.path[i].x - lesson.deathX)
+                                    + (node.path[i].y - lesson.deathY) * (node.path[i].y - lesson.deathY));
+                            if (d2 < deathR2) {
+                                bool const sameHold = (node.pathHolding(i) == lesson.wasHolding)
+                                    || (segSameMode && node.pathHolding(i - 1) == lesson.wasHolding);
+                                lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
                                 break;
                             }
                         }
                     }
 
-                    if (node.hasDual
+                    if (node.dualPathCount > 0 && pointNearBounds(lesson.deathX, lesson.deathY, deathR, node.dualPathBounds)) {
+                        for (uint8_t i = 0; i < node.dualPathCount; ++i) {
+                            if (node.dualPathMode[i] != lessonMode || node.dualPathUpsideDown(i) != lesson.upsideDown) {
+                                continue;
+                            }
+                            bool const segSameMode = (i > 0)
+                                && (node.dualPathMode[i - 1] == lessonMode)
+                                && (node.dualPathUpsideDown(i - 1) == lesson.upsideDown);
+                            float const d2 = segSameMode
+                                ? distPointToSeg2(lesson.deathX, lesson.deathY, node.dualPath[i - 1], node.dualPath[i])
+                                : ((node.dualPath[i].x - lesson.deathX) * (node.dualPath[i].x - lesson.deathX)
+                                    + (node.dualPath[i].y - lesson.deathY) * (node.dualPath[i].y - lesson.deathY));
+                            if (d2 < deathR2) {
+                                bool const sameHold = (node.dualPathHolding(i) == lesson.wasHolding)
+                                    || (segSameMode && node.dualPathHolding(i - 1) == lesson.wasHolding);
+                                lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
+                                break;
+                            }
+                        }
+                    } else if (node.hasDual
                         && node.dualState.mode == lesson.mode
                         && node.dualState.upsideDown == lesson.upsideDown) {
                         float dx2 = node.dualState.x - lesson.deathX;
@@ -560,6 +593,56 @@ float LivePlanner::evaluateNode(
                         if (dx2 * dx2 + dy2 * dy2 < deathR2) {
                             bool const sameHold = (node.lastAction == lesson.wasHolding);
                             lessonPenaltyTotal += (sameHold ? 750.f : 360.f) * weightF;
+                        }
+                    }
+
+                    // Upstream credit assignment: discourage repeating the exact approach (x, y, hold)
+                    // up to 0.88s before death so Live AI & Hybrid Mode pivot early on the next attempt!
+                    constexpr float kAppR = 18.f;
+                    constexpr float kAppR2 = kAppR * kAppR;
+                    for (uint8_t k = 0; k < lesson.approachCount && k < DeathLesson::kMaxApproach; ++k) {
+                        auto const& ap = lesson.approach[k];
+                        if (pointNearBounds(ap.x, ap.y, kAppR, node.pathBounds)) {
+                            for (uint8_t i = 0; i < node.pathCount; ++i) {
+                                if (node.pathMode[i] != lessonMode || node.pathUpsideDown(i) != lesson.upsideDown) {
+                                    continue;
+                                }
+                                bool const segSameMode = (i > 0)
+                                    && (node.pathMode[i - 1] == lessonMode)
+                                    && (node.pathUpsideDown(i - 1) == lesson.upsideDown);
+                                bool const matchedHold = (node.pathHolding(i) == ap.holding)
+                                    || (segSameMode && node.pathHolding(i - 1) == ap.holding);
+                                if (!matchedHold) continue;
+                                float const d2 = segSameMode
+                                    ? distPointToSeg2(ap.x, ap.y, node.path[i - 1], node.path[i])
+                                    : ((node.path[i].x - ap.x) * (node.path[i].x - ap.x)
+                                        + (node.path[i].y - ap.y) * (node.path[i].y - ap.y));
+                                if (d2 < kAppR2) {
+                                    lessonPenaltyTotal += kApproachDecay[k] * 420.f * weightF;
+                                    break;
+                                }
+                            }
+                        }
+                        if (node.dualPathCount > 0 && pointNearBounds(ap.x, ap.y, kAppR, node.dualPathBounds)) {
+                            for (uint8_t i = 0; i < node.dualPathCount; ++i) {
+                                if (node.dualPathMode[i] != lessonMode || node.dualPathUpsideDown(i) != lesson.upsideDown) {
+                                    continue;
+                                }
+                                bool const segSameMode = (i > 0)
+                                    && (node.dualPathMode[i - 1] == lessonMode)
+                                    && (node.dualPathUpsideDown(i - 1) == lesson.upsideDown);
+                                bool const matchedHold = (node.dualPathHolding(i) == ap.holding)
+                                    || (segSameMode && node.dualPathHolding(i - 1) == ap.holding);
+                                if (!matchedHold) continue;
+                                float const d2 = segSameMode
+                                    ? distPointToSeg2(ap.x, ap.y, node.dualPath[i - 1], node.dualPath[i])
+                                    : ((node.dualPath[i].x - ap.x) * (node.dualPath[i].x - ap.x)
+                                        + (node.dualPath[i].y - ap.y) * (node.dualPath[i].y - ap.y));
+                                if (d2 < kAppR2) {
+                                    lessonPenaltyTotal += kApproachDecay[k] * 420.f * weightF;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -572,24 +655,42 @@ float LivePlanner::evaluateNode(
             float nonBacktrackDangerTotal = 0.f;
             for (auto const& dz : memory->dangerZones) {
                 float const r2 = dz.radius * dz.radius;
-                for (uint8_t i = 0; i < node.pathCount; ++i) {
-                    float const d2 = (i > 0)
-                        ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
-                        : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
-                            + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
-                    if (d2 < r2) {
-                        if (dz.fromBacktrack) {
-                            // Flat max penalty per path (NOT stacking across consecutive breadcrumbs):
-                            // - Real memory forks (LIMBO / Deadlocked 95% / Sonic Wave): clean alternate fork
-                            //   wins decisively by 4,600..6,700 pts!
-                            // - Single-corridor tunnels (Bloodbath / Slaughterhouse straight-fly): every path
-                            //   through the tunnel pays the same flat cost -> ZERO incentive to hug wall spikes!
-                            float p = 4600.f + 350.f * static_cast<float>(std::min(dz.weight, 6));
-                            if (p > maxBacktrackPenalty) maxBacktrackPenalty = p;
-                        } else {
-                            nonBacktrackDangerTotal += 180.f * static_cast<float>(std::min(dz.weight, 6));
+                bool hitDanger = false;
+                if (pointNearBounds(dz.x, dz.y, dz.radius, node.pathBounds)) {
+                    for (uint8_t i = 0; i < node.pathCount; ++i) {
+                        float const d2 = (i > 0)
+                            ? distPointToSeg2(dz.x, dz.y, node.path[i - 1], node.path[i])
+                            : ((node.path[i].x - dz.x) * (node.path[i].x - dz.x)
+                                + (node.path[i].y - dz.y) * (node.path[i].y - dz.y));
+                        if (d2 < r2) {
+                            hitDanger = true;
+                            break;
                         }
-                        break;
+                    }
+                }
+                if (!hitDanger && node.dualPathCount > 0 && pointNearBounds(dz.x, dz.y, dz.radius, node.dualPathBounds)) {
+                    for (uint8_t i = 0; i < node.dualPathCount; ++i) {
+                        float const d2 = (i > 0)
+                            ? distPointToSeg2(dz.x, dz.y, node.dualPath[i - 1], node.dualPath[i])
+                            : ((node.dualPath[i].x - dz.x) * (node.dualPath[i].x - dz.x)
+                                + (node.dualPath[i].y - dz.y) * (node.dualPath[i].y - dz.y));
+                        if (d2 < r2) {
+                            hitDanger = true;
+                            break;
+                        }
+                    }
+                }
+                if (hitDanger) {
+                    if (dz.fromBacktrack) {
+                        // Flat max penalty per path (NOT stacking across consecutive breadcrumbs):
+                        // - Real memory forks (LIMBO / Deadlocked 95% / Sonic Wave): clean alternate fork
+                        //   wins decisively by 4,600..6,700 pts!
+                        // - Single-corridor tunnels (Bloodbath / Slaughterhouse straight-fly): every path
+                        //   through the tunnel pays the same flat cost -> ZERO incentive to hug wall spikes!
+                        float p = 4600.f + 350.f * static_cast<float>(std::min(dz.weight, 6));
+                        if (p > maxBacktrackPenalty) maxBacktrackPenalty = p;
+                    } else {
+                        nonBacktrackDangerTotal += 180.f * static_cast<float>(std::min(dz.weight, 6));
                     }
                 }
             }
@@ -600,8 +701,10 @@ float LivePlanner::evaluateNode(
             node.lessonPenalty += totalDangerP;
 
             float safeBonusTotal = 0.f;
-            constexpr float kSafeWpRadius2 = 44.f * 44.f;
+            constexpr float kSafeWpRadius = 44.f;
+            constexpr float kSafeWpRadius2 = kSafeWpRadius * kSafeWpRadius;
             for (auto const& wp : memory->safeWaypoints) {
+                if (!pointNearBounds(wp.x, wp.y, kSafeWpRadius, node.pathBounds)) continue;
                 for (uint8_t i = 0; i < node.pathCount; ++i) {
                     float const d2 = (i > 0)
                         ? distPointToSeg2(wp.x, wp.y, node.path[i - 1], node.path[i])
@@ -843,12 +946,13 @@ PlanResult LivePlanner::runBeamPass(
 
     BeamNode root{};
     root.state = currentState;
+    root.lastAction = currentState.holding;
+    root.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
     if (hasDual) {
         root.hasDual = true;
         root.dualState = *dualPartner;
+        root.pushDualPath({ dualPartner->x, dualPartner->y }, currentState.holding, dualPartner->upsideDown, dualPartner->mode);
     }
-    root.lastAction = currentState.holding;
-    root.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
     m_frontier.push_back(root);
 
     m_deadBest.clear();
@@ -1297,6 +1401,7 @@ PlanResult LivePlanner::runBeamPass(
                         child.dualState.vy = 0.f;
                         child.dualState.onGround = false;
                         child.dualActivated = child.activated;
+                        child.pushDualPath({ child.dualState.x, child.dualState.y }, input, child.dualState.upsideDown, child.dualState.mode);
                     } else if (dualExitedThisStep && child.hasDual) {
                         child.hasDual = false;
                     }
@@ -1335,18 +1440,26 @@ PlanResult LivePlanner::runBeamPass(
 
                     if (!child.state.alive) {
                         child.pushPath({ child.state.x, child.state.y }, input, child.state.upsideDown, child.state.mode);
+                        if (child.hasDual) {
+                            child.pushDualPath({ child.dualState.x, child.dualState.y }, input, child.dualState.upsideDown, child.dualState.mode);
+                        }
                         break;
                     }
                     child.survivedSec += stepDt;
+                }
+
+                if (child.state.alive) {
+                    child.pushPath({ child.state.x, child.state.y }, child.lastAction, child.state.upsideDown, child.state.mode);
+                    if (child.hasDual) {
+                        child.pushDualPath({ child.dualState.x, child.dualState.y }, child.lastAction, child.dualState.upsideDown, child.dualState.mode);
+                    }
                 }
 
                 child.score = evaluateNode(
                     child, horizonSec, band, deathZones, activeMemory
                 );
 
-                if (child.state.alive) {
-                    child.pushPath({ child.state.x, child.state.y }, child.lastAction, child.state.upsideDown, child.state.mode);
-                } else {
+                if (!child.state.alive) {
                     if (!child.firstAction
                         && (!hasBestWaitDead
                             || (std::abs(child.score - bestWaitDead.score) > 4200.f
@@ -1642,6 +1755,9 @@ PlanResult LivePlanner::runBeamPass(
         }
         bestIt->exportActions(result.actionSchedule);
         bestIt->exportPath(result.bestPath);
+        if (bestIt->dualPathCount > 1) {
+            bestIt->exportDualPath(result.bestDualPath);
+        }
     } else if (!m_deadBest.empty()) {
         auto bestIt = std::max_element(
             m_deadBest.begin(), m_deadBest.end(),
@@ -1682,6 +1798,9 @@ PlanResult LivePlanner::runBeamPass(
         result.score = chosen->score;
         chosen->exportActions(result.actionSchedule);
         chosen->exportPath(result.bestPath);
+        if (chosen->dualPathCount > 1) {
+            chosen->exportDualPath(result.bestDualPath);
+        }
     } else {
         result.holdButton = false;
         result.survivedHorizon = false;
@@ -1749,13 +1868,14 @@ bool LivePlanner::tryCachedPlanRescue(
 
         BeamNode node{};
         node.state = currentState;
-        if (hasDual) {
-            node.hasDual = true;
-            node.dualState = *dualPartner;
-        }
         node.firstAction = (m_cachedSchedule[static_cast<size_t>(off)] != 0);
         node.lastAction = currentState.holding;
         node.pushPath({ currentState.x, currentState.y }, currentState.holding, currentState.upsideDown, currentState.mode);
+        if (hasDual) {
+            node.hasDual = true;
+            node.dualState = *dualPartner;
+            node.pushDualPath({ dualPartner->x, dualPartner->y }, currentState.holding, dualPartner->upsideDown, dualPartner->mode);
+        }
 
         std::span<WorldObject const> slice = sortedObjects;
         bool sliceValid = false;
@@ -1890,6 +2010,7 @@ bool LivePlanner::tryCachedPlanRescue(
                 node.dualState.vy = 0.f;
                 node.dualState.onGround = false;
                 node.dualActivated = node.activated;
+                node.pushDualPath({ node.dualState.x, node.dualState.y }, input, node.dualState.upsideDown, node.dualState.mode);
             }
 
             if (m.jumped && isGroundedJumpMode(stepMode)) {
@@ -1924,6 +2045,9 @@ bool LivePlanner::tryCachedPlanRescue(
             node.lastAction = input;
             if (((t + 1) % pathStride) == 0) {
                 node.pushPath({ node.state.x, node.state.y }, input, node.state.upsideDown, node.state.mode);
+                if (node.hasDual) {
+                    node.pushDualPath({ node.dualState.x, node.dualState.y }, input, node.dualState.upsideDown, node.dualState.mode);
+                }
             }
         }
 
@@ -1952,6 +2076,9 @@ bool LivePlanner::tryCachedPlanRescue(
                 bestPlan.actionSchedule.push_back(m_cachedSchedule[static_cast<size_t>(k)] != 0);
             }
             node.exportPath(bestPlan.bestPath);
+            if (node.dualPathCount > 1) {
+                node.exportDualPath(bestPlan.bestDualPath);
+            }
         }
     }
 
@@ -2033,7 +2160,7 @@ PlanResult LivePlanner::plan(
         if (obj.kind == ObjectKind::TriggerTouch || obj.kind == ObjectKind::TriggerOrb) {
             if (!obj.alreadyActivated || (hasDual && !obj.alreadyActivatedP2)) {
                 band.hasTriggerSwitch = true;
-                for (uint8_t ai = 0; ai < obj.triggerActionCount && ai < 2; ++ai) {
+                for (uint8_t ai = 0; ai < obj.triggerActionCount && ai < WorldObject::kMaxTriggerActions; ++ai) {
                     float tmx = std::min(std::abs(static_cast<float>(obj.triggerActions[ai].moveX)), 240.f);
                     if (tmx > band.maxMoveMarginX) band.maxMoveMarginX = tmx;
                 }
@@ -2147,9 +2274,34 @@ PlanResult LivePlanner::plan(
         }
     }
 
+    // Pre-filter DeathZones to the active lookahead X-window ONCE per replan so stale deaths
+    // from earlier level sections carry ZERO per-node evaluation overhead or false beam reservation!
+    m_localDeathZones.clear();
+    if (!deathZones.empty()) {
+        float const estSpan = std::max(576.f * std::clamp(config.lookaheadSeconds, 0.6f, 2.4f) + 180.f, 750.f);
+        float dzLoX = hasDual ? std::min(currentState.x, dualPartner->x) : currentState.x;
+        float dzHiX = hasDual ? std::max(currentState.x, dualPartner->x) : currentState.x;
+        if (band.hasGlobalWarp) {
+            dzLoX -= estSpan;
+            dzHiX += estSpan;
+        } else if (currentState.goingLeft) {
+            dzLoX -= estSpan;
+            dzHiX += 80.f;
+        } else {
+            dzLoX -= 80.f;
+            dzHiX += estSpan;
+        }
+        for (auto const& dz : deathZones) {
+            if (dz.x >= dzLoX && dz.x <= dzHiX) {
+                m_localDeathZones.push_back(dz);
+            }
+        }
+    }
+    std::span<DeathZone const> const localDzSpan(m_localDeathZones);
+
     // Pass 1: Fast normal beam search (60Hz / 120Hz Wave, safety padding 0.5u -> 0.25u).
     PlanResult pass1 = runBeamPass(
-        currentState, sortedSpan, deathZones, config, dualPartner, activeMemory,
+        currentState, sortedSpan, localDzSpan, config, dualPartner, activeMemory,
         band, useSpatialSlice, false
     );
 
@@ -2189,7 +2341,7 @@ PlanResult LivePlanner::plan(
 
     if (needPrecision240Hz) {
         PlanResult pass2 = runBeamPass(
-            currentState, sortedSpan, deathZones, config, dualPartner, activeMemory,
+            currentState, sortedSpan, localDzSpan, config, dualPartner, activeMemory,
             band, useSpatialSlice, true
         );
 
@@ -2260,7 +2412,7 @@ PlanResult LivePlanner::plan(
         float const rescueHorizon = std::clamp(config.lookaheadSeconds, 0.70f, 1.55f);
         PlanResult rescued{};
         if (tryCachedPlanRescue(
-                currentState, sortedSpan, deathZones, dualPartner, activeMemory,
+                currentState, sortedSpan, localDzSpan, dualPartner, activeMemory,
                 band, useSpatialSlice, rescueHorizon, rescued, false)) {
             result = std::move(rescued);
             usedCachedRescue = true;
@@ -2272,7 +2424,7 @@ PlanResult LivePlanner::plan(
         float const cmpHorizon = std::clamp(result.survivedSeconds, 0.70f, 1.85f);
         PlanResult rescued{};
         if (tryCachedPlanRescue(
-                currentState, sortedSpan, deathZones, dualPartner, activeMemory,
+                currentState, sortedSpan, localDzSpan, dualPartner, activeMemory,
                 band, useSpatialSlice, cmpHorizon, rescued, true)) {
             float const resQual = result.score - result.survivedSeconds * 2500.f;
             float const rscQual = rescued.score - rescued.survivedSeconds * 2500.f;
@@ -2327,19 +2479,18 @@ void LivePlanner::projectTwoPlayerCoopObjects(
         return isSelfP2 ? o.alreadyActivatedP2 : o.alreadyActivated;
     };
 
+    float const partnerHalf = PhysicsSim::outerHalfSize(partnerState);
+
     // 1. Partner Speed-Portal Projection: any Speed Portal intersected by partnerPlan.bestPath
+    //    (continuous segment check so 3x/4x speed steps never skip over narrow portals!)
     //    globally changes both players' horizontal speed when partner hits it!
     if (!partnerPlan.bestPath.empty()) {
         for (auto& obj : objects) {
             if (obj.kind >= ObjectKind::PortalSpeedSlow && obj.kind <= ObjectKind::PortalSpeedFastest
                 && !isObjAlreadyAct(obj)) {
-                for (auto const& pt : partnerPlan.bestPath) {
-                    if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
-                        && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
-                        obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
-                        obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
-                        break;
-                    }
+                if (pathIntersectsExpandedRect(partnerPlan.bestPath, obj.hitbox, partnerHalf)) {
+                    obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
+                    obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
                 }
             }
         }
@@ -2478,14 +2629,10 @@ void LivePlanner::projectTwoPlayerCoopObjects(
             if (c.ownedBySelf || c.projected) continue;
             WorldObject& obj = objects[c.objIdx];
             if (obj.kind != ObjectKind::TriggerTouch) continue;
-            for (auto const& pt : partnerPlan.bestPath) {
-                if (pt.x + 15.f >= obj.hitbox.minX && pt.x - 15.f <= obj.hitbox.maxX
-                    && pt.y + 15.f >= obj.hitbox.minY && pt.y - 15.f <= obj.hitbox.maxY) {
-                    obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
-                    obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
-                    c.projected = true;
-                    break;
-                }
+            if (pathIntersectsExpandedRect(partnerPlan.bestPath, obj.hitbox, partnerHalf)) {
+                obj.hitbox.minY = std::min(obj.hitbox.minY, expandMinY);
+                obj.hitbox.maxY = std::max(obj.hitbox.maxY, expandMaxY);
+                c.projected = true;
             }
         }
     }

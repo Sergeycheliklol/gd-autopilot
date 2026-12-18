@@ -81,10 +81,14 @@ public:
     [[nodiscard]] static bool deserializeJson(std::string const& jsonStr, MacroData& outData);
 
 private:
+    bool hasButtonEventBeforeOrAt(int maxTick, int button, bool player2) const noexcept;
+
     MacroData m_data{};
     size_t m_replayCursor = 0;
     bool m_lastRecordedP1 = false;
     bool m_lastRecordedP2 = false;
+    bool m_hasRecordedP1 = false;
+    bool m_hasRecordedP2 = false;
 };
 
 } // namespace autopilot

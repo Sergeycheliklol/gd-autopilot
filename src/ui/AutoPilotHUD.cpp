@@ -230,7 +230,8 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
         m_worldDrawNode->drawDot(CCPoint{ endPt.x, endPt.y }, 3.2f, bestColor);
     }
 
-    // In 2-Player Dual Mode (e.g. Duelo Maestro), also render P2's independent trajectory in cyan!
+    // Render P2's trajectory in cyan for BOTH 2-Player Asymmetric Dual (Duelo Maestro)
+    // AND 1-Player Symmetric/Asymmetric Dual Mode (Hexagon Force, Deadlocked, Bloodbath, CraZy III)!
     if (snap.isTwoPlayerDual) {
         auto const& plan2 = engine.lastPlanP2();
         ccColor4F p2Color = plan2.survivedHorizon
@@ -248,6 +249,20 @@ void AutoPilotHUD::refresh(PlayLayer* /*playLayer*/) {
             auto const& end2 = plan2.bestPath.back();
             m_worldDrawNode->drawDot(CCPoint{ end2.x, end2.y }, 3.0f, p2Color);
         }
+    } else if (!plan.bestDualPath.empty()) {
+        ccColor4F dualColor = plan.survivedHorizon
+            ? ccc4f(0.15f, 0.85f, 1.0f, 0.84f)
+            : ccc4f(1.0f, 0.45f, 0.15f, 0.84f);
+        for (size_t i = 1; i < plan.bestDualPath.size(); ++i) {
+            m_worldDrawNode->drawSegment(
+                CCPoint{ plan.bestDualPath[i - 1].x, plan.bestDualPath[i - 1].y },
+                CCPoint{ plan.bestDualPath[i].x, plan.bestDualPath[i].y },
+                1.5f,
+                dualColor
+            );
+        }
+        auto const& endDual = plan.bestDualPath.back();
+        m_worldDrawNode->drawDot(CCPoint{ endDual.x, endDual.y }, 2.8f, dualColor);
     }
 }
 

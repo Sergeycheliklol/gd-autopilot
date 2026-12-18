@@ -8,17 +8,22 @@
 
 namespace autopilot {
 
-// Tracks a small set of already-triggered object IDs within a single simulated trajectory
+// Tracks a compact set of already-triggered object IDs within a single simulated trajectory
 // so pads/orbs/portals do not trigger repeatedly across consecutive substeps.
+// Scans newest-to-oldest (O(1) hit on the currently overlapped object!) with O(1) ring eviction.
 struct ActivatedSet {
-    static constexpr size_t Capacity = 16;
+    static constexpr size_t Capacity = 24;
     std::array<int, Capacity> ids{};
-    size_t count = 0;
+    uint8_t count = 0;
+    uint8_t writeCursor = 0;
 
     [[nodiscard]] bool contains(int id) const noexcept {
-        if (id == 0) return false;
-        for (size_t i = 0; i < count; ++i) {
-            if (ids[i] == id) return true;
+        if (id == 0 || count == 0) return false;
+        // Check most-recently inserted entry first (the active overlapping portal/pad/orb!).
+        size_t idx = (writeCursor == 0) ? (static_cast<size_t>(count) - 1) : (static_cast<size_t>(writeCursor) - 1);
+        for (uint8_t n = 0; n < count; ++n) {
+            if (ids[idx] == id) return true;
+            idx = (idx == 0) ? (static_cast<size_t>(count) - 1) : (idx - 1);
         }
         return false;
     }
@@ -26,13 +31,12 @@ struct ActivatedSet {
     void insert(int id) noexcept {
         if (id == 0 || contains(id)) return;
         if (count < Capacity) {
-            ids[count++] = id;
+            ids[count] = id;
+            ++count;
+            writeCursor = (count == Capacity) ? 0 : count;
         } else {
-            // Shift oldest entry out (ring behavior)
-            for (size_t i = 1; i < Capacity; ++i) {
-                ids[i - 1] = ids[i];
-            }
-            ids[Capacity - 1] = id;
+            ids[writeCursor] = id;
+            writeCursor = static_cast<uint8_t>((writeCursor + 1) % Capacity);
         }
     }
 };
