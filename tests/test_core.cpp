@@ -6115,40 +6115,41 @@ void testProjectAuditFixesAndOptimizationsV221() {
     }
 
     // 2. Toggle-Disabled Door Face-Occlusion Fix + 4-Group Multi-Switch Door Support:
-    //    A Toggle-disabled barrier sitting directly on top of a floor step block must NEVER
-    //    occlude landing on that step block, and a single TriggerTouch key can open 4 groups!
+    //    A Toggle-disabled barrier sitting flush on top of a floor step block must NEVER
+    //    occlude landing/walking on that step block, and a single TriggerTouch key can open 4 groups!
     {
         int id = 42100;
-        WorldObject stepBlock = mkBox(id, ObjectKind::Solid, 220.f, 105.f, 90.f, 30.f); // [90..120]
-        WorldObject doorA = mkBox(id, ObjectKind::Solid, 220.f, 135.f, 30.f, 30.f);     // [120..150] stacked on stepBlock!
+        WorldObject stepBlock1 = mkBox(id, ObjectKind::Solid, 162.5f, 105.f, 85.f, 30.f);  // [120..205] x [90..120]
+        WorldObject stepBlock2 = mkBox(id, ObjectKind::Solid, 272.5f, 105.f, 135.f, 30.f); // [205..340] x [90..120]
+        WorldObject doorA = mkBox(id, ObjectKind::Solid, 220.f, 135.f, 30.f, 30.f);        // [205..235] x [120..150] flush on stepBlock2!
         doorA.targetGroups[0] = 41; doorA.groupCount = 1;
         WorldObject doorB = mkBox(id, ObjectKind::Solid, 220.f, 165.f, 30.f, 30.f);
         doorB.targetGroups[0] = 42; doorB.groupCount = 1;
-        WorldObject spikeC = mkBox(id, ObjectKind::Hazard, 250.f, 126.f, 12.f, 12.f);
+        WorldObject spikeC = mkBox(id, ObjectKind::Hazard, 255.f, 126.f, 12.f, 12.f);
         spikeC.targetGroups[0] = 43; spikeC.groupCount = 1;
-        WorldObject spikeD = mkBox(id, ObjectKind::Hazard, 280.f, 126.f, 12.f, 12.f);
+        WorldObject spikeD = mkBox(id, ObjectKind::Hazard, 285.f, 126.f, 12.f, 12.f);
         spikeD.targetGroups[0] = 44; spikeD.groupCount = 1;
 
-        WorldObject quadKey = mkBox(id, ObjectKind::TriggerTouch, 140.f, 125.f, 30.f, 30.f);
+        WorldObject quadKey = mkBox(id, ObjectKind::TriggerTouch, 165.f, 138.f, 30.f, 30.f);
         quadKey.triggerActionCount = 4;
         quadKey.triggerActions[0] = TriggerAction{ 41, 0, 0, 0, 1, 0 };
         quadKey.triggerActions[1] = TriggerAction{ 42, 0, 0, 0, 1, 0 };
         quadKey.triggerActions[2] = TriggerAction{ 43, 0, 0, 0, 1, 0 };
         quadKey.triggerActions[3] = TriggerAction{ 44, 0, 0, 0, 1, 0 };
 
-        std::vector<WorldObject> objs{ quadKey, stepBlock, doorA, doorB, spikeC, spikeD };
+        std::vector<WorldObject> objs{ stepBlock1, quadKey, stepBlock2, doorA, doorB, spikeC, spikeD };
         SimState cube{};
-        cube.x = 128.f;
-        cube.y = 136.f; // descending onto stepBlock top (y=120 -> center 135) while crossing quadKey!
-        cube.vy = -60.f;
+        cube.x = 140.f;
+        cube.y = 142.f; // lands onto stepBlock1 (y=135), collects quadKey, and crosses onto stepBlock2 under disabled doorA!
+        cube.vy = -20.f;
         cube.mode = PlayerMode::Cube;
         cube.onGround = false;
         ActivatedSet act{};
-        for (int t = 0; t < 120; ++t) {
+        for (int t = 0; t < 130; ++t) {
             PhysicsSim::step(cube, false, 1.f / 240.f, objs, act, 0.f);
-            assert(cube.alive && "Cube must open all 4 trigger groups and land on stepBlock without false door occlusion!");
+            assert(cube.alive && "Cube must open all 4 trigger groups and cross onto stepBlock2 without false door occlusion!");
         }
-        assert(cube.x > 270.f && std::abs(cube.y - 135.f) < 1.5f && cube.onGround);
+        assert(cube.x > 295.f && std::abs(cube.y - 135.f) < 1.5f && cube.onGround);
     }
 
     // 3. 1-Player Dual P2 Memory Corridor Avoidance + bestDualPath Export:
