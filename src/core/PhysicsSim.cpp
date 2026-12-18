@@ -1749,38 +1749,14 @@ StepMetrics PhysicsSim::step(
         switch (obj.kind) {
             case ObjectKind::Hazard: {
                 if (obj.isCircle) {
-                    float const padC = hazardPadding * 0.75f;
                     float rawDist = circleRectDistance(pOuter, obj.hitbox);
                     float dist = std::max(0.f, rawDist);
                     if (dist < metrics.nearestHazardDist) {
                         metrics.nearestHazardDist = dist;
                     }
-                    if (rawDist <= padC) {
+                    if (rawDist <= hazardPadding * 0.75f) {
                         state.alive = false;
                         return metrics;
-                    }
-                    if (sweepSubTicks > 1 && sweptOuter.intersects(obj.hitbox.expanded(padC))) {
-                        float const invN = 1.0f / static_cast<float>(sweepSubTicks);
-                        float const dxTotal = state.x - prevX;
-                        float const dyTotal = state.y - prevY;
-                        float const dVy = state.vy - startVy;
-                        for (int k = 1; k < sweepSubTicks; ++k) {
-                            float const u = static_cast<float>(k) * invN;
-                            float const sx = prevX + u * dxTotal;
-                            float const sy = (useExactSubParabola && !landedThisStep)
-                                ? (prevY + u * (startVy + 0.5f * (u + invN) * dVy) * dt)
-                                : (prevY + u * dyTotal);
-                            Rect const subOuter{ sx - half, sy - half, sx + half, sy + half };
-                            float const subRaw = circleRectDistance(subOuter, obj.hitbox);
-                            float const subDist = std::max(0.f, subRaw);
-                            if (subDist < metrics.nearestHazardDist) {
-                                metrics.nearestHazardDist = subDist;
-                            }
-                            if (subRaw <= padC) {
-                                state.alive = false;
-                                return metrics;
-                            }
-                        }
                     }
                 } else if (obj.isOBB) {
                     float rawSep = obbRectSeparation(pOuter, obj);
